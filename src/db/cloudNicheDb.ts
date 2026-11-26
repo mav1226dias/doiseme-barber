@@ -1,4 +1,6 @@
 import { supabaseAdmin } from './supabaseAdmin.js';
+import type { DigitalMenuOrder } from '../lib/digitalMenu.js';
+import type { VirtualStoreOrder } from '../lib/virtualStore.js';
 import {
   nicheDb,
   ClinicalNote,
@@ -14,7 +16,12 @@ import {
   ClientCreativeProject,
   AffiliateRecord,
   AffiliateReferralRecord,
-  AffiliateCommissionRecord
+  AffiliateCommissionRecord,
+  parseJsonField,
+  mapRowToDigitalMenuOrder,
+  digitalMenuOrderToRow,
+  mapRowToVirtualStoreOrder,
+  virtualStoreOrderToRow
 } from './nicheDb.js';
 
 const warnedTables = new Set<string>();
@@ -65,7 +72,9 @@ export const NICHE_CLOUD_TABLES = [
   'security_logs',
   'affiliates',
   'affiliate_referrals',
-  'affiliate_commissions'
+  'affiliate_commissions',
+  'digital_menu_orders',
+  'virtual_store_orders'
 ] as const;
 
 const CONFLICT_KEYS: Record<string, string> = {
@@ -92,8 +101,38 @@ const CONFLICT_KEYS: Record<string, string> = {
   security_logs: 'id',
   affiliates: 'id',
   affiliate_referrals: 'shop_id',
-  affiliate_commissions: 'id'
+  affiliate_commissions: 'id',
+  digital_menu_orders: 'id',
+  virtual_store_orders: 'id'
 };
+
+function mergeOrdersLatestFirst<T extends { id: string; createdAt?: string; updatedAt?: string }>(
+  primary: T[],
+  secondary: T[]
+): T[] {
+  const byId = new Map<string, T>();
+  for (const item of secondary) {
+    if (item?.id) byId.set(item.id, item);
+  }
+  for (const item of primary) {
+    if (!item?.id) continue;
+    const prev = byId.get(item.id);
+    if (!prev) {
+      byId.set(item.id, item);
+      continue;
+    }
+    const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+    const currTs = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+    if (currTs >= prevTs) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const tsA = Date.parse(a.createdAt || '') || 0;
+    const tsB = Date.parse(b.createdAt || '') || 0;
+    return tsB - tsA;
+  });
+}
 
 export const cloudNicheDb = {
   // --- DIAGNOSTICS & MIGRATION ---
@@ -147,9 +186,24 @@ export const cloudNicheDb = {
       }
 
       const conflictKey = CONFLICT_KEYS[table] || 'id';
+      const normalizedRows =
+        table === 'digital_menu_orders'
+          ? rows.map((r: any) => ({
+              ...r,
+              delivery_address: parseJsonField(r.delivery_address, null),
+              status_history: parseJsonField(r.status_history, {}),
+              items: parseJsonField(r.items, [])
+            }))
+          : table === 'virtual_store_orders'
+            ? rows.map((r: any) => ({
+                ...r,
+                items: parseJsonField(r.items, [])
+              }))
+            : rows;
+
       const { error } = await supabaseAdmin
         .from(table)
-        .upsert(rows, { onConflict: conflictKey });
+        .upsert(normalizedRows, { onConflict: conflictKey });
 
       if (error) {
         results.push({
@@ -1317,7 +1371,9 @@ export const cloudNicheDb = {
       'barber_accounts',
       'saas_payments',
       'whatsapp_integrations',
-      'whatsapp_logs'
+      'whatsapp_logs',
+      'digital_menu_orders',
+      'virtual_store_orders'
     ];
 
     for (const table of shopTables) {
@@ -2212,5 +2268,216 @@ export const cloudNicheDb = {
 
     salesChannelMetricsWriteLock = runTask.catch(() => {});
     return runTask;
+  },
+
+  // --- DIGITAL MENU ORDERS (CARDÁPIO DIGITAL) ---
+  async upsertDigitalMenuOrder(barbershopId: string, order: DigitalMenuOrder): Promise<DigitalMenuOrder> {
+    const cloudRow = digitalMenuOrderToRow(barbershopId, order, false);
+    const { error } = await supabaseAdmin
+      .from('digital_menu_orders')
+      .upsert(cloudRow, { onConflict: 'id' });
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('digital_menu_orders', error);
+        return nicheDb.upsertDigitalMenuOrder(barbershopId, order);
+      }
+      throw error;
+    }
+
+    // Also keep local cache in sync if SQLite is active so reads stay consistent
+    try {
+      nicheDb.upsertDigitalMenuOrder(barbershopId, order);
+    } catch {
+      // Ignore local mirror error in serverless/read-only runtimes
+    }
+    return order;
+  },
+
+  async getDigitalMenuOrdersByShop(barbershopId: string): Promise<DigitalMenuOrder[]> {
+    const { data, error } = await supabaseAdmin
+      .from('digital_menu_orders')
+      .select('*')
+      .eq('barbershop_id', barbershopId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('digital_menu_orders', error);
+        return nicheDb.getDigitalMenuOrdersByShop(barbershopId);
+      }
+      throw error;
+    }
+
+    const cloudOrders = (data || []).map(mapRowToDigitalMenuOrder);
+    let localOrders: DigitalMenuOrder[] = [];
+    try {
+      localOrders = nicheDb.getDigitalMenuOrdersByShop(barbershopId);
+    } catch {
+      localOrders = [];
+    }
+    return localOrders.length > 0
+      ? mergeOrdersLatestFirst(cloudOrders, localOrders)
+      : cloudOrders;
+  },
+
+  async getDigitalMenuOrderByNumberOrId(
+    barbershopId: string,
+    orderNumberOrId: string
+  ): Promise<DigitalMenuOrder | null> {
+    const raw = String(orderNumberOrId || '').trim();
+    if (!raw) return null;
+    const upper = raw.toUpperCase();
+
+    const { data: byNumber, error: errNumber } = await supabaseAdmin
+      .from('digital_menu_orders')
+      .select('*')
+      .eq('barbershop_id', barbershopId)
+      .eq('order_number', upper)
+      .maybeSingle();
+
+    if (errNumber) {
+      if (isTableMissingOrUnmigrated(errNumber)) {
+        logFallbackOnce('digital_menu_orders', errNumber);
+        return nicheDb.getDigitalMenuOrderByNumberOrId(barbershopId, raw);
+      }
+      throw errNumber;
+    }
+
+    if (byNumber) {
+      return mapRowToDigitalMenuOrder(byNumber);
+    }
+
+    const { data: byId, error: errId } = await supabaseAdmin
+      .from('digital_menu_orders')
+      .select('*')
+      .eq('barbershop_id', barbershopId)
+      .eq('id', raw)
+      .maybeSingle();
+
+    if (errId) {
+      if (isTableMissingOrUnmigrated(errId)) {
+        logFallbackOnce('digital_menu_orders', errId);
+        return nicheDb.getDigitalMenuOrderByNumberOrId(barbershopId, raw);
+      }
+      throw errId;
+    }
+
+    if (byId) {
+      return mapRowToDigitalMenuOrder(byId);
+    }
+
+    // Check local fallback in case order was written locally prior to cloud migration
+    try {
+      return nicheDb.getDigitalMenuOrderByNumberOrId(barbershopId, raw);
+    } catch {
+      return null;
+    }
+  },
+
+  async deleteDigitalMenuOrder(barbershopId: string, orderId: string): Promise<boolean> {
+    let deletedCloud = false;
+    const { data, error } = await supabaseAdmin
+      .from('digital_menu_orders')
+      .delete()
+      .eq('barbershop_id', barbershopId)
+      .eq('id', orderId)
+      .select('id');
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('digital_menu_orders', error);
+      } else {
+        throw error;
+      }
+    } else {
+      deletedCloud = Array.isArray(data) && data.length > 0;
+    }
+
+    let deletedLocal = false;
+    try {
+      deletedLocal = nicheDb.deleteDigitalMenuOrder(barbershopId, orderId);
+    } catch {
+      deletedLocal = false;
+    }
+    return deletedCloud || deletedLocal;
+  },
+
+  // --- VIRTUAL STORE ORDERS (LOJA VIRTUAL) ---
+  async upsertVirtualStoreOrder(barbershopId: string, order: VirtualStoreOrder): Promise<VirtualStoreOrder> {
+    const cloudRow = virtualStoreOrderToRow(barbershopId, order, false);
+    const { error } = await supabaseAdmin
+      .from('virtual_store_orders')
+      .upsert(cloudRow, { onConflict: 'id' });
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('virtual_store_orders', error);
+        return nicheDb.upsertVirtualStoreOrder(barbershopId, order);
+      }
+      throw error;
+    }
+
+    try {
+      nicheDb.upsertVirtualStoreOrder(barbershopId, order);
+    } catch {
+      // Ignore local mirror error in serverless/read-only runtimes
+    }
+    return order;
+  },
+
+  async getVirtualStoreOrdersByShop(barbershopId: string): Promise<VirtualStoreOrder[]> {
+    const { data, error } = await supabaseAdmin
+      .from('virtual_store_orders')
+      .select('*')
+      .eq('barbershop_id', barbershopId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('virtual_store_orders', error);
+        return nicheDb.getVirtualStoreOrdersByShop(barbershopId);
+      }
+      throw error;
+    }
+
+    const cloudOrders = (data || []).map(mapRowToVirtualStoreOrder);
+    let localOrders: VirtualStoreOrder[] = [];
+    try {
+      localOrders = nicheDb.getVirtualStoreOrdersByShop(barbershopId);
+    } catch {
+      localOrders = [];
+    }
+    return localOrders.length > 0
+      ? mergeOrdersLatestFirst(cloudOrders, localOrders)
+      : cloudOrders;
+  },
+
+  async deleteVirtualStoreOrder(barbershopId: string, orderId: string): Promise<boolean> {
+    let deletedCloud = false;
+    const { data, error } = await supabaseAdmin
+      .from('virtual_store_orders')
+      .delete()
+      .eq('barbershop_id', barbershopId)
+      .eq('id', orderId)
+      .select('id');
+
+    if (error) {
+      if (isTableMissingOrUnmigrated(error)) {
+        logFallbackOnce('virtual_store_orders', error);
+      } else {
+        throw error;
+      }
+    } else {
+      deletedCloud = Array.isArray(data) && data.length > 0;
+    }
+
+    let deletedLocal = false;
+    try {
+      deletedLocal = nicheDb.deleteVirtualStoreOrder(barbershopId, orderId);
+    } catch {
+      deletedLocal = false;
+    }
+    return deletedCloud || deletedLocal;
   }
 };

@@ -4,13 +4,18 @@ import {
   DEFAULT_STORE_BUTTON_LABEL,
   adjustStoreProductStock,
   canAccessVirtualStorePanel,
+  computeStoreDashboardMetrics,
+  createStoreOrder,
   deleteStoreCategory,
+  deleteStoreOrder,
   deleteStoreProduct,
+  filterStoreOrders,
   getPublicStoreSummary,
   getPublicStorefrontPayload,
   getVirtualStoreFromConfig,
   parseVirtualStoreEnabledShops,
   parseVirtualStoreRolloutFlag,
+  updateStoreOrderStatus,
   updateVirtualStoreLayout,
   upsertStoreCategory,
   upsertStoreProduct
@@ -219,4 +224,162 @@ describe('Loja Virtual — Liberação pelo Painel Master por estabelecimento es
     );
   });
 });
+
+describe('Loja Virtual — Privacidade de estoque na vitrine, Pedidos e Dashboard', () => {
+  it('oculta quantidade numérica de estoque na vitrine e expõe apenas disponibilidade (inStock)', () => {
+    let rawConfig: Record<string, any> = updateVirtualStoreLayout({}, { enabled: true }, mockShop);
+    rawConfig = upsertStoreProduct(
+      rawConfig,
+      { name: 'Pomada Matte', price: 50, stock: 14 },
+      null,
+      mockShop
+    ).nextConfig;
+    rawConfig = upsertStoreProduct(
+      rawConfig,
+      { name: 'Balm Esgotado', price: 42, stock: 0 },
+      null,
+      mockShop
+    ).nextConfig;
+
+    const payload = getPublicStorefrontPayload(rawConfig, mockShop);
+    assert.equal(payload.products.length, 2);
+    const available = payload.products.find((p) => p.name === 'Pomada Matte') as any;
+    const soldOut = payload.products.find((p) => p.name === 'Balm Esgotado') as any;
+
+    assert.equal(available.inStock, true);
+    assert.equal(available.stock, undefined);
+    assert.equal(soldOut.inStock, false);
+    assert.equal(soldOut.stock, undefined);
+  });
+
+  it('registra pedidos, deduz estoque, restaura ao cancelar e calcula gráficos por hoje, semana, mês e data específica', () => {
+    let rawConfig: Record<string, any> = updateVirtualStoreLayout({}, { enabled: true }, mockShop);
+    const catBarba = upsertStoreCategory(rawConfig, { name: 'Barba' }, null, mockShop);
+    rawConfig = catBarba.nextConfig;
+    const catVest = upsertStoreCategory(rawConfig, { name: 'Vestuário' }, null, mockShop);
+    rawConfig = catVest.nextConfig;
+
+    const prod1 = upsertStoreProduct(
+      rawConfig,
+      { name: 'Óleo de Barba', price: 60, stock: 10, categoryId: catBarba.category.id },
+      null,
+      mockShop
+    );
+    rawConfig = prod1.nextConfig;
+
+    const prod2 = upsertStoreProduct(
+      rawConfig,
+      { name: 'Camiseta Heavy', price: 120, stock: 5, categoryId: catVest.category.id },
+      null,
+      mockShop
+    );
+    rawConfig = prod2.nextConfig;
+
+    // Pedido de hoje (quarta-feira 2026-11-18)
+    const ordToday = createStoreOrder(
+      rawConfig,
+      {
+        customerName: 'Lucas Silva',
+        customerPhone: '11988887777',
+        paymentMethod: 'pix',
+        status: 'paid',
+        createdAt: '2026-11-18T14:30:00-03:00',
+        items: [{ productId: prod1.product.id, quantity: 2 }]
+      },
+      mockShop
+    );
+    rawConfig = ordToday.nextConfig;
+    assert.equal(ordToday.order.orderNumber, 'LJ-1001');
+    assert.equal(ordToday.order.totalAmount, 120);
+    assert.equal(
+      getVirtualStoreFromConfig(rawConfig, mockShop).products.find((p) => p.id === prod1.product.id)?.stock,
+      8
+    );
+
+    // Pedido da mesma semana (segunda-feira 2026-11-16)
+    const ordWeek = createStoreOrder(
+      rawConfig,
+      {
+        customerName: 'Pedro Souza',
+        paymentMethod: 'cartao',
+        status: 'pending',
+        createdAt: '2026-11-16T11:00:00-03:00',
+        items: [{ productId: prod2.product.id, quantity: 1 }]
+      },
+      mockShop
+    );
+    rawConfig = ordWeek.nextConfig;
+
+    // Pedido do mesmo mês, semana anterior (2026-11-05)
+    const ordMonth = createStoreOrder(
+      rawConfig,
+      {
+        customerName: 'Marcos Lima',
+        paymentMethod: 'whatsapp',
+        status: 'delivered',
+        createdAt: '2026-11-05T16:15:00-03:00',
+        items: [{ productId: prod1.product.id, quantity: 1 }]
+      },
+      mockShop
+    );
+    rawConfig = ordMonth.nextConfig;
+
+    // Cancelar pedido da semana restaura estoque e exclui do faturamento válido
+    rawConfig = updateStoreOrderStatus(rawConfig, ordWeek.order.id, 'cancelled', mockShop).nextConfig;
+    assert.equal(
+      getVirtualStoreFromConfig(rawConfig, mockShop).products.find((p) => p.id === prod2.product.id)?.stock,
+      5
+    );
+
+    // Reativar pedido da semana deduz estoque novamente
+    rawConfig = updateStoreOrderStatus(rawConfig, ordWeek.order.id, 'confirmed', mockShop).nextConfig;
+    assert.equal(
+      getVirtualStoreFromConfig(rawConfig, mockShop).products.find((p) => p.id === prod2.product.id)?.stock,
+      4
+    );
+
+    const allOrders = getVirtualStoreFromConfig(rawConfig, mockShop).orders;
+    const refDate = '2026-11-18';
+
+    // Filtro: Hoje
+    const todayOrders = filterStoreOrders(allOrders, { period: 'today', referenceDate: refDate });
+    assert.equal(todayOrders.length, 1);
+    assert.equal(todayOrders[0].customerName, 'Lucas Silva');
+
+    // Filtro: Esta semana (seg 16 a dom 22)
+    const weekOrders = filterStoreOrders(allOrders, { period: 'week', referenceDate: refDate });
+    assert.equal(weekOrders.length, 2);
+
+    // Filtro: Este mês (novembro 2026)
+    const monthOrders = filterStoreOrders(allOrders, { period: 'month', referenceDate: refDate });
+    assert.equal(monthOrders.length, 3);
+
+    // Filtro: Data específica (2026-11-05)
+    const specificOrders = filterStoreOrders(allOrders, {
+      period: 'date',
+      date: '2026-11-05',
+      referenceDate: refDate
+    });
+    assert.equal(specificOrders.length, 1);
+    assert.equal(specificOrders[0].customerName, 'Marcos Lima');
+
+    // Métricas e séries do dashboard no mês
+    const monthMetrics = computeStoreDashboardMetrics(allOrders, {
+      period: 'month',
+      referenceDate: refDate
+    });
+    assert.equal(monthMetrics.summary.ordersCount, 3);
+    assert.equal(monthMetrics.summary.totalRevenue, 300); // 120 + 120 + 60
+    assert.equal(monthMetrics.summary.paidRevenue, 180); // paid 120 + delivered 60
+    assert.equal(monthMetrics.summary.pendingRevenue, 120); // confirmed 120
+    assert.equal(monthMetrics.summary.averageTicket, 100);
+    assert.equal(monthMetrics.categoryBreakdown.length, 2);
+    assert.equal(monthMetrics.revenueSeries.length, 30); // Novembro tem 30 dias
+
+    // Exclusão de pedido
+    rawConfig = deleteStoreOrder(rawConfig, ordMonth.order.id, mockShop);
+    assert.equal(getVirtualStoreFromConfig(rawConfig, mockShop).orders.length, 2);
+  });
+});
+
 

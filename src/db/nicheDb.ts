@@ -1,6 +1,8 @@
 import path from 'path';
 import fs from 'fs';
 import { createRequire } from 'node:module';
+import type { DigitalMenuOrder } from '../lib/digitalMenu.js';
+import type { VirtualStoreOrder } from '../lib/virtualStore.js';
 
 const isVercelRuntime = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 const dataDir = isVercelRuntime
@@ -469,7 +471,188 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_status
   ON affiliate_commissions (status, available_at);
+
+  -- Pedidos Completos do Cardápio Digital (Anota AI / WhatsApp)
+  CREATE TABLE IF NOT EXISTS digital_menu_orders (
+    id TEXT PRIMARY KEY,
+    barbershop_id TEXT NOT NULL,
+    order_number TEXT NOT NULL,
+    tracking_token TEXT,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT,
+    fulfillment_type TEXT NOT NULL DEFAULT 'delivery',
+    delivery_address TEXT,
+    payment_method TEXT NOT NULL DEFAULT 'pix',
+    change_for REAL,
+    notes TEXT,
+    source TEXT NOT NULL DEFAULT 'cardapio',
+    status TEXT NOT NULL DEFAULT 'pending',
+    status_history TEXT DEFAULT '{}',
+    estimated_delivery_time TEXT,
+    estimated_delivery_start TEXT,
+    estimated_delivery_end TEXT,
+    items TEXT NOT NULL DEFAULT '[]',
+    items_count INTEGER NOT NULL DEFAULT 0,
+    subtotal REAL NOT NULL DEFAULT 0,
+    delivery_fee REAL NOT NULL DEFAULT 0,
+    total_amount REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_digital_menu_orders_shop
+  ON digital_menu_orders (barbershop_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_digital_menu_orders_number
+  ON digital_menu_orders (barbershop_id, order_number);
+
+  -- Pedidos Completos da Loja Virtual
+  CREATE TABLE IF NOT EXISTS virtual_store_orders (
+    id TEXT PRIMARY KEY,
+    barbershop_id TEXT NOT NULL,
+    order_number TEXT NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT,
+    customer_notes TEXT,
+    payment_method TEXT NOT NULL DEFAULT 'whatsapp',
+    source TEXT NOT NULL DEFAULT 'vitrine',
+    status TEXT NOT NULL DEFAULT 'pending',
+    items TEXT NOT NULL DEFAULT '[]',
+    items_count INTEGER NOT NULL DEFAULT 0,
+    total_amount REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_virtual_store_orders_shop
+  ON virtual_store_orders (barbershop_id, created_at DESC);
 `);
+
+export function parseJsonField<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return value as T;
+}
+
+export function mapRowToDigitalMenuOrder(row: any): DigitalMenuOrder {
+  const deliveryAddress = parseJsonField<DigitalMenuOrder['deliveryAddress']>(row.delivery_address, null);
+  const statusHistory = parseJsonField<DigitalMenuOrder['statusHistory']>(row.status_history, {});
+  const items = parseJsonField<DigitalMenuOrder['items']>(row.items, []);
+  return {
+    id: String(row.id || ''),
+    orderNumber: String(row.order_number || ''),
+    trackingToken: String(row.tracking_token || ''),
+    customerName: String(row.customer_name || ''),
+    customerPhone: String(row.customer_phone || ''),
+    fulfillmentType: row.fulfillment_type === 'pickup' ? 'pickup' : 'delivery',
+    deliveryAddress: deliveryAddress && typeof deliveryAddress === 'object' ? deliveryAddress : null,
+    paymentMethod: (row.payment_method || 'pix') as DigitalMenuOrder['paymentMethod'],
+    changeFor:
+      row.change_for !== null && row.change_for !== undefined && Number.isFinite(Number(row.change_for))
+        ? Number(row.change_for)
+        : null,
+    notes: String(row.notes || ''),
+    source: row.source === 'manual' ? 'manual' : 'cardapio',
+    status: (row.status || 'pending') as DigitalMenuOrder['status'],
+    statusHistory: statusHistory && typeof statusHistory === 'object' ? statusHistory : {},
+    estimatedDeliveryTime: String(row.estimated_delivery_time || ''),
+    estimatedDeliveryStart: row.estimated_delivery_start ? String(row.estimated_delivery_start) : null,
+    estimatedDeliveryEnd: row.estimated_delivery_end ? String(row.estimated_delivery_end) : null,
+    items: Array.isArray(items) ? items : [],
+    itemsCount: Math.max(0, Math.floor(Number(row.items_count) || 0)),
+    subtotal: Number(Number(row.subtotal || 0).toFixed(2)),
+    deliveryFee: Number(Number(row.delivery_fee || 0).toFixed(2)),
+    totalAmount: Number(Number(row.total_amount || 0).toFixed(2)),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || row.created_at || new Date().toISOString())
+  };
+}
+
+export function digitalMenuOrderToRow(barbershopId: string, order: DigitalMenuOrder, stringifyJson = false) {
+  return {
+    id: order.id,
+    barbershop_id: barbershopId,
+    order_number: order.orderNumber,
+    tracking_token: order.trackingToken || null,
+    customer_name: order.customerName,
+    customer_phone: order.customerPhone || '',
+    fulfillment_type: order.fulfillmentType || 'delivery',
+    delivery_address: stringifyJson
+      ? (order.deliveryAddress ? JSON.stringify(order.deliveryAddress) : null)
+      : (order.deliveryAddress || null),
+    payment_method: order.paymentMethod || 'pix',
+    change_for:
+      order.changeFor !== null && order.changeFor !== undefined && Number.isFinite(Number(order.changeFor))
+        ? Number(order.changeFor)
+        : null,
+    notes: order.notes || '',
+    source: order.source || 'cardapio',
+    status: order.status || 'pending',
+    status_history: stringifyJson
+      ? JSON.stringify(order.statusHistory || {})
+      : (order.statusHistory || {}),
+    estimated_delivery_time: order.estimatedDeliveryTime || '',
+    estimated_delivery_start: order.estimatedDeliveryStart || null,
+    estimated_delivery_end: order.estimatedDeliveryEnd || null,
+    items: stringifyJson
+      ? JSON.stringify(Array.isArray(order.items) ? order.items : [])
+      : (Array.isArray(order.items) ? order.items : []),
+    items_count: Math.max(0, Math.floor(Number(order.itemsCount) || 0)),
+    subtotal: Number(Number(order.subtotal || 0).toFixed(2)),
+    delivery_fee: Number(Number(order.deliveryFee || 0).toFixed(2)),
+    total_amount: Number(Number(order.totalAmount || 0).toFixed(2)),
+    created_at: order.createdAt || new Date().toISOString(),
+    updated_at: order.updatedAt || new Date().toISOString()
+  };
+}
+
+export function mapRowToVirtualStoreOrder(row: any): VirtualStoreOrder {
+  const items = parseJsonField<VirtualStoreOrder['items']>(row.items, []);
+  return {
+    id: String(row.id || ''),
+    orderNumber: String(row.order_number || ''),
+    customerName: String(row.customer_name || ''),
+    customerPhone: String(row.customer_phone || ''),
+    customerNotes: String(row.customer_notes || ''),
+    paymentMethod: (row.payment_method || 'whatsapp') as VirtualStoreOrder['paymentMethod'],
+    source: row.source === 'manual' ? 'manual' : 'vitrine',
+    status: (row.status || 'pending') as VirtualStoreOrder['status'],
+    items: Array.isArray(items) ? items : [],
+    itemsCount: Math.max(0, Math.floor(Number(row.items_count) || 0)),
+    totalAmount: Number(Number(row.total_amount || 0).toFixed(2)),
+    createdAt: String(row.created_at || new Date().toISOString()),
+    updatedAt: String(row.updated_at || row.created_at || new Date().toISOString())
+  };
+}
+
+export function virtualStoreOrderToRow(barbershopId: string, order: VirtualStoreOrder, stringifyJson = false) {
+  return {
+    id: order.id,
+    barbershop_id: barbershopId,
+    order_number: order.orderNumber,
+    customer_name: order.customerName,
+    customer_phone: order.customerPhone || '',
+    customer_notes: order.customerNotes || '',
+    payment_method: order.paymentMethod || 'whatsapp',
+    source: order.source || 'vitrine',
+    status: order.status || 'pending',
+    items: stringifyJson
+      ? JSON.stringify(Array.isArray(order.items) ? order.items : [])
+      : (Array.isArray(order.items) ? order.items : []),
+    items_count: Math.max(0, Math.floor(Number(order.itemsCount) || 0)),
+    total_amount: Number(Number(order.totalAmount || 0).toFixed(2)),
+    created_at: order.createdAt || new Date().toISOString(),
+    updated_at: order.updatedAt || new Date().toISOString()
+  };
+}
 
 export interface ClinicalNote {
   id: string;
@@ -1603,7 +1786,9 @@ export const nicheDb = {
       'barber_accounts',
       'saas_payments',
       'whatsapp_integrations',
-      'whatsapp_logs'
+      'whatsapp_logs',
+      'digital_menu_orders',
+      'virtual_store_orders'
     ]);
     for (const table of shopTables) {
       if (!/^[a-z_]+$/.test(table)) continue;
@@ -2087,7 +2272,9 @@ export const nicheDb = {
       'security_logs',
       'affiliates',
       'affiliate_referrals',
-      'affiliate_commissions'
+      'affiliate_commissions',
+      'digital_menu_orders',
+      'virtual_store_orders'
     ];
     const result: Record<string, any[]> = {};
     for (const table of tables) {
@@ -2099,5 +2286,155 @@ export const nicheDb = {
       }
     }
     return result;
+  },
+
+  // --- DIGITAL MENU ORDERS (CARDÁPIO DIGITAL) ---
+  upsertDigitalMenuOrder(barbershopId: string, order: DigitalMenuOrder): DigitalMenuOrder {
+    const row = digitalMenuOrderToRow(barbershopId, order, true);
+    db.prepare(`
+      INSERT INTO digital_menu_orders (
+        id, barbershop_id, order_number, tracking_token, customer_name, customer_phone,
+        fulfillment_type, delivery_address, payment_method, change_for, notes, source,
+        status, status_history, estimated_delivery_time, estimated_delivery_start,
+        estimated_delivery_end, items, items_count, subtotal, delivery_fee,
+        total_amount, created_at, updated_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        order_number = excluded.order_number,
+        tracking_token = excluded.tracking_token,
+        customer_name = excluded.customer_name,
+        customer_phone = excluded.customer_phone,
+        fulfillment_type = excluded.fulfillment_type,
+        delivery_address = excluded.delivery_address,
+        payment_method = excluded.payment_method,
+        change_for = excluded.change_for,
+        notes = excluded.notes,
+        source = excluded.source,
+        status = excluded.status,
+        status_history = excluded.status_history,
+        estimated_delivery_time = excluded.estimated_delivery_time,
+        estimated_delivery_start = excluded.estimated_delivery_start,
+        estimated_delivery_end = excluded.estimated_delivery_end,
+        items = excluded.items,
+        items_count = excluded.items_count,
+        subtotal = excluded.subtotal,
+        delivery_fee = excluded.delivery_fee,
+        total_amount = excluded.total_amount,
+        updated_at = excluded.updated_at
+    `).run(
+      row.id,
+      row.barbershop_id,
+      row.order_number,
+      row.tracking_token,
+      row.customer_name,
+      row.customer_phone,
+      row.fulfillment_type,
+      row.delivery_address,
+      row.payment_method,
+      row.change_for,
+      row.notes,
+      row.source,
+      row.status,
+      row.status_history,
+      row.estimated_delivery_time,
+      row.estimated_delivery_start,
+      row.estimated_delivery_end,
+      row.items,
+      row.items_count,
+      row.subtotal,
+      row.delivery_fee,
+      row.total_amount,
+      row.created_at,
+      row.updated_at
+    );
+    return order;
+  },
+
+  getDigitalMenuOrdersByShop(barbershopId: string): DigitalMenuOrder[] {
+    const rows = db
+      .prepare(`SELECT * FROM digital_menu_orders WHERE barbershop_id = ? ORDER BY created_at DESC`)
+      .all(barbershopId) as any[];
+    return rows.map(mapRowToDigitalMenuOrder);
+  },
+
+  getDigitalMenuOrderByNumberOrId(barbershopId: string, orderNumberOrId: string): DigitalMenuOrder | null {
+    const raw = String(orderNumberOrId || '').trim();
+    if (!raw) return null;
+    const upper = raw.toUpperCase();
+    const row = db
+      .prepare(
+        `SELECT * FROM digital_menu_orders
+         WHERE barbershop_id = ? AND (UPPER(order_number) = ? OR id = ?)
+         LIMIT 1`
+      )
+      .get(barbershopId, upper, raw) as any;
+    return row ? mapRowToDigitalMenuOrder(row) : null;
+  },
+
+  deleteDigitalMenuOrder(barbershopId: string, orderId: string): boolean {
+    const res = db
+      .prepare(`DELETE FROM digital_menu_orders WHERE barbershop_id = ? AND id = ?`)
+      .run(barbershopId, orderId);
+    return Number(res.changes || 0) > 0;
+  },
+
+  // --- VIRTUAL STORE ORDERS (LOJA VIRTUAL) ---
+  upsertVirtualStoreOrder(barbershopId: string, order: VirtualStoreOrder): VirtualStoreOrder {
+    const row = virtualStoreOrderToRow(barbershopId, order, true);
+    db.prepare(`
+      INSERT INTO virtual_store_orders (
+        id, barbershop_id, order_number, customer_name, customer_phone,
+        customer_notes, payment_method, source, status, items,
+        items_count, total_amount, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        order_number = excluded.order_number,
+        customer_name = excluded.customer_name,
+        customer_phone = excluded.customer_phone,
+        customer_notes = excluded.customer_notes,
+        payment_method = excluded.payment_method,
+        source = excluded.source,
+        status = excluded.status,
+        items = excluded.items,
+        items_count = excluded.items_count,
+        total_amount = excluded.total_amount,
+        updated_at = excluded.updated_at
+    `).run(
+      row.id,
+      row.barbershop_id,
+      row.order_number,
+      row.customer_name,
+      row.customer_phone,
+      row.customer_notes,
+      row.payment_method,
+      row.source,
+      row.status,
+      row.items,
+      row.items_count,
+      row.total_amount,
+      row.created_at,
+      row.updated_at
+    );
+    return order;
+  },
+
+  getVirtualStoreOrdersByShop(barbershopId: string): VirtualStoreOrder[] {
+    const rows = db
+      .prepare(`SELECT * FROM virtual_store_orders WHERE barbershop_id = ? ORDER BY created_at DESC`)
+      .all(barbershopId) as any[];
+    return rows.map(mapRowToVirtualStoreOrder);
+  },
+
+  deleteVirtualStoreOrder(barbershopId: string, orderId: string): boolean {
+    const res = db
+      .prepare(`DELETE FROM virtual_store_orders WHERE barbershop_id = ? AND id = ?`)
+      .run(barbershopId, orderId);
+    return Number(res.changes || 0) > 0;
   }
 };

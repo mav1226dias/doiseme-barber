@@ -1,5 +1,5 @@
 import { Link, useLocation } from 'react-router-dom';
-import { Palette, Layers, Package, ExternalLink, Copy, Check } from 'lucide-react';
+import { BarChart3, Palette, Layers, Package, ExternalLink, Copy, Check } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 
@@ -11,6 +11,7 @@ interface StoreAdminHeaderProps {
 }
 
 const STORE_TABS = [
+  { path: '/admin/loja/dashboard', label: 'Dashboard & Pedidos', icon: BarChart3 },
   { path: '/admin/loja/layout', label: 'Layout da Loja', icon: Palette },
   { path: '/admin/loja/categorias', label: 'Categorias', icon: Layers },
   { path: '/admin/loja/estoque', label: 'Estoque e Valores', icon: Package }

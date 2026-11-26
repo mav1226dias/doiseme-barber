@@ -3,7 +3,7 @@ import {
   Shield, Users, Server, Database, Activity, Lock, Plus, Globe, Mail, Key, Trash2,
   ShieldCheck, ShieldAlert, Calendar, ExternalLink, Unlock, CheckCircle2, XCircle, Sparkles,
   Cloud, Copy, RefreshCw, ChevronDown, ChevronUp, AlertTriangle, MessageCircle, Save, CreditCard, Clock, Bot,
-  TrendingUp, DollarSign, Filter, Phone, SlidersHorizontal, Search, X, Send, Handshake, Eye, MousePointerClick, Download, Store
+  TrendingUp, DollarSign, Filter, Phone, SlidersHorizontal, Search, X, Send, Handshake, Eye, MousePointerClick, Download, Store, UtensilsCrossed
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
@@ -167,6 +167,13 @@ export default function MasterAdmin() {
   const [togglingStoreShopId, setTogglingStoreShopId] = useState<string | null>(null);
   const [loadingFeatureFlags, setLoadingFeatureFlags] = useState(true);
   const [savingVirtualStoreFlag, setSavingVirtualStoreFlag] = useState(false);
+
+  // Feature Flag: liberação do Cardápio Virtual por estabelecimento específico (ou global)
+  const [digitalMenuEnabledForAll, setDigitalMenuEnabledForAll] = useState(false);
+  const [digitalMenuEnabledShopIds, setDigitalMenuEnabledShopIds] = useState<string[]>([]);
+  const [selectedMenuShopId, setSelectedMenuShopId] = useState<string>('');
+  const [togglingMenuShopId, setTogglingMenuShopId] = useState<string | null>(null);
+  const [savingDigitalMenuFlag, setSavingDigitalMenuFlag] = useState(false);
 
   // Evolution API v2 (Parte 6 — oculta temporariamente até ativação da VPS)
   const showEvolutionSetup = false;
@@ -533,6 +540,8 @@ export default function MasterAdmin() {
         const data = await res.json();
         setVirtualStoreEnabledForAll(Boolean(data.virtualStoreEnabledForAll));
         setVirtualStoreEnabledShopIds(Array.isArray(data.enabledShopIds) ? data.enabledShopIds : []);
+        setDigitalMenuEnabledForAll(Boolean(data.digitalMenuEnabledForAll));
+        setDigitalMenuEnabledShopIds(Array.isArray(data.digitalMenuEnabledShopIds) ? data.digitalMenuEnabledShopIds : []);
       }
     } catch (e) {
       console.error('Failed to load master feature flags:', e);
@@ -620,6 +629,88 @@ export default function MasterAdmin() {
       toast.error('Erro de conexão ao salvar configuração da Loja Virtual.');
     } finally {
       setSavingVirtualStoreFlag(false);
+    }
+  };
+
+  const handleToggleShopDigitalMenu = async (shopId: string, shopName: string, currentlyEnabled: boolean) => {
+    const token = localStorage.getItem('token');
+    const nextEnabled = !currentlyEnabled;
+    setTogglingMenuShopId(shopId);
+    try {
+      const res = await fetch(`/api/admin/master/shops/${shopId}/digital-menu`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ enabled: nextEnabled })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'Não foi possível alterar o Cardápio Virtual para este estabelecimento.');
+        return;
+      }
+      const nextIds = Array.isArray(data.digitalMenuEnabledShopIds)
+        ? data.digitalMenuEnabledShopIds
+        : nextEnabled
+          ? Array.from(new Set([...digitalMenuEnabledShopIds, shopId]))
+          : digitalMenuEnabledShopIds.filter((id) => id !== shopId);
+      setDigitalMenuEnabledShopIds(nextIds);
+      setShops((prev) =>
+        prev.map((s) => (s.id === shopId ? { ...s, digital_menu_enabled: nextEnabled } : s))
+      );
+      if (nextEnabled && selectedMenuShopId === shopId) {
+        setSelectedMenuShopId('');
+      }
+      toast.success(
+        nextEnabled
+          ? `Cardápio Virtual liberado para "${shopName}"!`
+          : `Cardápio Virtual desativado para "${shopName}".`
+      );
+    } catch {
+      toast.error('Erro de conexão ao atualizar Cardápio Virtual do estabelecimento.');
+    } finally {
+      setTogglingMenuShopId(null);
+    }
+  };
+
+  const handleToggleDigitalMenuForAll = async () => {
+    const token = localStorage.getItem('token');
+    const nextValue = !digitalMenuEnabledForAll;
+    setSavingDigitalMenuFlag(true);
+    try {
+      const res = await fetch('/api/admin/master/feature-flags', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ digitalMenuEnabledForAll: nextValue })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data.error || 'Não foi possível alterar a liberação do Cardápio Virtual.');
+        return;
+      }
+      const savedValue = Boolean(data.digitalMenuEnabledForAll);
+      setDigitalMenuEnabledForAll(savedValue);
+      if (Array.isArray(data.digitalMenuEnabledShopIds)) {
+        setDigitalMenuEnabledShopIds(data.digitalMenuEnabledShopIds);
+      }
+      window.dispatchEvent(
+        new CustomEvent('doiseme:feature-flags-updated', {
+          detail: { digitalMenuEnabledForAll: savedValue }
+        })
+      );
+      toast.success(
+        savedValue
+          ? 'Cardápio Virtual liberado globalmente para todos os estabelecimentos!'
+          : 'Liberação global do Cardápio Virtual desativada.'
+      );
+    } catch {
+      toast.error('Erro de conexão ao salvar configuração do Cardápio Virtual.');
+    } finally {
+      setSavingDigitalMenuFlag(false);
     }
   };
 
@@ -1540,6 +1631,136 @@ export default function MasterAdmin() {
                       <span
                         className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
                           virtualStoreEnabledForAll ? 'translate-x-5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </label>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Liberação do Cardápio Virtual por Estabelecimento */}
+          {(() => {
+            const clientShops = shops.filter((s) => s.id !== 'shop-1');
+            const unlockedMenuShops = clientShops.filter((s) => digitalMenuEnabledShopIds.includes(s.id));
+            const lockedMenuShops = clientShops.filter((s) => !digitalMenuEnabledShopIds.includes(s.id));
+            const selectedMenuObj = lockedMenuShops.find((s) => s.id === selectedMenuShopId) || null;
+
+            return (
+              <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200 dark:border-zinc-800 p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      digitalMenuEnabledForAll || unlockedMenuShops.length > 0
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-[#EA1D2C]/12 text-[#EA1D2C] dark:text-[#D4AF37]'
+                    }`}>
+                      <UtensilsCrossed className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-bold text-gray-900 dark:text-white">
+                          Liberação do Cardápio Virtual (WhatsApp) por Estabelecimento
+                        </h2>
+                        <span className="text-xs font-semibold text-gray-500 dark:text-zinc-400">
+                          ·{' '}
+                          {loadingFeatureFlags
+                            ? 'Verificando...'
+                            : digitalMenuEnabledForAll
+                              ? 'Liberado para todos'
+                              : unlockedMenuShops.length > 0
+                                ? `${unlockedMenuShops.length} ${unlockedMenuShops.length === 1 ? 'estabelecimento liberado' : 'estabelecimentos liberados'}`
+                                : 'Somente Admin Master'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-500 dark:text-zinc-400 mt-1">
+                        Escolha estabelecimentos específicos para liberar o Cardápio Virtual estilo Anota AI (pedidos por WhatsApp com adicionais e taxa de entrega).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      aria-label="Selecionar estabelecimento para liberar Cardápio Virtual"
+                      value={selectedMenuShopId}
+                      onChange={(e) => setSelectedMenuShopId(e.target.value)}
+                      disabled={loadingFeatureFlags || lockedMenuShops.length === 0}
+                      className="min-h-[40px] max-w-[260px] bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-xs font-medium text-gray-900 dark:text-gray-100 outline-none focus:border-[#D4AF37] disabled:opacity-50"
+                    >
+                      <option value="">
+                        {lockedMenuShops.length === 0
+                          ? 'Todos estabelecimentos já liberados'
+                          : 'Selecione um estabelecimento...'}
+                      </option>
+                      {lockedMenuShops.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} (/b/{s.slug})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!selectedMenuObj || togglingMenuShopId !== null}
+                      onClick={() => {
+                        if (!selectedMenuObj) return;
+                        handleToggleShopDigitalMenu(selectedMenuObj.id, selectedMenuObj.name, false);
+                      }}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-black dark:bg-[#D4AF37] text-white dark:text-black text-xs font-bold hover:opacity-90 disabled:opacity-40 transition-opacity whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {togglingMenuShopId && togglingMenuShopId === selectedMenuShopId ? 'Liberando...' : 'Liberar'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-gray-100 dark:border-zinc-800/80">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400 dark:text-zinc-500">
+                      Liberados individualmente:
+                    </span>
+                    {unlockedMenuShops.length === 0 ? (
+                      <span className="text-xs text-gray-500 dark:text-zinc-400">
+                        Nenhum estabelecimento selecionado ainda.
+                      </span>
+                    ) : (
+                      unlockedMenuShops.map((s) => (
+                        <span
+                          key={s.id}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs font-semibold text-emerald-800 dark:text-emerald-300"
+                        >
+                          <span>{s.name}</span>
+                          <button
+                            type="button"
+                            disabled={togglingMenuShopId === s.id}
+                            onClick={() => handleToggleShopDigitalMenu(s.id, s.name, true)}
+                            aria-label={`Remover acesso do Cardápio Virtual de ${s.name}`}
+                            title={`Remover liberação de ${s.name}`}
+                            className="p-0.5 rounded hover:bg-emerald-200/70 dark:hover:bg-emerald-900/80 transition-colors disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-gray-600 dark:text-zinc-300 cursor-pointer shrink-0 select-none">
+                    <span>Liberar para todos</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={digitalMenuEnabledForAll}
+                      aria-label="Liberar Cardápio Virtual para todos os estabelecimentos"
+                      disabled={loadingFeatureFlags || savingDigitalMenuFlag}
+                      onClick={handleToggleDigitalMenuForAll}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#D4AF37] disabled:opacity-50 ${
+                        digitalMenuEnabledForAll ? 'bg-emerald-500' : 'bg-gray-300 dark:bg-zinc-700'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                          digitalMenuEnabledForAll ? 'translate-x-5' : 'translate-x-0.5'
                         }`}
                       />
                     </button>
@@ -2659,36 +2880,68 @@ export default function MasterAdmin() {
                         </button>
 
                         {shop.id === 'shop-1' ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9A7410] dark:text-[#D4AF37] mt-0.5">
-                            <Store className="w-3 h-3" /> Loja Virtual (Master)
-                          </span>
+                          <div className="flex flex-col gap-0.5 mt-0.5">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9A7410] dark:text-[#D4AF37]">
+                              <Store className="w-3 h-3" /> Loja Virtual (Master)
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9A7410] dark:text-[#D4AF37]">
+                              <UtensilsCrossed className="w-3 h-3" /> Cardápio Virtual (Master)
+                            </span>
+                          </div>
                         ) : (
                           (() => {
                             const isShopStoreEnabled = virtualStoreEnabledShopIds.includes(shop.id);
                             const isStoreBusy = togglingStoreShopId === shop.id;
+                            const isShopMenuEnabled = digitalMenuEnabledShopIds.includes(shop.id);
+                            const isMenuBusy = togglingMenuShopId === shop.id;
                             return (
-                              <button
-                                type="button"
-                                disabled={isStoreBusy}
-                                onClick={() => handleToggleShopVirtualStore(shop.id, shop.name, isShopStoreEnabled)}
-                                title={
-                                  isShopStoreEnabled
-                                    ? 'Clique para remover o acesso à Loja Virtual deste estabelecimento'
-                                    : 'Clique para liberar a Loja Virtual para este estabelecimento'
-                                }
-                                className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap w-fit disabled:opacity-50 ${
-                                  isShopStoreEnabled
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
-                                    : 'bg-gray-50 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-[#D4AF37] hover:text-gray-900 dark:hover:text-white'
-                                }`}
-                              >
-                                <Store className="w-3 h-3" />
-                                {isStoreBusy
-                                  ? 'Salvando...'
-                                  : isShopStoreEnabled
-                                    ? 'Loja Virtual: Liberada'
-                                    : 'Liberar Loja Virtual'}
-                              </button>
+                              <div className="flex flex-col gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isStoreBusy}
+                                  onClick={() => handleToggleShopVirtualStore(shop.id, shop.name, isShopStoreEnabled)}
+                                  title={
+                                    isShopStoreEnabled
+                                      ? 'Clique para remover o acesso à Loja Virtual deste estabelecimento'
+                                      : 'Clique para liberar a Loja Virtual para este estabelecimento'
+                                  }
+                                  className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap w-fit disabled:opacity-50 ${
+                                    isShopStoreEnabled
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                                      : 'bg-gray-50 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-[#D4AF37] hover:text-gray-900 dark:hover:text-white'
+                                  }`}
+                                >
+                                  <Store className="w-3 h-3" />
+                                  {isStoreBusy
+                                    ? 'Salvando...'
+                                    : isShopStoreEnabled
+                                      ? 'Loja Virtual: Liberada'
+                                      : 'Liberar Loja Virtual'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={isMenuBusy}
+                                  onClick={() => handleToggleShopDigitalMenu(shop.id, shop.name, isShopMenuEnabled)}
+                                  title={
+                                    isShopMenuEnabled
+                                      ? 'Clique para remover o acesso ao Cardápio Virtual deste estabelecimento'
+                                      : 'Clique para liberar o Cardápio Virtual para este estabelecimento'
+                                  }
+                                  className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap w-fit disabled:opacity-50 ${
+                                    isShopMenuEnabled
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                                      : 'bg-gray-50 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 border-gray-200 dark:border-zinc-700 hover:border-[#D4AF37] hover:text-gray-900 dark:hover:text-white'
+                                  }`}
+                                >
+                                  <UtensilsCrossed className="w-3 h-3" />
+                                  {isMenuBusy
+                                    ? 'Salvando...'
+                                    : isShopMenuEnabled
+                                      ? 'Cardápio: Liberado'
+                                      : 'Liberar Cardápio'}
+                                </button>
+                              </div>
                             );
                           })()
                         )}

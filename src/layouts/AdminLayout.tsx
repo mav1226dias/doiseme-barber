@@ -20,9 +20,12 @@ import {
   Crown,
   ArrowRight,
   Check,
+  BarChart3,
   Palette,
   Layers,
-  Package
+  Package,
+  UtensilsCrossed,
+  SlidersHorizontal
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTheme } from '../context/ThemeContext';
@@ -53,6 +56,8 @@ export default function AdminLayout() {
   const [trialDaysRemaining, setTrialDaysRemaining] = useState<number>(7);
   const [virtualStoreEnabledForAll, setVirtualStoreEnabledForAll] = useState(false);
   const [canAccessVirtualStore, setCanAccessVirtualStore] = useState(initialSession.role === 'master');
+  const [digitalMenuEnabledForAll, setDigitalMenuEnabledForAll] = useState(false);
+  const [canAccessDigitalMenu, setCanAccessDigitalMenu] = useState(initialSession.role === 'master');
   const [shopInfoLoaded, setShopInfoLoaded] = useState(false);
 
   useEffect(() => {
@@ -111,13 +116,26 @@ export default function AdminLayout() {
         const canAccessStore =
           resolvedRole === 'master' ||
           Boolean(data?.can_access_virtual_store);
+        const menuEnabledForAll = Boolean(data?.digital_menu_enabled_for_all);
+        const canAccessMenu =
+          resolvedRole === 'master' ||
+          Boolean(data?.can_access_digital_menu);
         setVirtualStoreEnabledForAll(enabledForAll);
         setCanAccessVirtualStore(canAccessStore);
+        setDigitalMenuEnabledForAll(menuEnabledForAll);
+        setCanAccessDigitalMenu(canAccessMenu);
         setShopInfoLoaded(true);
         if (
           resolvedRole !== 'master' &&
           !canAccessStore &&
           window.location.pathname.startsWith('/admin/loja')
+        ) {
+          navigate(getHomePathForRole(resolvedRole), { replace: true });
+        }
+        if (
+          resolvedRole !== 'master' &&
+          !canAccessMenu &&
+          window.location.pathname.startsWith('/admin/cardapio')
         ) {
           navigate(getHomePathForRole(resolvedRole), { replace: true });
         }
@@ -166,12 +184,20 @@ export default function AdminLayout() {
 
   useEffect(() => {
     const onFlagsUpdated = (evt: Event) => {
-      const customEvt = evt as CustomEvent<{ virtualStoreEnabledForAll?: boolean }>;
+      const customEvt = evt as CustomEvent<{
+        virtualStoreEnabledForAll?: boolean;
+        digitalMenuEnabledForAll?: boolean;
+      }>;
+      const session = getSessionAuth();
       if (typeof customEvt.detail?.virtualStoreEnabledForAll === 'boolean') {
         const nextFlag = customEvt.detail.virtualStoreEnabledForAll;
         setVirtualStoreEnabledForAll(nextFlag);
-        const session = getSessionAuth();
         setCanAccessVirtualStore(session.role === 'master' || (session.role === 'admin' && nextFlag));
+      }
+      if (typeof customEvt.detail?.digitalMenuEnabledForAll === 'boolean') {
+        const nextMenuFlag = customEvt.detail.digitalMenuEnabledForAll;
+        setDigitalMenuEnabledForAll(nextMenuFlag);
+        setCanAccessDigitalMenu(session.role === 'master' || (session.role === 'admin' && nextMenuFlag));
       }
     };
     window.addEventListener('doiseme:feature-flags-updated', onFlagsUpdated);
@@ -201,6 +227,15 @@ export default function AdminLayout() {
       navigate(getHomePathForRole(currentRole), { replace: true });
       return;
     }
+    if (
+      location.pathname.startsWith('/admin/cardapio') &&
+      currentRole !== 'master' &&
+      shopInfoLoaded &&
+      !canAccessDigitalMenu
+    ) {
+      navigate(getHomePathForRole(currentRole), { replace: true });
+      return;
+    }
 
     const barberAllowedPaths = ['/admin/agenda', '/admin/clients', '/admin/comissoes'];
     if (currentRole === 'barber' && !barberAllowedPaths.includes(location.pathname)) {
@@ -216,7 +251,7 @@ export default function AdminLayout() {
     ) {
       navigate('/admin/assinatura', { replace: true });
     }
-  }, [location.pathname, isMaster, userRole, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, navigate]);
+  }, [location.pathname, isMaster, userRole, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, canAccessDigitalMenu, navigate]);
 
   const handleLogout = async () => {
     try {
@@ -313,9 +348,22 @@ export default function AdminLayout() {
     navSections.push({
       title: !isMaster || virtualStoreEnabledForAll ? 'Loja Virtual' : 'Loja Virtual (Teste)',
       items: [
+        { path: '/admin/loja/dashboard', icon: BarChart3, label: 'Dashboard & Pedidos' },
         { path: '/admin/loja/layout', icon: Palette, label: 'Layout da Loja' },
         { path: '/admin/loja/categorias', icon: Layers, label: 'Categorias' },
         { path: '/admin/loja/estoque', icon: Package, label: 'Estoque e Valores' }
+      ]
+    });
+  }
+
+  if (canAccessDigitalMenu && userRole !== 'barber') {
+    navSections.push({
+      title: !isMaster || digitalMenuEnabledForAll ? 'Cardápio Virtual' : 'Cardápio Virtual (Teste)',
+      items: [
+        { path: '/admin/cardapio/dashboard', icon: BarChart3, label: 'Dashboard & Pedidos' },
+        { path: '/admin/cardapio/layout', icon: SlidersHorizontal, label: 'Layout & Entrega' },
+        { path: '/admin/cardapio/categorias', icon: Layers, label: 'Categorias' },
+        { path: '/admin/cardapio/itens', icon: UtensilsCrossed, label: 'Itens & Adicionais' }
       ]
     });
   }
@@ -342,6 +390,14 @@ export default function AdminLayout() {
     liveSession.role !== 'master' &&
     shopInfoLoaded &&
     !canAccessVirtualStore
+  ) {
+    return <Navigate to={getHomePathForRole(liveSession.role)} replace />;
+  }
+  if (
+    location.pathname.startsWith('/admin/cardapio') &&
+    liveSession.role !== 'master' &&
+    shopInfoLoaded &&
+    !canAccessDigitalMenu
   ) {
     return <Navigate to={getHomePathForRole(liveSession.role)} replace />;
   }

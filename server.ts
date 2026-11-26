@@ -24,18 +24,51 @@ import {
   VIRTUAL_STORE_PUBLIC_ROLLOUT_KEY,
   adjustStoreProductStock,
   canAccessVirtualStorePanel,
+  computeStoreDashboardMetrics,
+  createStoreOrder,
   deleteStoreCategory,
+  deleteStoreOrder,
   deleteStoreProduct,
+  filterStoreOrders,
   getPublicStoreSummary,
   getPublicStorefrontPayload,
   getVirtualStoreFromConfig,
   parseVirtualStoreEnabledShops,
   parseVirtualStoreRolloutFlag,
+  updateStoreOrderStatus,
   updateVirtualStoreLayout,
   upsertStoreCategory,
-  upsertStoreProduct
+  upsertStoreProduct,
+  type StoreOrderDateFilter,
+  type VirtualStoreOrder,
+  type VirtualStoreOrderStatus
 } from './src/lib/virtualStore.js';
 import { buildDemoVirtualStoreConfig } from './src/lib/virtualStoreDemo.js';
+import {
+  DIGITAL_MENU_ENABLED_SHOPS_KEY,
+  DIGITAL_MENU_PUBLIC_ROLLOUT_KEY,
+  canAccessDigitalMenuPanel,
+  computeDigitalMenuDashboardMetrics,
+  createDigitalMenuOrder,
+  deleteDigitalMenuOrder,
+  deleteMenuCategory,
+  deleteMenuItem,
+  filterDigitalMenuOrders,
+  getDigitalMenuFromConfig,
+  getPublicDigitalMenuPayload,
+  getPublicDigitalMenuSummary,
+  getPublicTrackedOrderPayload,
+  parseDigitalMenuEnabledShops,
+  parseDigitalMenuRolloutFlag,
+  updateDigitalMenuLayout,
+  updateDigitalMenuOrderStatus,
+  upsertMenuCategory,
+  upsertMenuItem,
+  type DigitalMenuDateFilter,
+  type DigitalMenuOrder,
+  type DigitalMenuOrderStatus
+} from './src/lib/digitalMenu.js';
+import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
 import {
   AffiliateCodeSchema,
   AffiliateLoginSchema,
@@ -646,18 +679,134 @@ async function startServer() {
   };
 
   const saveRawShopConfig = async (shopId: string, nextConfig: Record<string, any>): Promise<void> => {
-    const { error } = await supabase
+    const serialized = JSON.stringify(nextConfig);
+    const now = new Date().toISOString();
+
+    const { data: existingRow, error: lookupErr } = await supabase
       .from('shop_settings')
-      .upsert(
-        {
-          id: crypto.randomUUID(),
-          barbershop_id: shopId,
-          config: JSON.stringify(nextConfig),
-          updated_at: new Date().toISOString()
-        },
-        { onConflict: 'barbershop_id' }
-      );
-    if (error) throw error;
+      .select('id')
+      .eq('barbershop_id', shopId)
+      .maybeSingle();
+
+    if (lookupErr) throw lookupErr;
+
+    if (existingRow?.id) {
+      const { error: updateErr } = await supabase
+        .from('shop_settings')
+        .update({ config: serialized, updated_at: now })
+        .eq('barbershop_id', shopId);
+      if (updateErr) throw updateErr;
+      return;
+    }
+
+    const { error: insertErr } = await supabase
+      .from('shop_settings')
+      .insert({
+        id: crypto.randomUUID(),
+        barbershop_id: shopId,
+        config: serialized,
+        updated_at: now
+      });
+    if (insertErr) throw insertErr;
+  };
+
+  const mergeOrdersById = <T extends { id: string; createdAt?: string; updatedAt?: string }>(
+    primary: T[],
+    legacy: T[]
+  ): T[] => {
+    const byId = new Map<string, T>();
+    for (const item of legacy) {
+      if (item?.id) byId.set(item.id, item);
+    }
+    for (const item of primary) {
+      if (!item?.id) continue;
+      const prev = byId.get(item.id);
+      if (!prev) {
+        byId.set(item.id, item);
+        continue;
+      }
+      const prevTs = Date.parse(prev.updatedAt || prev.createdAt || '') || 0;
+      const currTs = Date.parse(item.updatedAt || item.createdAt || '') || 0;
+      if (currTs >= prevTs) {
+        byId.set(item.id, item);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      const tsA = Date.parse(a.createdAt || '') || 0;
+      const tsB = Date.parse(b.createdAt || '') || 0;
+      return tsB - tsA;
+    });
+  };
+
+  const computeNextOrderSeq = (
+    orders: Array<{ orderNumber?: string }>,
+    prefix: string,
+    currentSeq: number
+  ): number => {
+    let maxSeq = Math.max(1000, Math.floor(Number(currentSeq) || 1001) - 1);
+    const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    for (const o of orders) {
+      const match = String(o?.orderNumber || '').trim().match(regex);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (Number.isFinite(parsed) && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+    return Math.max(1001, maxSeq + 1);
+  };
+
+  const hydrateRawConfigWithMenuOrders = async (
+    shopId: string,
+    rawConfig: Record<string, any>,
+    shop: any
+  ): Promise<{ hydratedConfig: Record<string, any>; mergedOrders: DigitalMenuOrder[] }> => {
+    const currentMenu = getDigitalMenuFromConfig(rawConfig, shop);
+    let tableOrders: DigitalMenuOrder[] = [];
+    try {
+      tableOrders = await cloudNicheDb.getDigitalMenuOrdersByShop(shopId);
+    } catch (err: any) {
+      console.warn('[MENU_ORDERS_READ_WARN]', err?.message || err);
+    }
+    const mergedOrders = mergeOrdersById(tableOrders, currentMenu.orders);
+    const nextOrderSeq = computeNextOrderSeq(mergedOrders, 'CD', currentMenu.nextOrderSeq);
+    const hydratedConfig: Record<string, any> = {
+      ...DEFAULT_SETTINGS,
+      ...rawConfig,
+      _digitalMenu: {
+        ...currentMenu,
+        orders: mergedOrders,
+        nextOrderSeq
+      }
+    };
+    return { hydratedConfig, mergedOrders };
+  };
+
+  const hydrateRawConfigWithStoreOrders = async (
+    shopId: string,
+    rawConfig: Record<string, any>,
+    shop: any
+  ): Promise<{ hydratedConfig: Record<string, any>; mergedOrders: VirtualStoreOrder[] }> => {
+    const currentStore = getVirtualStoreFromConfig(rawConfig, shop);
+    let tableOrders: VirtualStoreOrder[] = [];
+    try {
+      tableOrders = await cloudNicheDb.getVirtualStoreOrdersByShop(shopId);
+    } catch (err: any) {
+      console.warn('[STORE_ORDERS_READ_WARN]', err?.message || err);
+    }
+    const mergedOrders = mergeOrdersById(tableOrders, currentStore.orders);
+    const nextOrderSeq = computeNextOrderSeq(mergedOrders, 'LJ', currentStore.nextOrderSeq);
+    const hydratedConfig: Record<string, any> = {
+      ...DEFAULT_SETTINGS,
+      ...rawConfig,
+      _virtualStore: {
+        ...currentStore,
+        orders: mergedOrders,
+        nextOrderSeq
+      }
+    };
+    return { hydratedConfig, mergedOrders };
   };
 
   const getShopSettings = async (shopId: string) => {
@@ -758,6 +907,22 @@ async function startServer() {
         details: 'Excesso de criação de agendamentos públicos'
       });
       res.status(429).json({ error: 'Muitos agendamentos em sequência. Aguarde alguns minutos.' });
+    }
+  });
+
+  const trackingLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 180,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: false,
+    handler: (req, res) => {
+      recordSecurityEvent(req, {
+        eventType: 'RATE_LIMIT_TRACKING',
+        severity: 'low',
+        details: 'Excesso de consultas de acompanhamento de pedido'
+      });
+      res.status(429).json({ error: 'Muitas consultas de acompanhamento em sequência. Aguarde alguns instantes.' });
     }
   });
 
@@ -1068,6 +1233,69 @@ async function startServer() {
     });
   };
 
+  // Global & Per-Shop Feature Flag: Cardápio Virtual (estilo Anota AI)
+  const isDigitalMenuEnabledForAllAdmins = async (): Promise<boolean> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(DIGITAL_MENU_PUBLIC_ROLLOUT_KEY);
+      return parseDigitalMenuRolloutFlag(raw);
+    } catch {
+      return false;
+    }
+  };
+
+  const getDigitalMenuEnabledShopIds = async (): Promise<string[]> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(DIGITAL_MENU_ENABLED_SHOPS_KEY);
+      return parseDigitalMenuEnabledShops(raw);
+    } catch {
+      return [];
+    }
+  };
+
+  const setDigitalMenuEnabledForShop = async (shopId: string, enabled: boolean): Promise<string[]> => {
+    const cleanId = String(shopId || '').trim();
+    const current = await getDigitalMenuEnabledShopIds();
+    const nextSet = new Set(current);
+    if (enabled && cleanId) {
+      nextSet.add(cleanId);
+    } else if (cleanId) {
+      nextSet.delete(cleanId);
+    }
+    const nextList = Array.from(nextSet);
+    await cloudNicheDb.setPlatformSetting(DIGITAL_MENU_ENABLED_SHOPS_KEY, JSON.stringify(nextList));
+    return nextList;
+  };
+
+  const requireDigitalMenuAccess = async (req: any, res: any, next: any) => {
+    if (req.user?.role === 'barber') {
+      return res.status(403).json({ error: 'Acesso restrito ao administrador do estabelecimento.' });
+    }
+    const userEmail = req.user?.email?.toLowerCase();
+    const isAuthorizedMaster = Boolean(
+      req.user?.role === 'master' && userEmail && AUTHORIZED_MASTER_EMAILS.includes(userEmail)
+    );
+    if (isAuthorizedMaster) {
+      return next();
+    }
+    const [enabledForAll, enabledShopIds] = await Promise.all([
+      isDigitalMenuEnabledForAllAdmins(),
+      getDigitalMenuEnabledShopIds()
+    ]);
+    if (
+      canAccessDigitalMenuPanel({
+        role: req.user?.role,
+        barbershopId: req.user?.barbershopId,
+        enabledForAll,
+        enabledShopIds
+      })
+    ) {
+      return next();
+    }
+    return res.status(403).json({
+      error: 'A função Cardápio Virtual não está liberada para este estabelecimento.'
+    });
+  };
+
   // Resolve Barber ID for logged-in professional
   const resolveBarberId = async (user: any): Promise<string | null> => {
     if (!user) return null;
@@ -1300,6 +1528,7 @@ async function startServer() {
 
       const rawConfig = await getRawShopConfig(shop.id);
       const virtualStoreSummary = getPublicStoreSummary(rawConfig, shop);
+      const digitalMenuSummary = getPublicDigitalMenuSummary(rawConfig, shop);
 
       return res.json({
         ...shop,
@@ -1313,7 +1542,8 @@ async function startServer() {
         textColor,
         whatsapp: shop.whatsapp || shop.phone,
         instagram: shop.instagram ? shop.instagram.replace('@', '') : null,
-        virtual_store: virtualStoreSummary
+        virtual_store: virtualStoreSummary,
+        digital_menu: digitalMenuSummary
       });
     } catch (e: any) {
       console.error('[PUBLIC_SHOP_CRASH]', e);
@@ -1354,6 +1584,250 @@ async function startServer() {
     } catch (e: any) {
       console.error('[PUBLIC_STORE_ERR]', e);
       return res.status(500).json(safeErrorResponse(e, 'Erro ao carregar loja virtual'));
+    }
+  });
+
+  // Public Virtual Storefront order creation (registers order + updates stock server-side)
+  api.post('/public/shop/:identifier/store/orders', bookingLimiter, async (req, res) => {
+    try {
+      const identifier = String(req.params.identifier || '').trim().toLowerCase();
+      if (!identifier) {
+        return res.status(400).json({ error: 'Estabelecimento inválido.' });
+      }
+      const { data: shop, error } = await supabase
+        .from('barbershops')
+        .select('id, name, slug, is_blocked, logo_url, banner_url, primary_color, secondary_color, whatsapp, phone')
+        .eq('slug', identifier)
+        .single();
+
+      if (error || !shop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+      if (shop.is_blocked) {
+        return res.status(403).json({ error: 'Esta loja está temporariamente pausada.' });
+      }
+
+      const rawConfig = await getRawShopConfig(shop.id);
+      const currentStore = getVirtualStoreFromConfig(rawConfig, shop);
+      if (!currentStore.layout.enabled) {
+        return res.status(404).json({ error: 'Loja virtual não ativada para este estabelecimento.' });
+      }
+
+      const { hydratedConfig } = await hydrateRawConfigWithStoreOrders(shop.id, rawConfig, shop);
+      const body = req.body || {};
+      const { nextConfig, order } = createStoreOrder(
+        hydratedConfig,
+        {
+          customerName: typeof body.customerName === 'string' ? sanitizePlainText(body.customerName, 100) : '',
+          customerPhone: typeof body.customerPhone === 'string' ? sanitizePlainText(body.customerPhone, 30) : '',
+          customerNotes: typeof body.customerNotes === 'string' ? sanitizePlainText(body.customerNotes, 400) : '',
+          paymentMethod: body.paymentMethod,
+          source: 'vitrine',
+          status: 'pending',
+          items: Array.isArray(body.items) ? body.items : []
+        },
+        shop
+      );
+
+      await cloudNicheDb.upsertVirtualStoreOrder(shop.id, order);
+      try {
+        await saveRawShopConfig(shop.id, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[STORE_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.status(201).json({ success: true, order });
+    } catch (e: any) {
+      return res.status(400).json({ error: e?.message || 'Não foi possível registrar o pedido.' });
+    }
+  });
+
+  // Public Digital Menu (Cardápio Virtual estilo Anota AI) by shop slug
+  api.get('/public/shop/:identifier/menu', async (req, res) => {
+    try {
+      const identifier = String(req.params.identifier || '').trim().toLowerCase();
+      const { data: shop, error } = await supabase
+        .from('barbershops')
+        .select('id, name, slug, is_blocked, logo_url, banner_url, primary_color, secondary_color, whatsapp, phone, address')
+        .eq('slug', identifier)
+        .single();
+
+      if (error || !shop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado' });
+      }
+      if (shop.is_blocked) {
+        return res.status(403).json({
+          error: 'Cardápio temporariamente indisponível',
+          details: 'Este estabelecimento está pausado no momento.'
+        });
+      }
+
+      const rawConfig = await getRawShopConfig(shop.id);
+      const payload = getPublicDigitalMenuPayload(rawConfig, shop);
+      if (!payload.layout.enabled) {
+        return res.status(404).json({
+          error: 'Cardápio virtual não ativado',
+          details: 'O cardápio virtual deste estabelecimento ainda não está publicado.'
+        });
+      }
+
+      if (!payload.layout.address && (shop as any).address) {
+        payload.layout.address = String((shop as any).address);
+      }
+
+      return res.json(payload);
+    } catch (e: any) {
+      console.error('[PUBLIC_MENU_ERR]', e);
+      return res.status(500).json(safeErrorResponse(e, 'Erro ao carregar cardápio virtual'));
+    }
+  });
+
+  // Public Digital Menu order submission (server-side price/addons/delivery calculation)
+  api.post('/public/shop/:identifier/menu/orders', bookingLimiter, async (req, res) => {
+    try {
+      const identifier = String(req.params.identifier || '').trim().toLowerCase();
+      if (!identifier) {
+        return res.status(400).json({ error: 'Estabelecimento inválido.' });
+      }
+      const { data: shop, error } = await supabase
+        .from('barbershops')
+        .select('id, name, slug, is_blocked, logo_url, banner_url, primary_color, secondary_color, whatsapp, phone')
+        .eq('slug', identifier)
+        .single();
+
+      if (error || !shop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+      if (shop.is_blocked) {
+        return res.status(403).json({ error: 'Este cardápio está temporariamente pausado.' });
+      }
+
+      const rawConfig = await getRawShopConfig(shop.id);
+      const currentMenu = getDigitalMenuFromConfig(rawConfig, shop);
+      if (!currentMenu.layout.enabled) {
+        return res.status(404).json({ error: 'Cardápio virtual não ativado para este estabelecimento.' });
+      }
+
+      const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shop.id, rawConfig, shop);
+      const body = req.body || {};
+      const addr = body.deliveryAddress && typeof body.deliveryAddress === 'object'
+        ? {
+            street: sanitizePlainText(body.deliveryAddress.street, 140),
+            number: sanitizePlainText(body.deliveryAddress.number, 30),
+            neighborhood: sanitizePlainText(body.deliveryAddress.neighborhood, 80),
+            complement: sanitizePlainText(body.deliveryAddress.complement, 120),
+            reference: sanitizePlainText(body.deliveryAddress.reference, 140)
+          }
+        : null;
+
+      const sanitizedItems = Array.isArray(body.items)
+        ? body.items.map((it: any) => ({
+            itemId: typeof it?.itemId === 'string' ? it.itemId.trim() : '',
+            quantity: Number(it?.quantity),
+            selectedAddons: Array.isArray(it?.selectedAddons) ? it.selectedAddons : [],
+            notes: typeof it?.notes === 'string' ? sanitizePlainText(it.notes, 240) : ''
+          }))
+        : [];
+
+      const { nextConfig, order } = createDigitalMenuOrder(
+        hydratedConfig,
+        {
+          customerName: sanitizePlainText(body.customerName, 100),
+          customerPhone: sanitizePlainText(body.customerPhone, 30),
+          fulfillmentType: body.fulfillmentType === 'pickup' ? 'pickup' : 'delivery',
+          deliveryAddress: addr,
+          paymentMethod: body.paymentMethod,
+          changeFor: body.changeFor,
+          notes: sanitizePlainText(body.notes, 400),
+          source: 'cardapio',
+          status: 'pending',
+          items: sanitizedItems
+        },
+        shop
+      );
+
+      await cloudNicheDb.upsertDigitalMenuOrder(shop.id, order);
+      try {
+        await saveRawShopConfig(shop.id, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.status(201).json({ success: true, order });
+    } catch (e: any) {
+      return res.status(400).json({ error: e?.message || 'Não foi possível registrar seu pedido.' });
+    }
+  });
+
+  // Public Digital Menu live order tracking (protected by per-order trackingToken, returns non-PII payload)
+  api.get('/public/shop/:identifier/menu/orders/:orderNumber', trackingLimiter, async (req, res) => {
+    try {
+      const identifier = String(req.params.identifier || '').trim().toLowerCase();
+      const orderNumberParam = String(req.params.orderNumber || '').trim().toUpperCase();
+      const providedToken = String(req.query?.token || '').trim();
+
+      if (!identifier || !orderNumberParam || providedToken.length < 8) {
+        return res.status(400).json({ error: 'Código ou token de acompanhamento inválido.' });
+      }
+
+      const { data: shop, error } = await supabase
+        .from('barbershops')
+        .select('id, name, slug, is_blocked, whatsapp, phone')
+        .eq('slug', identifier)
+        .single();
+
+      if (error || !shop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+
+      const rawConfig = await getRawShopConfig(shop.id);
+      const menu = getDigitalMenuFromConfig(rawConfig, shop);
+
+      let targetOrder: DigitalMenuOrder | null = null;
+      try {
+        targetOrder = await cloudNicheDb.getDigitalMenuOrderByNumberOrId(
+          shop.id,
+          String(req.params.orderNumber || '').trim()
+        );
+      } catch (lookupErr: any) {
+        console.warn('[MENU_ORDER_TRACK_LOOKUP_WARN]', lookupErr?.message || lookupErr);
+      }
+
+      if (!targetOrder) {
+        targetOrder =
+          menu.orders.find(
+            (o) =>
+              o.orderNumber.toUpperCase() === orderNumberParam ||
+              o.id === req.params.orderNumber
+          ) || null;
+      }
+
+      if (!targetOrder || !targetOrder.trackingToken) {
+        return res.status(404).json({ error: 'Pedido não encontrado.' });
+      }
+
+      const expectedBuf = Buffer.from(targetOrder.trackingToken, 'utf8');
+      const actualBuf = Buffer.from(providedToken, 'utf8');
+      if (
+        expectedBuf.length !== actualBuf.length ||
+        !nodeCrypto.timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        return res.status(403).json({ error: 'Token de acompanhamento inválido.' });
+      }
+
+      return res.json({
+        order: getPublicTrackedOrderPayload(targetOrder),
+        shop: {
+          name: shop.name,
+          slug: shop.slug,
+          whatsapp: menu.layout.whatsappNumber || String(shop.whatsapp || shop.phone || '')
+        },
+        layout: {
+          menuName: menu.layout.menuName,
+          estimatedDeliveryTime: menu.layout.estimatedDeliveryTime,
+          isOpen: menu.layout.isOpen
+        }
+      });
+    } catch (e: any) {
+      return res.status(500).json(safeErrorResponse(e, 'Erro ao consultar acompanhamento do pedido.'));
     }
   });
 
@@ -1601,7 +2075,15 @@ async function startServer() {
 
   api.get('/admin/shop-info', authenticateToken, async (req: any, res) => {
     try {
-      const [{ data, error }, plansMap, rawConfig, virtualStoreEnabledForAll, virtualStoreEnabledShopIds] = await Promise.all([
+      const [
+        { data, error },
+        plansMap,
+        rawConfig,
+        virtualStoreEnabledForAll,
+        virtualStoreEnabledShopIds,
+        digitalMenuEnabledForAll,
+        digitalMenuEnabledShopIds
+      ] = await Promise.all([
         supabase
           .from('barbershops')
           .select('*')
@@ -1610,7 +2092,9 @@ async function startServer() {
         getShopPlansMap(),
         getRawShopConfig(req.user.barbershopId),
         isVirtualStoreEnabledForAllAdmins(),
-        getVirtualStoreEnabledShopIds()
+        getVirtualStoreEnabledShopIds(),
+        isDigitalMenuEnabledForAllAdmins(),
+        getDigitalMenuEnabledShopIds()
       ]);
       if (error) throw error;
 
@@ -1637,6 +2121,13 @@ async function startServer() {
         enabledForAll: virtualStoreEnabledForAll,
         enabledShopIds: virtualStoreEnabledShopIds
       });
+      const digitalMenuEnabledForShop = digitalMenuEnabledShopIds.includes(String(req.user.barbershopId));
+      const canAccessDigitalMenu = canAccessDigitalMenuPanel({
+        role: req.user?.role,
+        barbershopId: req.user?.barbershopId,
+        enabledForAll: digitalMenuEnabledForAll,
+        enabledShopIds: digitalMenuEnabledShopIds
+      });
 
       res.json({
         ...data,
@@ -1648,6 +2139,9 @@ async function startServer() {
         virtual_store_enabled_for_all: virtualStoreEnabledForAll,
         virtual_store_enabled_for_shop: virtualStoreEnabledForShop,
         can_access_virtual_store: canAccessVirtualStore,
+        digital_menu_enabled_for_all: digitalMenuEnabledForAll,
+        digital_menu_enabled_for_shop: digitalMenuEnabledForShop,
+        can_access_digital_menu: canAccessDigitalMenu,
         primary_color: primaryColor,
         primaryColor,
         secondary_color: backgroundColor,
@@ -3399,14 +3893,26 @@ async function startServer() {
     return { shop: shop || { id: shopId, name: '', slug: '' }, rawConfig };
   };
 
-  // Master Feature Flags (liberação da Loja Virtual por estabelecimento específico ou global)
+  // Master Feature Flags (liberação da Loja Virtual e do Cardápio Virtual por estabelecimento específico ou global)
   api.get('/admin/master/feature-flags', authenticateToken, requireMaster, async (_req: any, res) => {
     try {
-      const [virtualStoreEnabledForAll, enabledShopIds] = await Promise.all([
+      const [
+        virtualStoreEnabledForAll,
+        enabledShopIds,
+        digitalMenuEnabledForAll,
+        digitalMenuEnabledShopIds
+      ] = await Promise.all([
         isVirtualStoreEnabledForAllAdmins(),
-        getVirtualStoreEnabledShopIds()
+        getVirtualStoreEnabledShopIds(),
+        isDigitalMenuEnabledForAllAdmins(),
+        getDigitalMenuEnabledShopIds()
       ]);
-      return res.json({ virtualStoreEnabledForAll, enabledShopIds });
+      return res.json({
+        virtualStoreEnabledForAll,
+        enabledShopIds,
+        digitalMenuEnabledForAll,
+        digitalMenuEnabledShopIds
+      });
     } catch (error: any) {
       console.error('[MASTER_FEATURE_FLAGS_GET_ERR]', error);
       return res.status(500).json({ error: 'Erro ao consultar configurações de recursos.' });
@@ -3415,20 +3921,41 @@ async function startServer() {
 
   api.patch('/admin/master/feature-flags', authenticateToken, requireMaster, async (req: any, res) => {
     try {
-      const nextEnabled = Boolean(req.body?.virtualStoreEnabledForAll);
-      await cloudNicheDb.setPlatformSetting(
-        VIRTUAL_STORE_PUBLIC_ROLLOUT_KEY,
-        nextEnabled ? 'true' : 'false'
-      );
-      const enabledShopIds = await getVirtualStoreEnabledShopIds();
+      if (req.body?.virtualStoreEnabledForAll !== undefined) {
+        const nextStore = Boolean(req.body.virtualStoreEnabledForAll);
+        await cloudNicheDb.setPlatformSetting(
+          VIRTUAL_STORE_PUBLIC_ROLLOUT_KEY,
+          nextStore ? 'true' : 'false'
+        );
+      }
+      if (req.body?.digitalMenuEnabledForAll !== undefined) {
+        const nextMenu = Boolean(req.body.digitalMenuEnabledForAll);
+        await cloudNicheDb.setPlatformSetting(
+          DIGITAL_MENU_PUBLIC_ROLLOUT_KEY,
+          nextMenu ? 'true' : 'false'
+        );
+      }
+      const [
+        virtualStoreEnabledForAll,
+        enabledShopIds,
+        digitalMenuEnabledForAll,
+        digitalMenuEnabledShopIds
+      ] = await Promise.all([
+        isVirtualStoreEnabledForAllAdmins(),
+        getVirtualStoreEnabledShopIds(),
+        isDigitalMenuEnabledForAllAdmins(),
+        getDigitalMenuEnabledShopIds()
+      ]);
       return res.json({
         success: true,
-        virtualStoreEnabledForAll: nextEnabled,
-        enabledShopIds
+        virtualStoreEnabledForAll,
+        enabledShopIds,
+        digitalMenuEnabledForAll,
+        digitalMenuEnabledShopIds
       });
     } catch (error: any) {
       console.error('[MASTER_FEATURE_FLAGS_PATCH_ERR]', error);
-      return res.status(500).json({ error: 'Erro ao salvar configuração de liberação da loja virtual.' });
+      return res.status(500).json({ error: 'Erro ao salvar configuração de liberação de recursos.' });
     }
   });
 
@@ -3452,11 +3979,32 @@ async function startServer() {
     }
   });
 
+  api.patch('/admin/master/shops/:id/digital-menu', authenticateToken, requireMaster, async (req: any, res) => {
+    try {
+      const shopId = String(req.params.id || '').trim();
+      if (!shopId) {
+        return res.status(400).json({ error: 'ID do estabelecimento inválido.' });
+      }
+      const nextEnabled = Boolean(req.body?.enabled);
+      const digitalMenuEnabledShopIds = await setDigitalMenuEnabledForShop(shopId, nextEnabled);
+      return res.json({
+        success: true,
+        shopId,
+        enabled: nextEnabled,
+        digitalMenuEnabledShopIds
+      });
+    } catch (error: any) {
+      console.error('[MASTER_SHOP_DIGITAL_MENU_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao atualizar liberação do cardápio virtual para o estabelecimento.' });
+    }
+  });
+
   api.get('/admin/store', authenticateToken, requireVirtualStoreAccess, async (req: any, res) => {
     try {
       const shopId = req.user.barbershopId;
       const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
-      const store = getVirtualStoreFromConfig(rawConfig, shop);
+      const { hydratedConfig } = await hydrateRawConfigWithStoreOrders(shopId, rawConfig, shop);
+      const store = getVirtualStoreFromConfig(hydratedConfig, shop);
       return res.json({
         shop: {
           id: shop.id,
@@ -3611,6 +4159,160 @@ async function startServer() {
     }
   });
 
+  // Dashboard dedicado e Sistema de Pedidos da Loja Virtual
+  api.get('/admin/store/dashboard', authenticateToken, requireVirtualStoreAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig, mergedOrders } = await hydrateRawConfigWithStoreOrders(shopId, rawConfig, shop);
+      const store = getVirtualStoreFromConfig(hydratedConfig, shop);
+
+      const rawPeriod = String(req.query?.period || 'month').trim().toLowerCase();
+      const validPeriods: StoreOrderDateFilter[] = ['today', 'week', 'month', 'date', 'all'];
+      const period: StoreOrderDateFilter = validPeriods.includes(rawPeriod as StoreOrderDateFilter)
+        ? (rawPeriod as StoreOrderDateFilter)
+        : 'month';
+
+      const dateParam = typeof req.query?.date === 'string' ? req.query.date.trim() : null;
+      const refDateParam = typeof req.query?.refDate === 'string' ? req.query.refDate.trim() : null;
+      const rawStatus = String(req.query?.status || 'all').trim().toLowerCase();
+      const validStatuses: Array<VirtualStoreOrderStatus | 'all'> = [
+        'all',
+        'pending',
+        'confirmed',
+        'paid',
+        'delivered',
+        'cancelled'
+      ];
+      const status = validStatuses.includes(rawStatus as any)
+        ? (rawStatus as VirtualStoreOrderStatus | 'all')
+        : 'all';
+      const search = typeof req.query?.search === 'string' ? req.query.search.trim().slice(0, 80) : '';
+
+      const metrics = computeStoreDashboardMetrics(mergedOrders, {
+        period,
+        date: dateParam,
+        referenceDate: refDateParam
+      });
+
+      const filteredOrders = filterStoreOrders(mergedOrders, {
+        period,
+        date: dateParam,
+        referenceDate: refDateParam,
+        status,
+        search
+      });
+
+      return res.json({
+        shop: {
+          id: shop.id,
+          name: shop.name || '',
+          slug: shop.slug || '',
+          whatsapp: (shop as any).whatsapp || (shop as any).phone || ''
+        },
+        layout: store.layout,
+        categories: store.categories,
+        products: store.products,
+        metrics,
+        orders: filteredOrders,
+        totalOrdersAllTime: mergedOrders.length
+      });
+    } catch (error: any) {
+      console.error('[ADMIN_STORE_DASHBOARD_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao carregar dashboard da loja virtual.' });
+    }
+  });
+
+  api.post('/admin/store/orders', authenticateToken, requireVirtualStoreAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithStoreOrders(shopId, rawConfig, shop);
+      const body = req.body || {};
+
+      let createdAtIso: string | undefined;
+      if (typeof body.orderDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.orderDate.trim())) {
+        // Usa meio-dia no fuso de Brasília (-03:00) para evitar deslocamento de dia
+        createdAtIso = `${body.orderDate.trim()}T12:00:00-03:00`;
+      }
+
+      const { nextConfig, order } = createStoreOrder(
+        hydratedConfig,
+        {
+          customerName: typeof body.customerName === 'string' ? sanitizePlainText(body.customerName, 100) : '',
+          customerPhone: typeof body.customerPhone === 'string' ? sanitizePlainText(body.customerPhone, 30) : '',
+          customerNotes: typeof body.customerNotes === 'string' ? sanitizePlainText(body.customerNotes, 400) : '',
+          paymentMethod: body.paymentMethod,
+          source: 'manual',
+          status: body.status,
+          createdAt: createdAtIso,
+          items: Array.isArray(body.items) ? body.items : []
+        },
+        shop
+      );
+
+      await cloudNicheDb.upsertVirtualStoreOrder(shopId, order);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[STORE_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.status(201).json({ success: true, order });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao registrar pedido.' });
+    }
+  });
+
+  api.patch('/admin/store/orders/:id', authenticateToken, requireVirtualStoreAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const orderId = String(req.params.id || '').trim();
+      const nextStatus = String(req.body?.status || '').trim() as VirtualStoreOrderStatus;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithStoreOrders(shopId, rawConfig, shop);
+
+      const { nextConfig, order } = updateStoreOrderStatus(
+        hydratedConfig,
+        orderId,
+        nextStatus,
+        shop
+      );
+      await cloudNicheDb.upsertVirtualStoreOrder(shopId, order);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[STORE_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.json({ success: true, order });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao atualizar status do pedido.' });
+    }
+  });
+
+  api.delete('/admin/store/orders/:id', authenticateToken, requireVirtualStoreAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const orderId = String(req.params.id || '').trim();
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithStoreOrders(shopId, rawConfig, shop);
+
+      const nextConfig = deleteStoreOrder(
+        hydratedConfig,
+        orderId,
+        shop
+      );
+      await cloudNicheDb.deleteVirtualStoreOrder(shopId, orderId);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[STORE_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.json({ success: true });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao excluir pedido.' });
+    }
+  });
+
   api.post('/admin/store/seed-demo', authenticateToken, requireMaster, async (req: any, res) => {
     try {
       const shopId = req.user.barbershopId;
@@ -3644,6 +4346,368 @@ async function startServer() {
       }
     } catch (err) {
       console.warn('[VIRTUAL_STORE_DEMO_WARN]', err);
+    }
+  })();
+
+  // =========================================================================
+  // CARDÁPIO VIRTUAL (Estilo Anota AI — Pedidos via WhatsApp + Gestão de Pedidos)
+  // =========================================================================
+  api.get('/admin/menu', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+      const menu = getDigitalMenuFromConfig(hydratedConfig, shop);
+      return res.json({
+        shop: {
+          id: shop.id,
+          name: shop.name || '',
+          slug: shop.slug || '',
+          whatsapp: (shop as any).whatsapp || (shop as any).phone || '',
+          logoUrl: (shop as any).logo_url || null
+        },
+        menu,
+        ...menu
+      });
+    } catch (error: any) {
+      console.error('[ADMIN_MENU_GET_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao carregar dados do cardápio virtual.' });
+    }
+  });
+
+  api.put('/admin/menu/layout', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const nextConfig = updateDigitalMenuLayout(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.body || {},
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({ success: true, layout: menu.layout, updatedAt: menu.updatedAt });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao salvar configurações do cardápio.' });
+    }
+  });
+
+  api.post('/admin/menu/categories', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { nextConfig, category } = upsertMenuCategory(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.body || {},
+        null,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.status(201).json({ success: true, category, categories: menu.categories });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao cadastrar categoria do cardápio.' });
+    }
+  });
+
+  api.patch('/admin/menu/categories/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { nextConfig, category } = upsertMenuCategory(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.body || {},
+        req.params.id,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({ success: true, category, categories: menu.categories });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao atualizar categoria.' });
+    }
+  });
+
+  api.delete('/admin/menu/categories/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const nextConfig = deleteMenuCategory(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.params.id,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({ success: true, categories: menu.categories, items: menu.items });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao excluir categoria.' });
+    }
+  });
+
+  api.post('/admin/menu/items', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { nextConfig, item } = upsertMenuItem(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.body || {},
+        null,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.status(201).json({ success: true, item, items: menu.items });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao cadastrar item do cardápio.' });
+    }
+  });
+
+  api.patch('/admin/menu/items/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { nextConfig, item } = upsertMenuItem(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.body || {},
+        req.params.id,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({ success: true, item, items: menu.items });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao atualizar item.' });
+    }
+  });
+
+  api.delete('/admin/menu/items/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const nextConfig = deleteMenuItem(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        req.params.id,
+        shop
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({ success: true, items: menu.items });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao excluir item.' });
+    }
+  });
+
+  api.get('/admin/menu/dashboard', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig, mergedOrders } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+      const menu = getDigitalMenuFromConfig(hydratedConfig, shop);
+
+      const rawPeriod = String(req.query?.period || 'today').trim().toLowerCase();
+      const validPeriods: DigitalMenuDateFilter[] = ['today', 'week', 'month', 'date', 'all'];
+      const period: DigitalMenuDateFilter = validPeriods.includes(rawPeriod as DigitalMenuDateFilter)
+        ? (rawPeriod as DigitalMenuDateFilter)
+        : 'today';
+
+      const dateParam = typeof req.query?.date === 'string' ? req.query.date.trim() : null;
+      const refDateParam = typeof req.query?.refDate === 'string' ? req.query.refDate.trim() : null;
+      const rawStatus = String(req.query?.status || 'all').trim().toLowerCase();
+      const validStatuses: Array<DigitalMenuOrderStatus | 'all'> = [
+        'all',
+        'pending',
+        'confirmed',
+        'preparing',
+        'out_for_delivery',
+        'delivered',
+        'cancelled'
+      ];
+      const status = validStatuses.includes(rawStatus as any)
+        ? (rawStatus as DigitalMenuOrderStatus | 'all')
+        : 'all';
+      const search = typeof req.query?.search === 'string' ? req.query.search.trim().slice(0, 80) : '';
+
+      const metrics = computeDigitalMenuDashboardMetrics(mergedOrders, {
+        period,
+        date: dateParam,
+        referenceDate: refDateParam
+      });
+
+      const filteredOrders = filterDigitalMenuOrders(mergedOrders, {
+        period,
+        date: dateParam,
+        referenceDate: refDateParam,
+        status,
+        search
+      });
+
+      return res.json({
+        shop: {
+          id: shop.id,
+          name: shop.name || '',
+          slug: shop.slug || '',
+          whatsapp: (shop as any).whatsapp || (shop as any).phone || ''
+        },
+        layout: menu.layout,
+        categories: menu.categories,
+        items: menu.items,
+        metrics,
+        orders: filteredOrders,
+        totalOrdersAllTime: mergedOrders.length
+      });
+    } catch (error: any) {
+      console.error('[ADMIN_MENU_DASHBOARD_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao carregar dashboard do cardápio virtual.' });
+    }
+  });
+
+  api.post('/admin/menu/orders', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+      const body = req.body || {};
+
+      let createdAtIso: string | undefined;
+      if (typeof body.orderDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.orderDate.trim())) {
+        createdAtIso = `${body.orderDate.trim()}T19:00:00-03:00`;
+      }
+
+      const { nextConfig, order } = createDigitalMenuOrder(
+        hydratedConfig,
+        {
+          customerName: sanitizePlainText(body.customerName, 100) || 'Cliente balcão',
+          customerPhone: sanitizePlainText(body.customerPhone, 30),
+          fulfillmentType: body.fulfillmentType === 'pickup' ? 'pickup' : 'delivery',
+          deliveryAddress: body.deliveryAddress || null,
+          paymentMethod: body.paymentMethod,
+          changeFor: body.changeFor,
+          notes: sanitizePlainText(body.notes, 400),
+          source: 'manual',
+          status: body.status,
+          createdAt: createdAtIso,
+          items: Array.isArray(body.items) ? body.items : []
+        },
+        shop
+      );
+
+      await cloudNicheDb.upsertDigitalMenuOrder(shopId, order);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.status(201).json({ success: true, order });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao registrar pedido.' });
+    }
+  });
+
+  api.patch('/admin/menu/orders/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const orderId = String(req.params.id || '').trim();
+      const nextStatus = String(req.body?.status || '').trim() as DigitalMenuOrderStatus;
+      const estimatedDeliveryTime =
+        typeof req.body?.estimatedDeliveryTime === 'string' && req.body.estimatedDeliveryTime.trim()
+          ? sanitizePlainText(req.body.estimatedDeliveryTime, 40)
+          : undefined;
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+
+      const { nextConfig, order } = updateDigitalMenuOrderStatus(
+        hydratedConfig,
+        orderId,
+        nextStatus,
+        shop,
+        new Date().toISOString(),
+        estimatedDeliveryTime ? { estimatedDeliveryTime } : undefined
+      );
+      await cloudNicheDb.upsertDigitalMenuOrder(shopId, order);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.json({ success: true, order });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao atualizar status do pedido.' });
+    }
+  });
+
+  api.delete('/admin/menu/orders/:id', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const orderId = String(req.params.id || '').trim();
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+
+      const nextConfig = deleteDigitalMenuOrder(
+        hydratedConfig,
+        orderId,
+        shop
+      );
+      await cloudNicheDb.deleteDigitalMenuOrder(shopId, orderId);
+      try {
+        await saveRawShopConfig(shopId, nextConfig);
+      } catch (mirrorErr: any) {
+        console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
+      }
+      return res.json({ success: true });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message || 'Erro ao excluir pedido.' });
+    }
+  });
+
+  api.post('/admin/menu/seed-demo', authenticateToken, requireDigitalMenuAccess, async (req: any, res) => {
+    try {
+      const shopId = req.user.barbershopId;
+      const overwrite = Boolean(req.body?.overwrite);
+      const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
+      const nextConfig = buildDemoDigitalMenuConfig(
+        { ...DEFAULT_SETTINGS, ...rawConfig },
+        shop,
+        { overwrite }
+      );
+      await saveRawShopConfig(shopId, nextConfig);
+      const menu = getDigitalMenuFromConfig(nextConfig, shop);
+      return res.json({
+        success: true,
+        menu,
+        layout: menu.layout,
+        categories: menu.categories,
+        items: menu.items,
+        categoriesCount: menu.categories.length,
+        itemsCount: menu.items.length
+      });
+    } catch (error: any) {
+      console.error('[ADMIN_MENU_SEED_DEMO_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao carregar cardápio de exemplo.' });
+    }
+  });
+
+  // Popula/atualiza o cardápio de exemplo completo na loja principal do Master (shop-1) preservando itens e pedidos já criados
+  (async () => {
+    try {
+      const { shop, rawConfig } = await loadShopForVirtualStore('shop-1');
+      if (!shop?.id) return;
+      const rawMenu = rawConfig?._digitalMenu;
+      const currentVersion = Number(rawMenu?._demoSeedVersion || 0);
+      if (currentVersion < DIGITAL_MENU_DEMO_VERSION) {
+        const nextConfig = buildDemoDigitalMenuConfig(
+          { ...DEFAULT_SETTINGS, ...rawConfig },
+          shop,
+          { overwrite: false }
+        );
+        await saveRawShopConfig('shop-1', nextConfig);
+        const seeded = getDigitalMenuFromConfig(nextConfig, shop);
+        console.log(
+          `[DIGITAL_MENU_DEMO] Cardápio completo v${DIGITAL_MENU_DEMO_VERSION} populado para shop-1 (${seeded.categories.length} categorias, ${seeded.items.length} itens com adicionais).`
+        );
+      }
+    } catch (err) {
+      console.warn('[DIGITAL_MENU_DEMO_WARN]', err);
     }
   })();
 
@@ -5999,12 +7063,20 @@ async function startServer() {
   // List all shops (Master only) — enriched with plan, permission, admin contact, virtual store access & payment totals
   api.get('/admin/master/shops', authenticateToken, requireMaster, async (req, res) => {
     try {
-      const [{ data: shopsRows, error }, { data: usersRows }, plansMap, payments, virtualStoreEnabledShopIds] = await Promise.all([
+      const [
+        { data: shopsRows, error },
+        { data: usersRows },
+        plansMap,
+        payments,
+        virtualStoreEnabledShopIds,
+        digitalMenuEnabledShopIds
+      ] = await Promise.all([
         supabase.from('barbershops').select('*').order('created_at', { ascending: false }),
         supabase.from('users').select('id, barbershop_id, name, email, role, created_at').order('created_at', { ascending: true }),
         getShopPlansMap(),
         cloudNicheDb.getAllSaasPayments(),
-        getVirtualStoreEnabledShopIds()
+        getVirtualStoreEnabledShopIds(),
+        getDigitalMenuEnabledShopIds()
       ]);
 
       if (error) throw error;
@@ -6029,6 +7101,7 @@ async function startServer() {
       }
 
       const enabledStoreSet = new Set(virtualStoreEnabledShopIds);
+      const enabledMenuSet = new Set(digitalMenuEnabledShopIds);
 
       const enriched = (shopsRows || []).map((shop: any) => {
         const shopUsers = usersByShop.get(shop.id) || [];
@@ -6052,7 +7125,8 @@ async function startServer() {
           contact_whatsapp: shop.whatsapp || shop.phone || '',
           total_paid: Number(payStats.totalPaid.toFixed(2)),
           last_payment_at: payStats.lastPaymentAt,
-          virtual_store_enabled: shop.id === 'shop-1' || enabledStoreSet.has(shop.id)
+          virtual_store_enabled: shop.id === 'shop-1' || enabledStoreSet.has(shop.id),
+          digital_menu_enabled: shop.id === 'shop-1' || enabledMenuSet.has(shop.id)
         };
       });
 

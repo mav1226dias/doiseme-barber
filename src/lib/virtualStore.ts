@@ -38,10 +38,68 @@ export interface VirtualStoreProduct {
   updatedAt: string;
 }
 
+export type VirtualStoreOrderStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'paid'
+  | 'delivered'
+  | 'cancelled';
+
+export type VirtualStorePaymentMethod =
+  | 'whatsapp'
+  | 'pix'
+  | 'cartao'
+  | 'dinheiro'
+  | 'retirada';
+
+export type StoreOrderDateFilter = 'today' | 'week' | 'month' | 'date' | 'all';
+
+export interface VirtualStoreOrderItem {
+  productId: string;
+  productName: string;
+  categoryId: string | null;
+  categoryName: string;
+  quantity: number;
+  unitPrice: number;
+  subtotal: number;
+}
+
+export interface VirtualStoreOrder {
+  id: string;
+  orderNumber: string;
+  customerName: string;
+  customerPhone: string;
+  customerNotes: string;
+  source: 'vitrine' | 'manual';
+  paymentMethod: VirtualStorePaymentMethod;
+  status: VirtualStoreOrderStatus;
+  items: VirtualStoreOrderItem[];
+  itemsCount: number;
+  totalAmount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicStorefrontProduct {
+  id: string;
+  categoryId: string | null;
+  name: string;
+  description: string;
+  price: number;
+  inStock: boolean;
+  imageUrl: string | null;
+  active: boolean;
+  featured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface VirtualStoreData {
   layout: VirtualStoreLayout;
   categories: VirtualStoreCategory[];
   products: VirtualStoreProduct[];
+  orders: VirtualStoreOrder[];
+  nextOrderSeq: number;
   updatedAt: string | null;
 }
 
@@ -113,9 +171,25 @@ function sanitizeOptionalUrl(value: unknown): string | null {
   return null;
 }
 
-function generateItemId(prefix: 'cat' | 'prod'): string {
+function generateItemId(prefix: 'cat' | 'prod' | 'ord'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
+
+const VALID_ORDER_STATUSES = new Set<VirtualStoreOrderStatus>([
+  'pending',
+  'confirmed',
+  'paid',
+  'delivered',
+  'cancelled'
+]);
+
+const VALID_PAYMENT_METHODS = new Set<VirtualStorePaymentMethod>([
+  'whatsapp',
+  'pix',
+  'cartao',
+  'dinheiro',
+  'retirada'
+]);
 
 export function createDefaultVirtualStore(shop?: ShopStoreContext | null): VirtualStoreData {
   const primary = normalizeHexColor(shop?.primary_color, '#D4AF37');
@@ -136,6 +210,8 @@ export function createDefaultVirtualStore(shop?: ShopStoreContext | null): Virtu
     },
     categories: [],
     products: [],
+    orders: [],
+    nextOrderSeq: 1001,
     updatedAt: null
   };
 }
@@ -225,10 +301,75 @@ export function normalizeVirtualStore(
         })
     : [];
 
+  const orders: VirtualStoreOrder[] = Array.isArray(rawStore.orders)
+    ? rawStore.orders
+        .filter((o: any) => o && typeof o === 'object' && Array.isArray(o.items))
+        .map((o: any, idx: number) => {
+          const items: VirtualStoreOrderItem[] = o.items
+            .filter((it: any) => it && typeof it === 'object')
+            .map((it: any) => {
+              const qty = Math.max(1, Math.min(999, Math.floor(Number(it.quantity) || 1)));
+              const unitPrice = Number.isFinite(Number(it.unitPrice)) && Number(it.unitPrice) >= 0
+                ? Number(Number(it.unitPrice).toFixed(2))
+                : 0;
+              const subtotal = Number((qty * unitPrice).toFixed(2));
+              return {
+                productId: typeof it.productId === 'string' ? it.productId.trim() : '',
+                productName: typeof it.productName === 'string' && it.productName.trim()
+                  ? it.productName.trim().slice(0, 120)
+                  : 'Produto',
+                categoryId: typeof it.categoryId === 'string' && it.categoryId.trim() ? it.categoryId.trim() : null,
+                categoryName: typeof it.categoryName === 'string' && it.categoryName.trim()
+                  ? it.categoryName.trim().slice(0, 80)
+                  : 'Sem categoria',
+                quantity: qty,
+                unitPrice,
+                subtotal
+              };
+            });
+          const itemsCount = items.reduce((sum, it) => sum + it.quantity, 0);
+          const totalAmount = Number(items.reduce((sum, it) => sum + it.subtotal, 0).toFixed(2));
+          const rawStatus = String(o.status || 'pending') as VirtualStoreOrderStatus;
+          const rawPayment = String(o.paymentMethod || 'whatsapp') as VirtualStorePaymentMethod;
+          const createdAt = typeof o.createdAt === 'string' && !Number.isNaN(Date.parse(o.createdAt))
+            ? o.createdAt
+            : new Date().toISOString();
+          return {
+            id: typeof o.id === 'string' && o.id.trim() ? o.id.trim() : `ord_${idx + 1}`,
+            orderNumber: typeof o.orderNumber === 'string' && o.orderNumber.trim()
+              ? o.orderNumber.trim().slice(0, 24)
+              : `LJ-${1001 + idx}`,
+            customerName: typeof o.customerName === 'string' && o.customerName.trim()
+              ? o.customerName.trim().slice(0, 100)
+              : 'Cliente da Vitrine',
+            customerPhone: typeof o.customerPhone === 'string' ? o.customerPhone.trim().slice(0, 30) : '',
+            customerNotes: typeof o.customerNotes === 'string' ? o.customerNotes.trim().slice(0, 400) : '',
+            source: o.source === 'manual' ? 'manual' : 'vitrine',
+            paymentMethod: VALID_PAYMENT_METHODS.has(rawPayment) ? rawPayment : 'whatsapp',
+            status: VALID_ORDER_STATUSES.has(rawStatus) ? rawStatus : 'pending',
+            items,
+            itemsCount,
+            totalAmount,
+            createdAt,
+            updatedAt: typeof o.updatedAt === 'string' && !Number.isNaN(Date.parse(o.updatedAt))
+              ? o.updatedAt
+              : createdAt
+          };
+        })
+        .sort((a: VirtualStoreOrder, b: VirtualStoreOrder) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    : [];
+
+  const parsedSeq = Math.floor(Number(rawStore.nextOrderSeq));
+  const nextOrderSeq = Number.isFinite(parsedSeq) && parsedSeq >= 1001
+    ? parsedSeq
+    : 1001 + orders.length;
+
   return {
     layout,
     categories,
     products,
+    orders,
+    nextOrderSeq,
     updatedAt: typeof rawStore.updatedAt === 'string' ? rawStore.updatedAt : null
   };
 }
@@ -570,11 +711,20 @@ export function getPublicStorefrontPayload(
   const store = getVirtualStoreFromConfig(rawConfig, shop);
   const activeCategories = store.categories.filter((c) => c.active);
   const activeCategoryIds = new Set(activeCategories.map((c) => c.id));
-  const activeProducts = store.products
+  const activeProducts: PublicStorefrontProduct[] = store.products
     .filter((p) => p.active)
     .map((p) => ({
-      ...p,
-      categoryId: p.categoryId && activeCategoryIds.has(p.categoryId) ? p.categoryId : null
+      id: p.id,
+      categoryId: p.categoryId && activeCategoryIds.has(p.categoryId) ? p.categoryId : null,
+      name: p.name,
+      description: p.description,
+      price: p.price,
+      inStock: p.stock > 0,
+      imageUrl: p.imageUrl,
+      active: p.active,
+      featured: p.featured,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
     }));
 
   return {
@@ -587,6 +737,592 @@ export function getPublicStorefrontPayload(
     layout: store.layout,
     categories: activeCategories,
     products: activeProducts
+  };
+}
+
+// =========================================================================
+// PEDIDOS & DASHBOARD DA LOJA VIRTUAL
+// =========================================================================
+
+export interface CreateStoreOrderInput {
+  customerName?: string;
+  customerPhone?: string;
+  customerNotes?: string;
+  paymentMethod?: VirtualStorePaymentMethod;
+  source?: 'vitrine' | 'manual';
+  status?: VirtualStoreOrderStatus;
+  createdAt?: string;
+  items: Array<{ productId: string; quantity: number }>;
+}
+
+export function createStoreOrder(
+  rawConfig: Record<string, any> | null | undefined,
+  input: CreateStoreOrderInput,
+  shop?: ShopStoreContext | null,
+  nowIso: string = new Date().toISOString()
+): { nextConfig: Record<string, any>; order: VirtualStoreOrder } {
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new Error('Adicione pelo menos um produto ao pedido.');
+  }
+  if (input.items.length > 30) {
+    throw new Error('O pedido excede o limite de 30 itens diferentes.');
+  }
+
+  const base = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
+  const current = getVirtualStoreFromConfig(base, shop);
+  const products = current.products.map((p) => ({ ...p }));
+  const productById = new Map(products.map((p) => [p.id, p]));
+  const categoryNameById = new Map(current.categories.map((c) => [c.id, c.name]));
+
+  // Agrupa quantidades caso o mesmo produto apareça mais de uma vez
+  const qtyByProductId = new Map<string, number>();
+  for (const rawItem of input.items) {
+    const productId = typeof rawItem?.productId === 'string' ? rawItem.productId.trim() : '';
+    const quantity = Math.floor(Number(rawItem?.quantity));
+    if (!productId) {
+      throw new Error('Produto inválido no pedido.');
+    }
+    if (!Number.isFinite(quantity) || quantity < 1 || quantity > 99) {
+      throw new Error('Informe uma quantidade entre 1 e 99 unidades por produto.');
+    }
+    qtyByProductId.set(productId, (qtyByProductId.get(productId) || 0) + quantity);
+  }
+
+  const status: VirtualStoreOrderStatus =
+    input.status && VALID_ORDER_STATUSES.has(input.status) ? input.status : 'pending';
+  const shouldDeductStock = status !== 'cancelled';
+
+  const orderItems: VirtualStoreOrderItem[] = [];
+  for (const [productId, quantity] of qtyByProductId.entries()) {
+    const prod = productById.get(productId);
+    if (!prod || !prod.active) {
+      throw new Error('Um dos produtos selecionados não está mais disponível.');
+    }
+    if (shouldDeductStock && prod.stock < quantity) {
+      throw new Error(`Estoque insuficiente para a quantidade solicitada de "${prod.name}".`);
+    }
+    const subtotal = Number((prod.price * quantity).toFixed(2));
+    orderItems.push({
+      productId: prod.id,
+      productName: prod.name,
+      categoryId: prod.categoryId,
+      categoryName: (prod.categoryId && categoryNameById.get(prod.categoryId)) || 'Sem categoria',
+      quantity,
+      unitPrice: prod.price,
+      subtotal
+    });
+  }
+
+  if (shouldDeductStock) {
+    for (const item of orderItems) {
+      const prod = productById.get(item.productId);
+      if (prod) {
+        prod.stock = Math.max(0, prod.stock - item.quantity);
+        prod.updatedAt = nowIso;
+      }
+    }
+  }
+
+  const itemsCount = orderItems.reduce((sum, it) => sum + it.quantity, 0);
+  const totalAmount = Number(orderItems.reduce((sum, it) => sum + it.subtotal, 0).toFixed(2));
+  const resolvedCreatedAt =
+    typeof input.createdAt === 'string' && !Number.isNaN(Date.parse(input.createdAt))
+      ? new Date(input.createdAt).toISOString()
+      : nowIso;
+  const seq = Math.max(1001, current.nextOrderSeq || 1001);
+  const paymentMethod: VirtualStorePaymentMethod =
+    input.paymentMethod && VALID_PAYMENT_METHODS.has(input.paymentMethod)
+      ? input.paymentMethod
+      : 'whatsapp';
+
+  const order: VirtualStoreOrder = {
+    id: generateItemId('ord'),
+    orderNumber: `LJ-${seq}`,
+    customerName:
+      typeof input.customerName === 'string' && input.customerName.trim()
+        ? input.customerName.trim().slice(0, 100)
+        : 'Cliente da Vitrine',
+    customerPhone: typeof input.customerPhone === 'string' ? input.customerPhone.trim().slice(0, 30) : '',
+    customerNotes: typeof input.customerNotes === 'string' ? input.customerNotes.trim().slice(0, 400) : '',
+    source: input.source === 'manual' ? 'manual' : 'vitrine',
+    paymentMethod,
+    status,
+    items: orderItems,
+    itemsCount,
+    totalAmount,
+    createdAt: resolvedCreatedAt,
+    updatedAt: nowIso
+  };
+
+  const nextOrders = [order, ...current.orders].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+  );
+
+  base._virtualStore = {
+    ...current,
+    products,
+    orders: nextOrders,
+    nextOrderSeq: seq + 1,
+    updatedAt: nowIso
+  };
+
+  return { nextConfig: base, order };
+}
+
+export function updateStoreOrderStatus(
+  rawConfig: Record<string, any> | null | undefined,
+  orderId: string,
+  nextStatus: VirtualStoreOrderStatus,
+  shop?: ShopStoreContext | null,
+  nowIso: string = new Date().toISOString()
+): { nextConfig: Record<string, any>; order: VirtualStoreOrder } {
+  if (!VALID_ORDER_STATUSES.has(nextStatus)) {
+    throw new Error('Status de pedido inválido.');
+  }
+  const base = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
+  const current = getVirtualStoreFromConfig(base, shop);
+  const orders = current.orders.map((o) => ({ ...o }));
+  const idx = orders.findIndex((o) => o.id === orderId);
+  if (idx === -1) {
+    throw new Error('Pedido não encontrado.');
+  }
+
+  const existing = orders[idx];
+  const products = current.products.map((p) => ({ ...p }));
+  const productById = new Map(products.map((p) => [p.id, p]));
+
+  // Restaura estoque ao cancelar; deduz novamente se reativar pedido cancelado
+  if (existing.status !== 'cancelled' && nextStatus === 'cancelled') {
+    for (const item of existing.items) {
+      const prod = productById.get(item.productId);
+      if (prod) {
+        prod.stock += item.quantity;
+        prod.updatedAt = nowIso;
+      }
+    }
+  } else if (existing.status === 'cancelled' && nextStatus !== 'cancelled') {
+    for (const item of existing.items) {
+      const prod = productById.get(item.productId);
+      if (prod && prod.stock < item.quantity) {
+        throw new Error(`Estoque insuficiente para reativar "${item.productName}".`);
+      }
+    }
+    for (const item of existing.items) {
+      const prod = productById.get(item.productId);
+      if (prod) {
+        prod.stock = Math.max(0, prod.stock - item.quantity);
+        prod.updatedAt = nowIso;
+      }
+    }
+  }
+
+  const updated: VirtualStoreOrder = {
+    ...existing,
+    status: nextStatus,
+    updatedAt: nowIso
+  };
+  orders[idx] = updated;
+
+  base._virtualStore = {
+    ...current,
+    products,
+    orders,
+    updatedAt: nowIso
+  };
+  return { nextConfig: base, order: updated };
+}
+
+export function deleteStoreOrder(
+  rawConfig: Record<string, any> | null | undefined,
+  orderId: string,
+  shop?: ShopStoreContext | null,
+  nowIso: string = new Date().toISOString()
+): Record<string, any> {
+  const base = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
+  const current = getVirtualStoreFromConfig(base, shop);
+  const exists = current.orders.some((o) => o.id === orderId);
+  if (!exists) {
+    throw new Error('Pedido não encontrado.');
+  }
+  base._virtualStore = {
+    ...current,
+    orders: current.orders.filter((o) => o.id !== orderId),
+    updatedAt: nowIso
+  };
+  return base;
+}
+
+const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export function toBrazilDateKey(isoTimestamp: string): string {
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) return '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(parsed);
+    const y = parts.find((p) => p.type === 'year')?.value || '';
+    const m = parts.find((p) => p.type === 'month')?.value || '';
+    const d = parts.find((p) => p.type === 'day')?.value || '';
+    return `${y}-${m}-${d}`;
+  } catch {
+    return parsed.toISOString().slice(0, 10);
+  }
+}
+
+export function toBrazilHour(isoTimestamp: string): number {
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) return 0;
+  try {
+    const hourStr = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      hour12: false
+    }).format(parsed);
+    const h = parseInt(hourStr, 10);
+    return Number.isFinite(h) ? h % 24 : 0;
+  } catch {
+    return parsed.getUTCHours();
+  }
+}
+
+export function getTodayBrazilDateKey(now: Date = new Date()): string {
+  return toBrazilDateKey(now.toISOString());
+}
+
+function getWeekBoundsFromDateKey(dateKey: string): { start: string; end: string; days: string[] } {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  const dayOfWeek = utc.getUTCDay(); // 0=Sun, 1=Mon...
+  const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  const monday = new Date(utc);
+  monday.setUTCDate(utc.getUTCDate() + diffToMonday);
+
+  const days: string[] = [];
+  for (let i = 0; i < 7; i += 1) {
+    const cur = new Date(monday);
+    cur.setUTCDate(monday.getUTCDate() + i);
+    days.push(cur.toISOString().slice(0, 10));
+  }
+  return { start: days[0], end: days[6], days };
+}
+
+function getMonthDaysFromDateKey(dateKey: string): string[] {
+  const [y, m] = dateKey.split('-').map(Number);
+  const totalDays = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const prefix = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`;
+  const days: string[] = [];
+  for (let day = 1; day <= totalDays; day += 1) {
+    days.push(`${prefix}-${String(day).padStart(2, '0')}`);
+  }
+  return days;
+}
+
+export interface StoreOrderFilterOptions {
+  period?: StoreOrderDateFilter;
+  date?: string | null;
+  status?: VirtualStoreOrderStatus | 'all';
+  search?: string | null;
+  referenceDate?: string | null;
+}
+
+export function filterStoreOrders(
+  orders: VirtualStoreOrder[],
+  options: StoreOrderFilterOptions = {}
+): VirtualStoreOrder[] {
+  const period: StoreOrderDateFilter = options.period || 'month';
+  const refDate =
+    options.referenceDate && ISO_DATE_ONLY_REGEX.test(options.referenceDate)
+      ? options.referenceDate
+      : getTodayBrazilDateKey();
+  const specificDate =
+    options.date && ISO_DATE_ONLY_REGEX.test(options.date) ? options.date : refDate;
+  const weekBounds = getWeekBoundsFromDateKey(refDate);
+  const refMonthPrefix = refDate.slice(0, 7);
+  const statusFilter = options.status || 'all';
+  const query = (options.search || '').trim().toLowerCase();
+
+  return orders.filter((order) => {
+    const orderDay = toBrazilDateKey(order.createdAt);
+
+    if (period === 'today' && orderDay !== refDate) return false;
+    if (period === 'date' && orderDay !== specificDate) return false;
+    if (period === 'week' && (orderDay < weekBounds.start || orderDay > weekBounds.end)) return false;
+    if (period === 'month' && !orderDay.startsWith(refMonthPrefix)) return false;
+
+    if (statusFilter !== 'all' && order.status !== statusFilter) return false;
+
+    if (query) {
+      const matchesMeta =
+        order.orderNumber.toLowerCase().includes(query) ||
+        order.customerName.toLowerCase().includes(query) ||
+        order.customerPhone.toLowerCase().includes(query) ||
+        order.customerNotes.toLowerCase().includes(query);
+      const matchesItems = order.items.some((it) =>
+        it.productName.toLowerCase().includes(query)
+      );
+      if (!matchesMeta && !matchesItems) return false;
+    }
+
+    return true;
+  });
+}
+
+export interface StoreChartPoint {
+  key: string;
+  label: string;
+  fullLabel: string;
+  revenue: number;
+  ordersCount: number;
+  itemsSold: number;
+}
+
+export interface StoreCategoryMetric {
+  categoryName: string;
+  revenue: number;
+  unitsSold: number;
+  sharePercent: number;
+}
+
+export interface StoreTopProductMetric {
+  productId: string;
+  productName: string;
+  categoryName: string;
+  unitsSold: number;
+  revenue: number;
+}
+
+export interface StoreDashboardMetrics {
+  period: StoreOrderDateFilter;
+  referenceDate: string;
+  specificDate: string;
+  summary: {
+    totalRevenue: number;
+    paidRevenue: number;
+    pendingRevenue: number;
+    ordersCount: number;
+    cancelledCount: number;
+    itemsSold: number;
+    averageTicket: number;
+  };
+  statusCounts: Record<VirtualStoreOrderStatus, { count: number; amount: number }>;
+  revenueSeries: StoreChartPoint[];
+  categoryBreakdown: StoreCategoryMetric[];
+  topProducts: StoreTopProductMetric[];
+}
+
+const WEEKDAY_LABELS = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+
+function formatShortBrDate(dateKey: string): string {
+  const [, m, d] = dateKey.split('-');
+  return `${d}/${m}`;
+}
+
+export function computeStoreDashboardMetrics(
+  allOrders: VirtualStoreOrder[],
+  options: {
+    period?: StoreOrderDateFilter;
+    date?: string | null;
+    referenceDate?: string | null;
+  } = {}
+): StoreDashboardMetrics {
+  const period: StoreOrderDateFilter = options.period || 'month';
+  const referenceDate =
+    options.referenceDate && ISO_DATE_ONLY_REGEX.test(options.referenceDate)
+      ? options.referenceDate
+      : getTodayBrazilDateKey();
+  const specificDate =
+    options.date && ISO_DATE_ONLY_REGEX.test(options.date) ? options.date : referenceDate;
+
+  const periodOrders = filterStoreOrders(allOrders, {
+    period,
+    date: specificDate,
+    referenceDate,
+    status: 'all'
+  });
+
+  const statusCounts: Record<VirtualStoreOrderStatus, { count: number; amount: number }> = {
+    pending: { count: 0, amount: 0 },
+    confirmed: { count: 0, amount: 0 },
+    paid: { count: 0, amount: 0 },
+    delivered: { count: 0, amount: 0 },
+    cancelled: { count: 0, amount: 0 }
+  };
+
+  let totalRevenue = 0;
+  let paidRevenue = 0;
+  let pendingRevenue = 0;
+  let ordersCount = 0;
+  let cancelledCount = 0;
+  let itemsSold = 0;
+
+  const categoryMap = new Map<string, { revenue: number; unitsSold: number }>();
+  const productMap = new Map<
+    string,
+    { productId: string; productName: string; categoryName: string; unitsSold: number; revenue: number }
+  >();
+
+  for (const order of periodOrders) {
+    statusCounts[order.status].count += 1;
+    statusCounts[order.status].amount = Number(
+      (statusCounts[order.status].amount + order.totalAmount).toFixed(2)
+    );
+
+    if (order.status === 'cancelled') {
+      cancelledCount += 1;
+      continue;
+    }
+
+    ordersCount += 1;
+    totalRevenue = Number((totalRevenue + order.totalAmount).toFixed(2));
+    itemsSold += order.itemsCount;
+
+    if (order.status === 'paid' || order.status === 'delivered') {
+      paidRevenue = Number((paidRevenue + order.totalAmount).toFixed(2));
+    } else {
+      pendingRevenue = Number((pendingRevenue + order.totalAmount).toFixed(2));
+    }
+
+    for (const item of order.items) {
+      const catKey = item.categoryName || 'Sem categoria';
+      const prevCat = categoryMap.get(catKey) || { revenue: 0, unitsSold: 0 };
+      categoryMap.set(catKey, {
+        revenue: Number((prevCat.revenue + item.subtotal).toFixed(2)),
+        unitsSold: prevCat.unitsSold + item.quantity
+      });
+
+      const prodKey = item.productId || item.productName;
+      const prevProd = productMap.get(prodKey) || {
+        productId: item.productId,
+        productName: item.productName,
+        categoryName: catKey,
+        unitsSold: 0,
+        revenue: 0
+      };
+      productMap.set(prodKey, {
+        ...prevProd,
+        unitsSold: prevProd.unitsSold + item.quantity,
+        revenue: Number((prevProd.revenue + item.subtotal).toFixed(2))
+      });
+    }
+  }
+
+  const validOrders = periodOrders.filter((o) => o.status !== 'cancelled');
+  const revenueSeries: StoreChartPoint[] = [];
+
+  if (period === 'today' || period === 'date') {
+    const targetDay = period === 'date' ? specificDate : referenceDate;
+    const hourBuckets = [
+      { label: '00h-08h', start: 0, end: 7 },
+      { label: '08h-10h', start: 8, end: 9 },
+      { label: '10h-12h', start: 10, end: 11 },
+      { label: '12h-14h', start: 12, end: 13 },
+      { label: '14h-16h', start: 14, end: 15 },
+      { label: '16h-18h', start: 16, end: 17 },
+      { label: '18h-20h', start: 18, end: 19 },
+      { label: '20h-24h', start: 20, end: 23 }
+    ];
+    for (const bucket of hourBuckets) {
+      const matches = validOrders.filter((o) => {
+        const h = toBrazilHour(o.createdAt);
+        return h >= bucket.start && h <= bucket.end;
+      });
+      revenueSeries.push({
+        key: `${targetDay}_${bucket.label}`,
+        label: bucket.label.split('-')[0],
+        fullLabel: `${formatShortBrDate(targetDay)} · ${bucket.label}`,
+        revenue: Number(matches.reduce((s, o) => s + o.totalAmount, 0).toFixed(2)),
+        ordersCount: matches.length,
+        itemsSold: matches.reduce((s, o) => s + o.itemsCount, 0)
+      });
+    }
+  } else if (period === 'week') {
+    const { days } = getWeekBoundsFromDateKey(referenceDate);
+    days.forEach((dayKey, idx) => {
+      const matches = validOrders.filter((o) => toBrazilDateKey(o.createdAt) === dayKey);
+      revenueSeries.push({
+        key: dayKey,
+        label: WEEKDAY_LABELS[idx] || formatShortBrDate(dayKey),
+        fullLabel: `${WEEKDAY_LABELS[idx]} · ${formatShortBrDate(dayKey)}`,
+        revenue: Number(matches.reduce((s, o) => s + o.totalAmount, 0).toFixed(2)),
+        ordersCount: matches.length,
+        itemsSold: matches.reduce((s, o) => s + o.itemsCount, 0)
+      });
+    });
+  } else if (period === 'month') {
+    const days = getMonthDaysFromDateKey(referenceDate);
+    days.forEach((dayKey) => {
+      const matches = validOrders.filter((o) => toBrazilDateKey(o.createdAt) === dayKey);
+      const dayNum = dayKey.slice(8, 10);
+      revenueSeries.push({
+        key: dayKey,
+        label: dayNum,
+        fullLabel: formatShortBrDate(dayKey),
+        revenue: Number(matches.reduce((s, o) => s + o.totalAmount, 0).toFixed(2)),
+        ordersCount: matches.length,
+        itemsSold: matches.reduce((s, o) => s + o.itemsCount, 0)
+      });
+    });
+  } else {
+    // 'all': últimos 6 meses ou meses presentes
+    const byMonth = new Map<string, { revenue: number; ordersCount: number; itemsSold: number }>();
+    for (const o of validOrders) {
+      const monthKey = toBrazilDateKey(o.createdAt).slice(0, 7);
+      const prev = byMonth.get(monthKey) || { revenue: 0, ordersCount: 0, itemsSold: 0 };
+      byMonth.set(monthKey, {
+        revenue: Number((prev.revenue + o.totalAmount).toFixed(2)),
+        ordersCount: prev.ordersCount + 1,
+        itemsSold: prev.itemsSold + o.itemsCount
+      });
+    }
+    const sortedMonths = Array.from(byMonth.keys()).sort();
+    for (const mk of sortedMonths) {
+      const [y, m] = mk.split('-');
+      const data = byMonth.get(mk)!;
+      revenueSeries.push({
+        key: mk,
+        label: `${m}/${y.slice(2)}`,
+        fullLabel: `${m}/${y}`,
+        revenue: data.revenue,
+        ordersCount: data.ordersCount,
+        itemsSold: data.itemsSold
+      });
+    }
+  }
+
+  const categoryBreakdown: StoreCategoryMetric[] = Array.from(categoryMap.entries())
+    .map(([categoryName, stats]) => ({
+      categoryName,
+      revenue: stats.revenue,
+      unitsSold: stats.unitsSold,
+      sharePercent: totalRevenue > 0 ? Math.round((stats.revenue / totalRevenue) * 100) : 0
+    }))
+    .sort((a, b) => b.revenue - a.revenue);
+
+  const topProducts: StoreTopProductMetric[] = Array.from(productMap.values())
+    .sort((a, b) => b.revenue - a.revenue || b.unitsSold - a.unitsSold)
+    .slice(0, 6);
+
+  return {
+    period,
+    referenceDate,
+    specificDate,
+    summary: {
+      totalRevenue,
+      paidRevenue,
+      pendingRevenue,
+      ordersCount,
+      cancelledCount,
+      itemsSold,
+      averageTicket: ordersCount > 0 ? Number((totalRevenue / ordersCount).toFixed(2)) : 0
+    },
+    statusCounts,
+    revenueSeries,
+    categoryBreakdown,
+    topProducts
   };
 }
 

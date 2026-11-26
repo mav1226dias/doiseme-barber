@@ -454,6 +454,61 @@ ON affiliate_commissions (affiliate_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_status
 ON affiliate_commissions (status, available_at);
 
+-- 13h. Pedidos Completos do Cardápio Digital (Anota AI / WhatsApp)
+CREATE TABLE IF NOT EXISTS digital_menu_orders (
+  id TEXT PRIMARY KEY,
+  barbershop_id TEXT NOT NULL,
+  order_number TEXT NOT NULL,
+  tracking_token TEXT,
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT,
+  fulfillment_type TEXT NOT NULL DEFAULT 'delivery',
+  delivery_address JSONB,
+  payment_method TEXT NOT NULL DEFAULT 'pix',
+  change_for REAL,
+  notes TEXT,
+  source TEXT NOT NULL DEFAULT 'cardapio',
+  status TEXT NOT NULL DEFAULT 'pending',
+  status_history JSONB DEFAULT '{}'::jsonb,
+  estimated_delivery_time TEXT,
+  estimated_delivery_start TEXT,
+  estimated_delivery_end TEXT,
+  items JSONB NOT NULL DEFAULT '[]'::jsonb,
+  items_count INTEGER NOT NULL DEFAULT 0,
+  subtotal REAL NOT NULL DEFAULT 0,
+  delivery_fee REAL NOT NULL DEFAULT 0,
+  total_amount REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_digital_menu_orders_shop
+ON digital_menu_orders (barbershop_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_digital_menu_orders_number
+ON digital_menu_orders (barbershop_id, order_number);
+
+-- 13i. Pedidos Completos da Loja Virtual
+CREATE TABLE IF NOT EXISTS virtual_store_orders (
+  id TEXT PRIMARY KEY,
+  barbershop_id TEXT NOT NULL,
+  order_number TEXT NOT NULL,
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT,
+  customer_notes TEXT,
+  payment_method TEXT NOT NULL DEFAULT 'whatsapp',
+  source TEXT NOT NULL DEFAULT 'vitrine',
+  status TEXT NOT NULL DEFAULT 'pending',
+  items JSONB NOT NULL DEFAULT '[]'::jsonb,
+  items_count INTEGER NOT NULL DEFAULT 0,
+  total_amount REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_virtual_store_orders_shop
+ON virtual_store_orders (barbershop_id, created_at DESC);
+
 -- 14. Garantir Bucket de Storage para Imagens (Logos, Banners, Fotos)
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('barbearias-assets', 'barbearias-assets', true)
@@ -517,3 +572,5 @@ ALTER TABLE security_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE affiliates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE affiliate_referrals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE affiliate_commissions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE digital_menu_orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE virtual_store_orders ENABLE ROW LEVEL SECURITY;

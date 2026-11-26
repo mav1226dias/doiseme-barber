@@ -10,14 +10,17 @@ import {
   Search,
   Store,
   Package,
-  Trash2
+  Trash2,
+  CheckCircle2,
+  Loader2
 } from 'lucide-react';
 import {
   formatBRL,
   isLightHex,
+  type PublicStorefrontProduct,
   type VirtualStoreCategory,
   type VirtualStoreLayout,
-  type VirtualStoreProduct
+  type VirtualStoreOrder
 } from '../../lib/virtualStore';
 
 interface PublicStoreResponse {
@@ -29,11 +32,11 @@ interface PublicStoreResponse {
   };
   layout: VirtualStoreLayout;
   categories: VirtualStoreCategory[];
-  products: VirtualStoreProduct[];
+  products: PublicStorefrontProduct[];
 }
 
 interface CartItem {
-  product: VirtualStoreProduct;
+  product: PublicStorefrontProduct;
   quantity: number;
 }
 
@@ -48,7 +51,14 @@ export default function Storefront() {
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [customerName, setCustomerName] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
   const [customerNotes, setCustomerNotes] = useState('');
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<{
+    order: VirtualStoreOrder;
+    whatsappUrl: string;
+  } | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -113,12 +123,14 @@ export default function Storefront() {
     [cart]
   );
 
-  const addToCart = (product: VirtualStoreProduct) => {
-    if (product.stock <= 0) return;
+  const addToCart = (product: PublicStorefrontProduct) => {
+    if (!product.inStock) return;
+    setConfirmedOrder(null);
+    setOrderError(null);
     setCart((prev) => {
       const existing = prev.find((i) => i.product.id === product.id);
       if (existing) {
-        const nextQty = Math.min(product.stock, existing.quantity + 1);
+        const nextQty = Math.min(99, existing.quantity + 1);
         return prev.map((i) =>
           i.product.id === product.id ? { ...i, quantity: nextQty } : i
         );
@@ -129,11 +141,12 @@ export default function Storefront() {
   };
 
   const updateCartQuantity = (productId: string, delta: number) => {
+    setOrderError(null);
     setCart((prev) =>
       prev
         .map((item) => {
           if (item.product.id !== productId) return item;
-          const nextQty = Math.min(item.product.stock, item.quantity + delta);
+          const nextQty = Math.min(99, item.quantity + delta);
           return { ...item, quantity: nextQty };
         })
         .filter((item) => item.quantity > 0)
@@ -141,6 +154,7 @@ export default function Storefront() {
   };
 
   const removeCartItem = (productId: string) => {
+    setOrderError(null);
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
 
@@ -187,27 +201,84 @@ export default function Storefront() {
   const borderSubtle = bgIsLight ? 'rgba(15, 23, 42, 0.10)' : 'rgba(255, 255, 255, 0.12)';
   const mutedTextStyle = { color: layout.textColor, opacity: 0.68 };
 
-  const buildWhatsappOrderUrl = () => {
+  const buildWhatsappOrderUrl = (order?: VirtualStoreOrder) => {
     const cleanPhone = (shop.whatsapp || '').replace(/\D/g, '');
     const fullPhone = cleanPhone
       ? cleanPhone.startsWith('55')
         ? cleanPhone
         : `55${cleanPhone}`
       : '';
+    const orderItemsLines = order
+      ? order.items.map(
+          (item) => `- ${item.quantity}x ${item.productName} (${formatBRL(item.subtotal)})`
+        )
+      : cart.map(
+          (item) =>
+            `- ${item.quantity}x ${item.product.name} (${formatBRL(item.product.price * item.quantity)})`
+        );
+    const totalFormatted = formatBRL(order ? order.totalAmount : cartSubtotal);
     const lines = [
-      `Olá! Gostaria de fazer um pedido na loja *${layout.storeName || shop.name}*:`,
+      order
+        ? `Olá! Acabei de fazer o pedido *#${order.orderNumber}* na loja *${layout.storeName || shop.name}*:`
+        : `Olá! Gostaria de fazer um pedido na loja *${layout.storeName || shop.name}*:`,
       '',
-      ...cart.map(
-        (item) =>
-          `- ${item.quantity}x ${item.product.name} (${formatBRL(item.product.price * item.quantity)})`
-      ),
+      ...orderItemsLines,
       '',
-      `*Total:* ${formatBRL(cartSubtotal)}`
+      `*Total:* ${totalFormatted}`
     ];
-    if (customerName.trim()) lines.push(`*Nome:* ${customerName.trim()}`);
-    if (customerNotes.trim()) lines.push(`*Observação:* ${customerNotes.trim()}`);
+    const resolvedName = (order ? order.customerName : customerName).trim();
+    const resolvedPhone = (order ? order.customerPhone : customerPhone).trim();
+    const resolvedNotes = (order ? order.customerNotes : customerNotes).trim();
+    if (resolvedName && resolvedName !== 'Cliente da Vitrine') lines.push(`*Nome:* ${resolvedName}`);
+    if (resolvedPhone) lines.push(`*WhatsApp:* ${resolvedPhone}`);
+    if (resolvedNotes) lines.push(`*Observação:* ${resolvedNotes}`);
     const text = encodeURIComponent(lines.join('\n'));
     return fullPhone ? `https://wa.me/${fullPhone}?text=${text}` : `https://wa.me/?text=${text}`;
+  };
+
+  const handleSubmitOrder = async () => {
+    if (cart.length === 0 || submittingOrder) return;
+    setSubmittingOrder(true);
+    setOrderError(null);
+    try {
+      const res = await fetch(`/api/public/shop/${shop.slug}/store/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          customerNotes: customerNotes.trim(),
+          paymentMethod: 'whatsapp',
+          items: cart.map((item) => ({
+            productId: item.product.id,
+            quantity: item.quantity
+          }))
+        })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.order) {
+        setOrderError(json?.error || 'Não foi possível registrar seu pedido. Tente novamente.');
+        return;
+      }
+
+      const createdOrder = json.order as VirtualStoreOrder;
+      const whatsappUrl = buildWhatsappOrderUrl(createdOrder);
+      setConfirmedOrder({ order: createdOrder, whatsappUrl });
+      setCart([]);
+      setCustomerNotes('');
+
+      // Recarrega disponibilidade da vitrine discretamente (sem exibir quantidades)
+      fetch(`/api/public/shop/${shop.slug}/store?t=${Date.now()}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((fresh) => {
+          if (fresh) setData(fresh as PublicStoreResponse);
+        })
+        .catch(() => {});
+    } catch {
+      setOrderError('Erro de conexão ao enviar o pedido. Tente novamente.');
+    } finally {
+      setSubmittingOrder(false);
+    }
   };
 
   return (
@@ -436,8 +507,7 @@ export default function Storefront() {
                   ? categoryNameMap.get(product.categoryId)
                   : null;
                 const inCart = cart.find((i) => i.product.id === product.id)?.quantity || 0;
-                const outOfStock = product.stock <= 0;
-                const reachedMax = inCart >= product.stock;
+                const outOfStock = !product.inStock;
 
                 return (
                   <article
@@ -467,17 +537,13 @@ export default function Storefront() {
                       </div>
 
                       <div className="p-5 space-y-2">
-                        <div className="flex items-center gap-2 text-xs" style={mutedTextStyle}>
-                          {catName && <span>{catName}</span>}
-                          {catName && <span aria-hidden="true">·</span>}
-                          <span className="tabular-nums">
-                            {outOfStock
-                              ? 'Esgotado'
-                              : product.stock <= 3
-                                ? `Últimas ${product.stock} un.`
-                                : `${product.stock} em estoque`}
-                          </span>
-                        </div>
+                        {(catName || outOfStock) && (
+                          <div className="flex items-center gap-2 text-xs" style={mutedTextStyle}>
+                            {catName && <span>{catName}</span>}
+                            {catName && outOfStock && <span aria-hidden="true">·</span>}
+                            {outOfStock && <span>Indisponível</span>}
+                          </div>
+                        )}
 
                         <h3 className="text-base font-semibold leading-snug">
                           {product.name}
@@ -501,7 +567,7 @@ export default function Storefront() {
 
                       <button
                         type="button"
-                        disabled={outOfStock || reachedMax}
+                        disabled={outOfStock}
                         onClick={() => addToCart(product)}
                         className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-opacity hover:opacity-90 disabled:opacity-40 whitespace-nowrap"
                         style={{
@@ -512,12 +578,10 @@ export default function Storefront() {
                         <Plus className="w-3.5 h-3.5" />
                         <span>
                           {outOfStock
-                            ? 'Esgotado'
-                            : reachedMax
-                              ? 'Limite na sacola'
-                              : inCart > 0
-                                ? `Na sacola (${inCart})`
-                                : 'Adicionar'}
+                            ? 'Indisponível'
+                            : inCart > 0
+                              ? `Na sacola (${inCart})`
+                              : 'Adicionar'}
                         </span>
                       </button>
                     </div>
@@ -575,7 +639,77 @@ export default function Storefront() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {cart.length === 0 ? (
+              {confirmedOrder ? (
+                <div
+                  className="rounded-2xl border p-5 space-y-4"
+                  style={{ backgroundColor: layout.surfaceColor, borderColor: borderSubtle }}
+                >
+                  <div className="flex items-start gap-3">
+                    <CheckCircle2
+                      className="w-6 h-6 shrink-0 mt-0.5"
+                      style={{ color: layout.primaryColor }}
+                    />
+                    <div className="space-y-1">
+                      <p className="text-xs font-semibold tabular-nums" style={mutedTextStyle}>
+                        Pedido #{confirmedOrder.order.orderNumber} registrado
+                      </p>
+                      <h3 className="text-base font-bold font-serif">
+                        Pedido recebido com sucesso
+                      </h3>
+                      <p className="text-xs leading-relaxed" style={mutedTextStyle}>
+                        Seu pedido já foi registrado no painel da loja. Clique abaixo para enviar o resumo pelo WhatsApp e combinar a retirada ou entrega.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div
+                    className="border-t pt-3 space-y-1.5 text-xs"
+                    style={{ borderColor: borderSubtle }}
+                  >
+                    {confirmedOrder.order.items.map((item) => (
+                      <div key={`${item.productId}-${item.productName}`} className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {item.quantity}x {item.productName}
+                        </span>
+                        <span className="font-semibold tabular-nums shrink-0">
+                          {formatBRL(item.subtotal)}
+                        </span>
+                      </div>
+                    ))}
+                    <div
+                      className="flex items-center justify-between pt-2 border-t text-sm font-bold"
+                      style={{ borderColor: borderSubtle }}
+                    >
+                      <span>Total</span>
+                      <span className="tabular-nums">{formatBRL(confirmedOrder.order.totalAmount)}</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <a
+                      href={confirmedOrder.whatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-opacity hover:opacity-90"
+                      style={{ backgroundColor: layout.primaryColor, color: primaryTextColor }}
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      <span>Enviar resumo no WhatsApp</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmedOrder(null);
+                        setCartOpen(false);
+                      }}
+                      className="w-full min-h-[40px] px-4 py-2 rounded-xl border text-xs font-semibold hover:opacity-80"
+                      style={{ borderColor: borderSubtle }}
+                    >
+                      Continuar comprando
+                    </button>
+                  </div>
+                </div>
+              ) : cart.length === 0 ? (
                 <div className="py-16 text-center space-y-2">
                   <ShoppingBag className="w-8 h-8 mx-auto opacity-30" />
                   <p className="text-sm font-semibold">Sua sacola está vazia</p>
@@ -614,7 +748,7 @@ export default function Storefront() {
                           </span>
                           <button
                             type="button"
-                            disabled={quantity >= product.stock}
+                            disabled={quantity >= 99}
                             onClick={() => updateCartQuantity(product.id, 1)}
                             aria-label={`Adicionar uma unidade de ${product.name}`}
                             className="w-8 h-8 rounded-lg border flex items-center justify-center disabled:opacity-35"
@@ -638,7 +772,7 @@ export default function Storefront() {
                   <div className="space-y-3 pt-2">
                     <div>
                       <label htmlFor="cart-name" className="block text-xs font-semibold mb-1">
-                        Seu nome (opcional)
+                        Seu nome
                       </label>
                       <input
                         id="cart-name"
@@ -646,6 +780,24 @@ export default function Storefront() {
                         value={customerName}
                         onChange={(e) => setCustomerName(e.target.value)}
                         placeholder="Como podemos te chamar?"
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border text-sm focus:outline-none"
+                        style={{
+                          backgroundColor: layout.surfaceColor,
+                          borderColor: borderSubtle,
+                          color: layout.textColor
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="cart-phone" className="block text-xs font-semibold mb-1">
+                        Seu WhatsApp (opcional)
+                      </label>
+                      <input
+                        id="cart-phone"
+                        type="tel"
+                        value={customerPhone}
+                        onChange={(e) => setCustomerPhone(e.target.value)}
+                        placeholder="(11) 99999-9999"
                         className="w-full min-h-[42px] px-3 py-2 rounded-xl border text-sm focus:outline-none"
                         style={{
                           backgroundColor: layout.surfaceColor,
@@ -672,12 +824,17 @@ export default function Storefront() {
                         }}
                       />
                     </div>
+                    {orderError && (
+                      <div className="p-3 rounded-xl border border-red-500/40 bg-red-500/10 text-xs text-red-500 font-medium">
+                        {orderError}
+                      </div>
+                    )}
                   </div>
                 </>
               )}
             </div>
 
-            {cart.length > 0 && (
+            {cart.length > 0 && !confirmedOrder && (
               <div
                 className="p-5 border-t space-y-3"
                 style={{ borderColor: borderSubtle }}
@@ -686,16 +843,25 @@ export default function Storefront() {
                   <span style={mutedTextStyle}>Subtotal</span>
                   <span className="text-lg font-bold tabular-nums">{formatBRL(cartSubtotal)}</span>
                 </div>
-                <a
-                  href={buildWhatsappOrderUrl()}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-bold transition-opacity hover:opacity-90"
+                <button
+                  type="button"
+                  disabled={submittingOrder}
+                  onClick={handleSubmitOrder}
+                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl text-sm font-bold transition-opacity hover:opacity-90 disabled:opacity-60"
                   style={{ backgroundColor: layout.primaryColor, color: primaryTextColor }}
                 >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>Enviar pedido pelo WhatsApp</span>
-                </a>
+                  {submittingOrder ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Registrando pedido...</span>
+                    </>
+                  ) : (
+                    <>
+                      <MessageCircle className="w-4 h-4" />
+                      <span>Finalizar pedido</span>
+                    </>
+                  )}
+                </button>
               </div>
             )}
           </aside>
