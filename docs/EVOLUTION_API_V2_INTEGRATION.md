@@ -102,3 +102,16 @@ O adaptador oficial da Central consome:
 | `EVOLUTION_REDIRECT_BLOCKED` | `EVOLUTION_API_URL` respondeu redirecionamento (`3xx`). | Apontar `EVOLUTION_API_URL` diretamente para o endpoint HTTPS final sem redirect. |
 | `COMM_WEBHOOK_PUBLIC_URL_MISSING` | Apenas URL local disponível para webhook. | Definir `COMM_WEBHOOK_PUBLIC_URL` ou `APP_URL` com domínio HTTPS público. |
 | `EVOLUTION_WEBHOOK_DESYNCED` | Webhook desativado ou apontando para outro destino na Evolution. | Clicar em **Reconectar** para re-registrar o webhook autenticado do canal. |
+
+---
+
+## 7. Checklist Rápido — Evolution API v2 (Render Free) + SaaS (Vercel)
+
+- **Evolution API v2 no Render (Plano Free):**
+  - Imagem oficial recomendada: `evoapicloud/evolution-api:v2.3.8`
+  - Health check: `GET /` (alinhar `SERVER_PORT=10000` com `PORT=10000` do Render e `SERVER_TYPE=http`)
+  - Persistência sem disco: `DATABASE_ENABLED=true`, `DATABASE_PROVIDER=postgresql`, `DATABASE_SAVE_DATA_INSTANCE=true`, `CACHE_REDIS_ENABLED=false`, `CACHE_LOCAL_ENABLED=true`
+- **SaaS na Vercel (apenas backend, sem prefixo `VITE_`):**
+  - Configurar `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `COMM_ENCRYPTION_KEY`, `COMM_WEBHOOK_PUBLIC_URL` e `APP_URL`
+  - Validar conectividade sem envio de mensagens em `/api/health`, **Diagnosticar** no canal (`POST /api/comm/channels/:id/diagnose`) ou `POST /api/admin/master/evolution-test`
+
