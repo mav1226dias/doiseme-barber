@@ -408,7 +408,8 @@ async function evolutionRequest(
         ok: false,
         status: 504,
         code: 'EVOLUTION_TIMEOUT',
-        userMessage: 'Tempo limite esgotado ao aguardar resposta da Evolution API.',
+        userMessage:
+          'Tempo limite esgotado ao aguardar resposta da Evolution API. Se o servidor estiver em plano gratuito (ex.: Render Free), ele pode estar acordando (cold start de 30–60s) ou inacessível — aguarde alguns segundos e tente novamente.',
         data: null
       };
     }
@@ -790,11 +791,11 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
 
     const { credentials } = credResult;
 
-    // 1. Check if instance is already connected before trying to recreate
+    // 1. Check if instance is already connected before trying to recreate (allow cold start on free-tier hosts)
     const currentStateRes = await evolutionRequest(
       credentials,
       `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-      { method: 'GET', timeoutMs: 7000 }
+      { method: 'GET', timeoutMs: 25000 }
     );
 
     if (currentStateRes.ok) {
@@ -805,7 +806,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
         const listRes = await evolutionRequest(
           credentials,
           `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
-          { method: 'GET', timeoutMs: 5000 }
+          { method: 'GET', timeoutMs: 10000 }
         );
         const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
         return {
@@ -851,7 +852,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       const createRes = await evolutionRequest(credentials, '/instance/create', {
         method: 'POST',
         body: createPayload,
-        timeoutMs: 12000
+        timeoutMs: 20000
       });
 
       if (
@@ -879,7 +880,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       const connectRes = await evolutionRequest(
         credentials,
         `/instance/connect/${encodeURIComponent(instanceName)}${query}`,
-        { method: 'GET', timeoutMs: 12000 }
+        { method: 'GET', timeoutMs: 20000 }
       );
 
       if (!connectRes.ok) {
@@ -965,7 +966,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     const stateRes = await evolutionRequest(
       credentials,
       `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-      { method: 'GET', timeoutMs: 7000 }
+      { method: 'GET', timeoutMs: 25000 }
     );
 
     if (
@@ -999,7 +1000,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       const listRes = await evolutionRequest(
         credentials,
         `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
-        { method: 'GET', timeoutMs: 5000 }
+        { method: 'GET', timeoutMs: 10000 }
       );
       const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
       return {
@@ -1019,7 +1020,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     const restartRes = await evolutionRequest(
       credentials,
       `/instance/restart/${encodeURIComponent(instanceName)}`,
-      { method: 'PUT', timeoutMs: 10000 }
+      { method: 'PUT', timeoutMs: 20000 }
     );
 
     if (
@@ -1041,7 +1042,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     const postRestartState = await evolutionRequest(
       credentials,
       `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-      { method: 'GET', timeoutMs: 7000 }
+      { method: 'GET', timeoutMs: 15000 }
     );
     if (postRestartState.ok) {
       const postMapped = mapEvolutionRawState(
@@ -1051,7 +1052,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
         const listRes = await evolutionRequest(
           credentials,
           `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
-          { method: 'GET', timeoutMs: 5000 }
+          { method: 'GET', timeoutMs: 10000 }
         );
         const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
         return {
@@ -1073,7 +1074,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     const connectRes = await evolutionRequest(
       credentials,
       `/instance/connect/${encodeURIComponent(instanceName)}${query}`,
-      { method: 'GET', timeoutMs: 12000 }
+      { method: 'GET', timeoutMs: 20000 }
     );
 
     if (!connectRes.ok) {
@@ -1173,7 +1174,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
             events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT', 'QRCODE_UPDATED']
           }
         },
-        timeoutMs: 10000
+        timeoutMs: 15000
       }
     );
 
@@ -1194,7 +1195,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
             },
             events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT', 'QRCODE_UPDATED']
           },
-          timeoutMs: 10000
+          timeoutMs: 15000
         }
       );
     }
@@ -1238,7 +1239,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     const res = await evolutionRequest(
       credResult.credentials,
       `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-      { method: 'GET', timeoutMs: 8000 }
+      { method: 'GET', timeoutMs: 20000 }
     );
 
     if (!res.ok) {
@@ -1264,7 +1265,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       const listRes = await evolutionRequest(
         credResult.credentials,
         `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
-        { method: 'GET', timeoutMs: 5000 }
+        { method: 'GET', timeoutMs: 10000 }
       );
       if (listRes.ok) {
         connectedPhone = extractPhoneFromInstancePayload(listRes.data);
@@ -1564,7 +1565,7 @@ export async function diagnoseEvolutionChannel(
     const stateRes = await evolutionRequest(
       credResult.credentials,
       `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-      { method: 'GET', timeoutMs: 7000 }
+      { method: 'GET', timeoutMs: 25000 }
     );
 
     if (stateRes.ok) {
