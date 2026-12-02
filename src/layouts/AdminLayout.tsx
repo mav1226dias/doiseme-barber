@@ -25,7 +25,8 @@ import {
   Layers,
   Package,
   UtensilsCrossed,
-  SlidersHorizontal
+  SlidersHorizontal,
+  MessageSquare
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useTheme } from '../context/ThemeContext';
@@ -337,6 +338,7 @@ export default function AdminLayout() {
           items: [
             { path: '/admin/finances', icon: Wallet, label: 'Financeiro' },
             { path: '/admin/campaigns', icon: Megaphone, label: 'Marketing & Mensagens' },
+            { path: '/admin/comunicacao', icon: MessageSquare, label: 'Central de Comunicação' },
             { path: '/admin/profile', icon: Globe, label: 'Meu Site & Perfil' },
             { path: '/admin/assinatura', icon: CreditCard, label: 'Assinatura & Planos' },
             { path: '/admin/settings', icon: Settings, label: 'Configurações' },

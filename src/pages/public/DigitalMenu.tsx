@@ -143,6 +143,7 @@ export default function DigitalMenu() {
   const [refreshingTracking, setRefreshingTracking] = useState(false);
   const [customWhatsappMessage, setCustomWhatsappMessage] = useState('');
   const [copiedOrderText, setCopiedOrderText] = useState(false);
+  const [whatsappConfirmModalOpen, setWhatsappConfirmModalOpen] = useState(false);
 
   const sectionRefs = useRef<Record<string, HTMLElement | null>>({});
 
@@ -230,6 +231,18 @@ export default function DigitalMenu() {
     }, 12_000);
     return () => window.clearInterval(timer);
   }, [activeOrderRef, trackedOrder?.status, fetchTrackedOrder]);
+
+  // Allow closing WhatsApp confirmation pop-up with Escape
+  useEffect(() => {
+    if (!whatsappConfirmModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setWhatsappConfirmModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [whatsappConfirmModalOpen]);
 
   useEffect(() => {
     if (!slug) return;
@@ -632,7 +645,8 @@ export default function DigitalMenu() {
       setCustomWhatsappMessage('');
       setCart([]);
       setDrawerStep('success');
-      toast.success(`Pedido #${order.orderNumber} enviado! Acompanhe o status abaixo.`);
+      setWhatsappConfirmModalOpen(true);
+      toast.success(`Pedido #${order.orderNumber} registrado! Confirme agora pelo WhatsApp.`);
     } catch {
       toast.error('Erro de conexão ao enviar o pedido.');
     } finally {
@@ -2340,6 +2354,139 @@ export default function DigitalMenu() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* POST-CHECKOUT WHATSAPP CONFIRMATION POP-UP */}
+      {whatsappConfirmModalOpen && trackedOrder && activeOrderRef && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="whatsapp-confirm-modal-title"
+          onClick={() => setWhatsappConfirmModalOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl"
+            style={{
+              backgroundColor: surfaceColor,
+              color: textColor,
+              border: `1px solid ${borderColor}`
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="p-6 pb-4 flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3.5 min-w-0">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-600/12 text-emerald-600 flex items-center justify-center shrink-0">
+                  <MessageCircle className="w-6 h-6" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <h2
+                    id="whatsapp-confirm-modal-title"
+                    className="text-lg font-bold tracking-tight leading-snug"
+                    style={{ textWrap: 'balance' }}
+                  >
+                    Confirme seu pedido no WhatsApp
+                  </h2>
+                  <div
+                    className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium tabular-nums"
+                    style={{ color: subtleTextColor }}
+                  >
+                    <span>Pedido #{trackedOrder.orderNumber}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatBRL(trackedOrder.totalAmount)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatEstimatedDeliveryWindowLabel(trackedOrder)}</span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWhatsappConfirmModalOpen(false)}
+                aria-label="Fechar janela de confirmação"
+                className="w-10 h-10 -mr-2 -mt-1 rounded-xl flex items-center justify-center shrink-0 transition-opacity hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+                style={{ color: subtleTextColor }}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="px-6 pb-6 space-y-5">
+              <p className="text-sm leading-relaxed" style={{ color: subtleTextColor }}>
+                Seu pedido já foi registrado! Toque no botão abaixo para enviar a confirmação no WhatsApp de{' '}
+                <strong style={{ color: textColor }}>{layout.menuName || data.shop.name}</strong> — assim seu preparo é
+                liberado mais rápido e você recebe avisos do andamento direto por lá.
+              </p>
+
+              {/* Compact Order Preview */}
+              <div
+                className="py-3.5 space-y-2 text-xs tabular-nums"
+                style={{
+                  borderTop: `1px solid ${borderColor}`,
+                  borderBottom: `1px solid ${borderColor}`
+                }}
+              >
+                <div className="flex items-center justify-between gap-2" style={{ color: subtleTextColor }}>
+                  <span>
+                    {trackedOrder.itemsCount}{' '}
+                    {trackedOrder.itemsCount === 1 ? 'item' : 'itens'} ·{' '}
+                    {trackedOrder.fulfillmentType === 'delivery' ? 'Entrega' : 'Retirada no balcão'}
+                  </span>
+                  <span className="font-semibold" style={{ color: textColor }}>
+                    {DIGITAL_MENU_PAYMENT_LABELS[trackedOrder.paymentMethod]}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {trackedOrder.items.slice(0, 3).map((it, idx) => (
+                    <div key={idx} className="flex items-center justify-between gap-3">
+                      <span className="truncate">
+                        <strong>{it.quantity}x</strong> {it.itemName}
+                      </span>
+                      <span className="font-semibold shrink-0">{formatBRL(it.subtotal)}</span>
+                    </div>
+                  ))}
+                  {trackedOrder.items.length > 3 && (
+                    <div className="text-[11px]" style={{ color: subtleTextColor }}>
+                      + {trackedOrder.items.length - 3}{' '}
+                      {trackedOrder.items.length - 3 === 1 ? 'outro item' : 'outros itens'}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Actions */}
+              <div className="space-y-2.5">
+                <a
+                  href={activeOrderRef.whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    setWhatsappConfirmModalOpen(false);
+                    toast.success('Abrindo WhatsApp — toque em enviar para confirmar seu pedido!');
+                  }}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-sm inline-flex items-center justify-center gap-2 shadow-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 whitespace-nowrap"
+                >
+                  <MessageCircle className="w-4 h-4 shrink-0" />
+                  <span>Confirmar pedido no WhatsApp</span>
+                </a>
+
+                <p className="text-[11px] text-center leading-relaxed" style={{ color: subtleTextColor }}>
+                  A mensagem já abre preenchida com todos os itens — basta tocar em enviar.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => setWhatsappConfirmModalOpen(false)}
+                  className="w-full min-h-[44px] px-4 py-2 rounded-xl text-xs font-semibold transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 whitespace-nowrap"
+                  style={{ border: `1px solid ${borderColor}`, color: subtleTextColor }}
+                >
+                  Acompanhar pedido sem enviar agora
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

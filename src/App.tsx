@@ -46,6 +46,7 @@ import MenuDashboard from './pages/admin/MenuDashboard';
 import MenuLayoutConfig from './pages/admin/MenuLayoutConfig';
 import MenuCategories from './pages/admin/MenuCategories';
 import MenuItems from './pages/admin/MenuItems';
+import CommunicationHub from './pages/admin/CommunicationHub';
 import ErrorBoundary from './components/ErrorBoundary';
 import { BusinessConfigProvider } from './context/BusinessConfigContext';
 import { getSessionAuth, getHomePathForRole } from './lib/auth';
@@ -133,6 +134,7 @@ export default function App() {
               <Route path="packages" element={<Navigate to="/admin/services" replace />} />
               <Route path="profile" element={<RequireOwnerOrMaster><Profile /></RequireOwnerOrMaster>} />
               <Route path="campaigns" element={<RequireOwnerOrMaster><Campaigns /></RequireOwnerOrMaster>} />
+              <Route path="comunicacao" element={<RequireOwnerOrMaster><CommunicationHub /></RequireOwnerOrMaster>} />
               <Route path="notifications" element={<Navigate to="/admin/campaigns" replace />} />
               <Route path="booking-site" element={<Navigate to="/admin/profile" replace />} />
               <Route path="master" element={<RequireMaster><MasterAdmin /></RequireMaster>} />

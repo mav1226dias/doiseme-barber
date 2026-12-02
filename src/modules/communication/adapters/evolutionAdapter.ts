@@ -1,0 +1,1174 @@
+import crypto from 'crypto';
+import type {
+  CommChannelRecord,
+  CommChannelStatus,
+  CommunicationProviderAdapter,
+  ProviderActionResult
+} from '../types.js';
+import { decryptChannelSecret } from '../core/crypto.js';
+import { formatUserFriendlyCommError, normalizePhoneE164 } from '../core/providerCatalog.js';
+
+export interface EvolutionResolvedCredentials {
+  apiUrl: string;
+  apiKey: string;
+  source: 'channel_encrypted' | 'env';
+}
+
+export type EvolutionFetchLike = typeof fetch;
+
+let customFetchImpl: EvolutionFetchLike | null = null;
+
+/** Test hook to inject deterministic mocked HTTP transport without touching real servers. */
+export function setEvolutionAdapterFetchForTests(fetchImpl: EvolutionFetchLike | null): void {
+  customFetchImpl = fetchImpl;
+}
+
+function getFetchImpl(): EvolutionFetchLike {
+  return customFetchImpl || fetch;
+}
+
+const INSTANCE_NAME_REGEX = /^[a-zA-Z0-9_-]{3,64}$/;
+const SAFE_QR_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+const RAW_BASE64_REGEX = /^[A-Za-z0-9+/=]{64,}$/;
+
+export interface EvolutionUrlValidationResult {
+  ok: boolean;
+  normalizedUrl?: string;
+  code?: string;
+  userMessage?: string;
+}
+
+export interface EvolutionCredentialsResult {
+  ok: boolean;
+  credentials?: EvolutionResolvedCredentials;
+  code?: string;
+  userMessage?: string;
+}
+
+interface EvolutionRequestResult {
+  ok: boolean;
+  status: number;
+  data: any;
+  code?: string;
+  userMessage?: string;
+}
+
+/**
+ * Generates an isolated Evolution API v2 instance name dedicated to the Communication Hub.
+ * Intentionally uses prefix "comm_" so it NEVER collides with legacy "doiseme_*" instances.
+ */
+export function buildHubInstanceName(organizationId: string, channelId: string): string {
+  const orgPart =
+    String(organizationId || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 14) || 'org';
+  const chPart =
+    String(channelId || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '')
+      .slice(0, 12) || 'chan';
+  return `comm_${orgPart}_${chPart}`;
+}
+
+export function isLegacyInstanceName(instanceName: string | null | undefined): boolean {
+  return String(instanceName || '').trim().toLowerCase().startsWith('doiseme_');
+}
+
+export function isValidEvolutionInstanceName(instanceName: string | null | undefined): boolean {
+  const clean = String(instanceName || '').trim();
+  return INSTANCE_NAME_REGEX.test(clean);
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  // IPv4 private / link-local / cloud metadata ranges
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true; // Cloud metadata 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates the Evolution API base URL against SSRF, embedded credentials, and unsafe schemes.
+ */
+export function validateEvolutionBaseUrl(
+  rawUrl: string,
+  options: { allowLoopbackInTests?: boolean } = {}
+): EvolutionUrlValidationResult {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: 'EVOLUTION_URL_INVALID',
+      userMessage: 'URL da Evolution API não informada.'
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      code: 'EVOLUTION_URL_INVALID',
+      userMessage: 'URL da Evolution API inválida.'
+    };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {
+      ok: false,
+      code: 'EVOLUTION_URL_INVALID',
+      userMessage: 'A URL da Evolution API deve usar http:// ou https://.'
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      code: 'EVOLUTION_URL_INVALID',
+      userMessage: 'A URL da Evolution API não pode conter credenciais embutidas.'
+    };
+  }
+
+  const allowLoopback = Boolean(options.allowLoopbackInTests && process.env.NODE_ENV === 'test');
+  if (!allowLoopback && isPrivateOrLoopbackHost(parsed.hostname)) {
+    return {
+      ok: false,
+      code: 'EVOLUTION_URL_FORBIDDEN_HOST',
+      userMessage: 'A URL da Evolution API aponta para um endereço local ou privado não permitido.'
+    };
+  }
+
+  return {
+    ok: true,
+    normalizedUrl: trimmed.replace(/\/+$/, '')
+  };
+}
+
+/**
+ * Resolves public HTTPS webhook callback URL for Evolution API v2.
+ * Returns null if only localhost / non-public URL is available (avoids pointing remote VPS to localhost).
+ */
+export function resolvePublicWebhookBaseUrl(): string | null {
+  const candidates = [
+    process.env.COMM_WEBHOOK_PUBLIC_URL,
+    process.env.APP_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : ''
+  ];
+  for (const raw of candidates) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const validated = validateEvolutionBaseUrl(trimmed);
+    if (!validated.ok) continue;
+    if (validated.normalizedUrl.startsWith('https://')) {
+      return validated.normalizedUrl;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves Evolution API v2 credentials for a channel:
+ * 1. Channel-specific AES-256-GCM encrypted credentials (`apiUrl` + `apiKey`), if present.
+ * 2. Server-side environment variables (`EVOLUTION_API_URL` + `EVOLUTION_API_KEY`).
+ * Never leaks secrets in error messages.
+ */
+export function resolveChannelEvolutionCredentials(
+  channel: CommChannelRecord
+): EvolutionCredentialsResult {
+  if (channel.credentials_encrypted) {
+    let parsed: Record<string, unknown>;
+    try {
+      const plaintext = decryptChannelSecret(channel.credentials_encrypted);
+      const raw = JSON.parse(plaintext);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return {
+          ok: false,
+          code: 'COMM_CREDENTIALS_INVALID',
+          userMessage: 'As credenciais salvas neste canal estão em formato inválido.'
+        };
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return {
+        ok: false,
+        code: 'COMM_CREDENTIALS_DECRYPT_FAILED',
+        userMessage:
+          'Não foi possível descriptografar as credenciais salvas neste canal. Verifique COMM_ENCRYPTION_KEY no servidor ou recadastre as credenciais.'
+      };
+    }
+
+    const customUrl = String(parsed.apiUrl || parsed.api_url || '').trim();
+    const customKey = String(parsed.apiKey || parsed.api_key || parsed.token || '').trim();
+    if (customUrl || customKey) {
+      const effectiveUrl = customUrl || String(process.env.EVOLUTION_API_URL || '').trim();
+      const effectiveKey = customKey || String(process.env.EVOLUTION_API_KEY || '').trim();
+      if (!effectiveUrl || !effectiveKey) {
+        return {
+          ok: false,
+          code: 'EVOLUTION_NOT_CONFIGURED',
+          userMessage:
+            'Credenciais incompletas para este canal Evolution API (URL ou chave ausente).'
+        };
+      }
+      const urlCheck = validateEvolutionBaseUrl(effectiveUrl);
+      if (!urlCheck.ok) {
+        return { ok: false, code: urlCheck.code, userMessage: urlCheck.userMessage };
+      }
+      return {
+        ok: true,
+        credentials: {
+          apiUrl: urlCheck.normalizedUrl,
+          apiKey: effectiveKey,
+          source: 'channel_encrypted'
+        }
+      };
+    }
+  }
+
+  const envUrl = String(process.env.EVOLUTION_API_URL || '').trim();
+  const envKey = String(process.env.EVOLUTION_API_KEY || '').trim();
+  if (!envUrl || !envKey) {
+    return {
+      ok: false,
+      code: 'EVOLUTION_NOT_CONFIGURED',
+      userMessage:
+        'Evolution API não configurada no servidor. Defina EVOLUTION_API_URL e EVOLUTION_API_KEY no backend.'
+    };
+  }
+
+  const urlCheck = validateEvolutionBaseUrl(envUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, code: urlCheck.code, userMessage: urlCheck.userMessage };
+  }
+
+  return {
+    ok: true,
+    credentials: {
+      apiUrl: urlCheck.normalizedUrl,
+      apiKey: envKey,
+      source: 'env'
+    }
+  };
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (!text) return '';
+  let clean = text;
+  if (secret && secret.length >= 4) {
+    clean = clean.split(secret).join('[REDACTED]');
+  }
+  // Never echo base64 QR strings inside error logs or messages
+  clean = clean.replace(/data:image\/[a-zA-Z]+;base64,[A-Za-z0-9+/=]+/g, '[QR_REDACTED]');
+  return clean.slice(0, 260);
+}
+
+function extractEvolutionApiError(data: any, status: number, apiKey: string): string {
+  const candidates = [
+    Array.isArray(data?.response?.message) ? data.response.message.join('; ') : data?.response?.message,
+    Array.isArray(data?.message) ? data.message.join('; ') : data?.message,
+    data?.error
+  ];
+  for (const item of candidates) {
+    if (typeof item === 'string' && item.trim()) {
+      return redactSecret(item.trim(), apiKey);
+    }
+  }
+  return `Evolution API respondeu HTTP ${status}.`;
+}
+
+async function evolutionRequest(
+  credentials: EvolutionResolvedCredentials,
+  endpointPath: string,
+  options: { method: 'GET' | 'POST' | 'DELETE' | 'PUT'; body?: Record<string, unknown>; timeoutMs?: number }
+): Promise<EvolutionRequestResult> {
+  const timeoutMs = options.timeoutMs ?? 12000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const pathPart = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+    const url = `${credentials.apiUrl}${pathPart}`;
+    const res = await getFetchImpl()(url, {
+      method: options.method,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: credentials.apiKey
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {})
+    });
+
+    const rawText = await res.text();
+    let data: any = null;
+    if (rawText.trim()) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        return {
+          ok: false,
+          status: res.status,
+          code: 'EVOLUTION_INVALID_RESPONSE',
+          userMessage: 'Resposta inesperada (não JSON) recebida da Evolution API.',
+          data: null
+        };
+      }
+    }
+
+    if (!res.ok) {
+      const code =
+        res.status === 401 || res.status === 403
+          ? 'EVOLUTION_AUTH_FAILED'
+          : res.status === 404
+            ? 'EVOLUTION_INSTANCE_NOT_FOUND'
+            : 'EVOLUTION_HTTP_ERROR';
+      return {
+        ok: false,
+        status: res.status,
+        code,
+        userMessage:
+          res.status === 401 || res.status === 403
+            ? 'Credenciais da Evolution API recusadas pelo servidor (HTTP 401/403).'
+            : extractEvolutionApiError(data, res.status, credentials.apiKey),
+        data
+      };
+    }
+
+    return { ok: true, status: res.status, data };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 504,
+        code: 'EVOLUTION_TIMEOUT',
+        userMessage: 'Tempo limite esgotado ao aguardar resposta da Evolution API.',
+        data: null
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      code: 'EVOLUTION_NETWORK_ERROR',
+      userMessage: 'Falha de rede ao comunicar com o servidor da Evolution API.',
+      data: null
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function extractValidQrDataUrl(data: any): string | null {
+  if (!data || typeof data !== 'object') return null;
+  const candidates = [data?.qrcode?.base64, data?.base64, typeof data?.qrcode === 'string' ? data.qrcode : null];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (SAFE_QR_DATA_URL_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+    if (RAW_BASE64_REGEX.test(trimmed)) {
+      return `data:image/png;base64,${trimmed}`;
+    }
+  }
+  return null;
+}
+
+export function extractPairingCode(data: any): string | null {
+  if (!data || typeof data !== 'object') return null;
+  const candidate = data?.pairingCode || data?.qrcode?.pairingCode || null;
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 32) return null;
+  return trimmed;
+}
+
+export function mapEvolutionRawState(rawState: unknown): CommChannelStatus {
+  const s = String(rawState || '').trim().toLowerCase();
+  if (s === 'open' || s === 'connected') return 'connected';
+  if (s === 'connecting' || s === 'qr' || s === 'qrcode') return 'connecting';
+  if (s === 'close' || s === 'closed' || s === 'disconnected' || s === 'refused') return 'disconnected';
+  return 'disconnected';
+}
+
+function extractPhoneFromInstancePayload(data: any): string | null {
+  const item = Array.isArray(data) ? data[0] : data;
+  if (!item || typeof item !== 'object') return null;
+  const candidates = [
+    item?.ownerJid,
+    item?.instance?.owner,
+    item?.instance?.ownerJid,
+    item?.number,
+    item?.wuid
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const beforeAt = String(raw).split('@')[0];
+    const normalized = normalizePhoneE164(beforeAt);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+/**
+ * Strips secrets, API keys, and QR code base64 images before storing webhook payloads in comm_events.
+ */
+export function sanitizeEvolutionPayloadForStorage(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {};
+  }
+  const redactValue = (val: unknown, depth = 0): unknown => {
+    if (depth > 5) return '[TRUNCATED]';
+    if (typeof val === 'string') {
+      if (SAFE_QR_DATA_URL_REGEX.test(val.trim()) || val.startsWith('data:image/')) {
+        return '[QR_REDACTED]';
+      }
+      return val.length > 500 ? `${val.slice(0, 500)}…` : val;
+    }
+    if (Array.isArray(val)) {
+      return val.slice(0, 20).map((item) => redactValue(item, depth + 1));
+    }
+    if (val && typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(val as Record<string, unknown>)) {
+        const lower = key.toLowerCase();
+        if (
+          lower.includes('apikey') ||
+          lower.includes('token') ||
+          lower.includes('secret') ||
+          lower.includes('password') ||
+          lower === 'base64' ||
+          lower === 'qrcode' ||
+          lower === 'pairingcode' ||
+          lower === 'authorization'
+        ) {
+          out[key] = '[REDACTED]';
+        } else {
+          out[key] = redactValue(entry, depth + 1);
+        }
+      }
+      return out;
+    }
+    return val;
+  };
+  return redactValue(payload) as Record<string, unknown>;
+}
+
+export type ParsedEvolutionWebhookEvent =
+  | {
+      kind: 'connection_update';
+      eventType: 'connection.update';
+      instanceName: string | null;
+      status: CommChannelStatus;
+      rawState: string;
+      statusReason: number | null;
+      occurredAt: string | null;
+      eventKey: string;
+    }
+  | {
+      kind: 'message_upsert';
+      eventType: 'messages.upsert';
+      instanceName: string | null;
+      externalMessageId: string;
+      remoteJid: string;
+      phoneE164: string;
+      fromMe: boolean;
+      isGroupOrBroadcast: boolean;
+      pushName: string;
+      messageType: string;
+      body: string;
+      occurredAt: string | null;
+      eventKey: string;
+    }
+  | {
+      kind: 'qrcode_updated';
+      eventType: 'qrcode.updated';
+      instanceName: string | null;
+      occurredAt: string | null;
+      eventKey: string;
+    }
+  | {
+      kind: 'ignored';
+      eventType: string;
+      instanceName: string | null;
+      occurredAt: string | null;
+      eventKey: string;
+    };
+
+function extractTextFromEvolutionMessage(msgObj: any): { body: string; messageType: string } {
+  if (!msgObj || typeof msgObj !== 'object') {
+    return { body: '', messageType: 'unknown' };
+  }
+  if (typeof msgObj.conversation === 'string' && msgObj.conversation.trim()) {
+    return { body: msgObj.conversation.trim(), messageType: 'text' };
+  }
+  if (typeof msgObj.extendedTextMessage?.text === 'string' && msgObj.extendedTextMessage.text.trim()) {
+    return { body: msgObj.extendedTextMessage.text.trim(), messageType: 'text' };
+  }
+  if (msgObj.imageMessage) {
+    return {
+      body: String(msgObj.imageMessage.caption || '[Imagem recebida]').trim(),
+      messageType: 'image'
+    };
+  }
+  if (msgObj.videoMessage) {
+    return {
+      body: String(msgObj.videoMessage.caption || '[Vídeo recebido]').trim(),
+      messageType: 'video'
+    };
+  }
+  if (msgObj.audioMessage) {
+    return { body: '[Áudio recebido]', messageType: 'audio' };
+  }
+  if (msgObj.documentMessage) {
+    return {
+      body: String(msgObj.documentMessage.fileName || '[Documento recebido]').trim(),
+      messageType: 'document'
+    };
+  }
+  if (msgObj.stickerMessage) {
+    return { body: '[Figurinha recebida]', messageType: 'sticker' };
+  }
+  return { body: '', messageType: 'unsupported' };
+}
+
+function normalizeWebhookEventName(rawEvent: unknown): string {
+  return String(rawEvent || '')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '.');
+}
+
+function parseIsoOrUnixTimestamp(rawDateTime: unknown, rawUnixSec: unknown): string | null {
+  if (typeof rawDateTime === 'string' && rawDateTime.trim()) {
+    const parsed = Date.parse(rawDateTime.trim());
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  const unix = Number(rawUnixSec);
+  if (Number.isFinite(unix) && unix > 0) {
+    const ms = unix > 1e12 ? unix : unix * 1000;
+    return new Date(ms).toISOString();
+  }
+  return null;
+}
+
+/**
+ * Parses and normalizes verified Evolution API v2 webhook payloads into deterministic domain events.
+ */
+export function parseEvolutionWebhookPayload(
+  channelId: string,
+  payload: Record<string, unknown>
+): ParsedEvolutionWebhookEvent {
+  const eventNorm = normalizeWebhookEventName(payload.event);
+  const instanceName =
+    typeof payload.instance === 'string' && payload.instance.trim()
+      ? payload.instance.trim()
+      : null;
+  const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<
+    string,
+    any
+  >;
+
+  if (eventNorm === 'connection.update') {
+    const rawState = String(data.state || data.status || '').trim().toLowerCase();
+    const status = mapEvolutionRawState(rawState);
+    const statusReason =
+      data.statusReason !== undefined && Number.isFinite(Number(data.statusReason))
+        ? Number(data.statusReason)
+        : null;
+    const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, null);
+    const dedupeSeed = occurredAt || `${rawState}:${statusReason ?? 'none'}`;
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${channelId}:conn:${rawState}:${dedupeSeed}`)
+      .digest('hex')
+      .slice(0, 24);
+
+    return {
+      kind: 'connection_update',
+      eventType: 'connection.update',
+      instanceName,
+      status,
+      rawState: rawState || 'unknown',
+      statusReason,
+      occurredAt,
+      eventKey: `evo:${channelId}:conn:${hash}`
+    };
+  }
+
+  if (eventNorm === 'messages.upsert') {
+    const key = (data.key && typeof data.key === 'object' ? data.key : {}) as Record<string, any>;
+    const remoteJid = String(key.remoteJid || '').trim();
+    const fromMe = Boolean(key.fromMe);
+    const isGroupOrBroadcast =
+      remoteJid.endsWith('@g.us') ||
+      remoteJid === 'status@broadcast' ||
+      remoteJid.endsWith('@broadcast');
+
+    const { body, messageType } = extractTextFromEvolutionMessage(data.message);
+    const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, data.messageTimestamp);
+    const phoneDigits = remoteJid.split('@')[0];
+    const phoneE164 = isGroupOrBroadcast ? '' : normalizePhoneE164(phoneDigits);
+    const rawMsgId = typeof key.id === 'string' && key.id.trim() ? key.id.trim() : '';
+
+    const fallbackId = crypto
+      .createHash('sha256')
+      .update(`${channelId}:${remoteJid}:${fromMe}:${occurredAt || ''}:${body}`)
+      .digest('hex')
+      .slice(0, 24);
+    const externalMessageId = rawMsgId || `gen_${fallbackId}`;
+
+    return {
+      kind: 'message_upsert',
+      eventType: 'messages.upsert',
+      instanceName,
+      externalMessageId,
+      remoteJid,
+      phoneE164,
+      fromMe,
+      isGroupOrBroadcast,
+      pushName: String(data.pushName || '').trim().slice(0, 120),
+      messageType,
+      body: body.slice(0, 4096),
+      occurredAt,
+      eventKey: `evo:${channelId}:msg:${externalMessageId}`
+    };
+  }
+
+  if (eventNorm === 'qrcode.updated') {
+    const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, null);
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${channelId}:qr:${occurredAt || Date.now()}`)
+      .digest('hex')
+      .slice(0, 20);
+    return {
+      kind: 'qrcode_updated',
+      eventType: 'qrcode.updated',
+      instanceName,
+      occurredAt,
+      eventKey: `evo:${channelId}:qr:${hash}`
+    };
+  }
+
+  const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, null);
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${channelId}:other:${eventNorm}:${occurredAt || JSON.stringify(sanitizeEvolutionPayloadForStorage(data))}`)
+    .digest('hex')
+    .slice(0, 20);
+  return {
+    kind: 'ignored',
+    eventType: eventNorm || 'unknown',
+    instanceName,
+    occurredAt,
+    eventKey: `evo:${channelId}:other:${hash}`
+  };
+}
+
+/**
+ * Production Evolution API v2 adapter for the Communication Hub.
+ * Confirmed endpoints (Evolution API v2, integration WHATSAPP-BAILEYS):
+ * - POST /instance/create
+ * - GET /instance/connect/{instanceName}
+ * - GET /instance/connectionState/{instanceName}
+ * - GET /instance/fetchInstances?instanceName={instanceName}
+ * - POST /webhook/set/{instanceName}
+ * - DELETE /instance/logout/{instanceName}
+ * - DELETE /instance/delete/{instanceName}
+ * - POST /message/sendText/{instanceName}
+ */
+export const evolutionV2Adapter: CommunicationProviderAdapter = {
+  provider: 'evolution',
+  isOfficial: false,
+
+  async getReadiness() {
+    const missing: string[] = [];
+    if (!String(process.env.EVOLUTION_API_URL || '').trim()) {
+      missing.push('EVOLUTION_API_URL');
+    }
+    if (!String(process.env.EVOLUTION_API_KEY || '').trim()) {
+      missing.push('EVOLUTION_API_KEY');
+    }
+    return {
+      configured: missing.length === 0,
+      missingRequirements: missing
+    };
+  },
+
+  async initiateConnection(channel: CommChannelRecord): Promise<ProviderActionResult> {
+    if (!channel.risk_ack_accepted_at) {
+      const err = formatUserFriendlyCommError('EVOLUTION_RISK_ACK_REQUIRED');
+      return { ok: false, code: err.code, userMessage: err.message, status: 'disconnected' };
+    }
+
+    const credResult = resolveChannelEvolutionCredentials(channel);
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: credResult.code,
+        userMessage: credResult.userMessage,
+        status: 'error'
+      };
+    }
+
+    const instanceName = channel.external_instance_id?.trim() || buildHubInstanceName(channel.organization_id, channel.id);
+    if (!isValidEvolutionInstanceName(instanceName) || isLegacyInstanceName(instanceName)) {
+      return {
+        ok: false,
+        code: 'INVALID_INSTANCE_NAME',
+        userMessage: 'Nome de instância inválido ou reservado para o módulo legado.',
+        status: 'error'
+      };
+    }
+
+    const { credentials } = credResult;
+
+    // 1. Check if instance is already connected before trying to recreate
+    const currentStateRes = await evolutionRequest(
+      credentials,
+      `/instance/connectionState/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 7000 }
+    );
+
+    if (currentStateRes.ok) {
+      const mapped = mapEvolutionRawState(
+        currentStateRes.data?.instance?.state ?? currentStateRes.data?.state
+      );
+      if (mapped === 'connected') {
+        const listRes = await evolutionRequest(
+          credentials,
+          `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
+          { method: 'GET', timeoutMs: 5000 }
+        );
+        const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
+        return {
+          ok: true,
+          code: 'EVOLUTION_CONNECTED',
+          userMessage: 'Instância Evolution API já está conectada.',
+          status: 'connected',
+          details: {
+            instanceName,
+            connectedPhone
+          }
+        };
+      }
+    } else if (
+      currentStateRes.code === 'EVOLUTION_AUTH_FAILED' ||
+      currentStateRes.code === 'EVOLUTION_TIMEOUT' ||
+      currentStateRes.code === 'EVOLUTION_NETWORK_ERROR'
+    ) {
+      return {
+        ok: false,
+        code: currentStateRes.code,
+        userMessage: currentStateRes.userMessage,
+        status: 'error'
+      };
+    }
+
+    // 2. Create instance (Evolution API v2 — WHATSAPP-BAILEYS) if not yet present
+    const createPayload: Record<string, unknown> = {
+      instanceName,
+      integration: 'WHATSAPP-BAILEYS',
+      qrcode: true
+    };
+    if (channel.phone_e164) {
+      createPayload.number = channel.phone_e164;
+    }
+
+    const createRes = await evolutionRequest(credentials, '/instance/create', {
+      method: 'POST',
+      body: createPayload,
+      timeoutMs: 12000
+    });
+
+    if (
+      !createRes.ok &&
+      (createRes.code === 'EVOLUTION_AUTH_FAILED' ||
+        createRes.code === 'EVOLUTION_TIMEOUT' ||
+        createRes.code === 'EVOLUTION_NETWORK_ERROR')
+    ) {
+      return {
+        ok: false,
+        code: createRes.code,
+        userMessage: createRes.userMessage,
+        status: 'error'
+      };
+    }
+
+    let qrBase64 = createRes.ok ? extractValidQrDataUrl(createRes.data) : null;
+    let pairingCode = createRes.ok ? extractPairingCode(createRes.data) : null;
+
+    // 3. Request /instance/connect/{instanceName} to obtain real QR Code / pairing code
+    if (!qrBase64 && !pairingCode) {
+      const query = channel.phone_e164 ? `?number=${encodeURIComponent(channel.phone_e164)}` : '';
+      const connectRes = await evolutionRequest(
+        credentials,
+        `/instance/connect/${encodeURIComponent(instanceName)}${query}`,
+        { method: 'GET', timeoutMs: 12000 }
+      );
+
+      if (!connectRes.ok) {
+        return {
+          ok: false,
+          code: connectRes.code,
+          userMessage: connectRes.userMessage,
+          status: 'error'
+        };
+      }
+
+      qrBase64 = extractValidQrDataUrl(connectRes.data);
+      pairingCode = extractPairingCode(connectRes.data);
+
+      // Handle case where connect reports already open
+      const connectState = mapEvolutionRawState(
+        connectRes.data?.instance?.state ?? connectRes.data?.state
+      );
+      if (connectState === 'connected') {
+        return {
+          ok: true,
+          code: 'EVOLUTION_CONNECTED',
+          userMessage: 'Instância Evolution API conectada.',
+          status: 'connected',
+          details: { instanceName }
+        };
+      }
+    }
+
+    if (!qrBase64 && !pairingCode) {
+      return {
+        ok: false,
+        code: 'EVOLUTION_QR_UNAVAILABLE',
+        userMessage:
+          'A Evolution API respondeu sem retornar um QR Code ou código de pareamento válido. Tente novamente em instantes.',
+        status: 'disconnected',
+        details: { instanceName }
+      };
+    }
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_QR_READY',
+      userMessage: 'QR Code real obtido da Evolution API. Escaneie no WhatsApp do número secundário para concluir a conexão.',
+      status: 'connecting',
+      details: {
+        instanceName,
+        ...(qrBase64 ? { qrBase64 } : {}),
+        ...(pairingCode ? { pairingCode } : {})
+      }
+    };
+  },
+
+  async configureWebhook(params): Promise<ProviderActionResult> {
+    const credResult = resolveChannelEvolutionCredentials(params.channel);
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: credResult.code,
+        userMessage: credResult.userMessage
+      };
+    }
+    const instanceName = params.channel.external_instance_id?.trim();
+    if (!instanceName || !isValidEvolutionInstanceName(instanceName)) {
+      return {
+        ok: false,
+        code: 'INVALID_INSTANCE_NAME',
+        userMessage: 'Instância Evolution não definida para configurar webhook.'
+      };
+    }
+
+    const res = await evolutionRequest(
+      credResult.credentials,
+      `/webhook/set/${encodeURIComponent(instanceName)}`,
+      {
+        method: 'POST',
+        body: {
+          webhook: {
+            enabled: true,
+            url: params.webhookUrl,
+            webhook_by_events: false,
+            webhook_base64: false,
+            headers: {
+              'x-comm-webhook-secret': params.webhookSecret
+            },
+            events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT', 'QRCODE_UPDATED']
+          }
+        },
+        timeoutMs: 10000
+      }
+    );
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: res.code,
+        userMessage: res.userMessage
+      };
+    }
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_WEBHOOK_CONFIGURED',
+      userMessage: 'Webhook da instância configurado na Evolution API v2.'
+    };
+  },
+
+  async checkConnectionStatus(channel: CommChannelRecord): Promise<ProviderActionResult> {
+    const credResult = resolveChannelEvolutionCredentials(channel);
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: credResult.code,
+        userMessage: credResult.userMessage,
+        status: 'error'
+      };
+    }
+
+    const instanceName = channel.external_instance_id?.trim();
+    if (!instanceName) {
+      return {
+        ok: true,
+        code: 'EVOLUTION_INSTANCE_NOT_INITIALIZED',
+        userMessage: 'Nenhuma instância foi iniciada na Evolution API para este canal ainda.',
+        status: 'disconnected'
+      };
+    }
+
+    const res = await evolutionRequest(
+      credResult.credentials,
+      `/instance/connectionState/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 8000 }
+    );
+
+    if (!res.ok) {
+      if (res.code === 'EVOLUTION_INSTANCE_NOT_FOUND') {
+        return {
+          ok: true,
+          code: 'EVOLUTION_INSTANCE_NOT_FOUND',
+          userMessage: 'Instância ainda não existe ou foi removida no servidor Evolution API.',
+          status: 'disconnected'
+        };
+      }
+      return {
+        ok: false,
+        code: res.code,
+        userMessage: res.userMessage,
+        status: 'error'
+      };
+    }
+
+    const mapped = mapEvolutionRawState(res.data?.instance?.state ?? res.data?.state);
+    let connectedPhone: string | null = null;
+    if (mapped === 'connected') {
+      const listRes = await evolutionRequest(
+        credResult.credentials,
+        `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
+        { method: 'GET', timeoutMs: 5000 }
+      );
+      if (listRes.ok) {
+        connectedPhone = extractPhoneFromInstancePayload(listRes.data);
+      }
+    }
+
+    return {
+      ok: true,
+      code:
+        mapped === 'connected'
+          ? 'EVOLUTION_CONNECTED'
+          : mapped === 'connecting'
+            ? 'EVOLUTION_CONNECTING'
+            : 'EVOLUTION_DISCONNECTED',
+      userMessage:
+        mapped === 'connected'
+          ? 'Instância Evolution API conectada.'
+          : mapped === 'connecting'
+            ? 'Instância aguardando leitura do QR Code / pareamento.'
+            : 'Instância Evolution API desconectada.',
+      status: mapped,
+      details: {
+        instanceName,
+        ...(connectedPhone ? { connectedPhone } : {})
+      }
+    };
+  },
+
+  async disconnect(channel: CommChannelRecord): Promise<ProviderActionResult> {
+    const instanceName = channel.external_instance_id?.trim();
+    const credResult = resolveChannelEvolutionCredentials(channel);
+
+    if (!instanceName || !credResult.ok) {
+      return {
+        ok: true,
+        code: 'LOCAL_STATE_DISCONNECTED',
+        userMessage: 'Canal marcado como desconectado localmente (sem sessão remota ativa configurada).',
+        status: 'disconnected'
+      };
+    }
+
+    const res = await evolutionRequest(
+      credResult.credentials,
+      `/instance/logout/${encodeURIComponent(instanceName)}`,
+      { method: 'DELETE', timeoutMs: 8000 }
+    );
+
+    if (!res.ok && res.code !== 'EVOLUTION_INSTANCE_NOT_FOUND') {
+      return {
+        ok: false,
+        code: res.code,
+        userMessage: res.userMessage,
+        status: 'error'
+      };
+    }
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_DISCONNECTED',
+      userMessage: 'Sessão encerrada na Evolution API e canal desconectado.',
+      status: 'disconnected'
+    };
+  },
+
+  async deleteInstance(channel: CommChannelRecord): Promise<ProviderActionResult> {
+    const instanceName = channel.external_instance_id?.trim();
+    if (!instanceName) {
+      return {
+        ok: true,
+        code: 'NO_REMOTE_INSTANCE',
+        userMessage: 'Nenhuma instância remota associada para remover.'
+      };
+    }
+
+    // Never allow deleting a legacy doiseme_* instance via Communication Hub
+    if (isLegacyInstanceName(instanceName)) {
+      return {
+        ok: false,
+        code: 'LEGACY_INSTANCE_COLLISION_FORBIDDEN',
+        userMessage: 'Operação bloqueada: esta instância pertence ao módulo legado.'
+      };
+    }
+
+    const credResult = resolveChannelEvolutionCredentials(channel);
+    if (!credResult.ok) {
+      return {
+        ok: true,
+        code: 'LOCAL_DELETE_ONLY',
+        userMessage: 'Canal removido localmente (servidor Evolution não configurado).'
+      };
+    }
+
+    // Best-effort logout before delete
+    await evolutionRequest(
+      credResult.credentials,
+      `/instance/logout/${encodeURIComponent(instanceName)}`,
+      { method: 'DELETE', timeoutMs: 6000 }
+    );
+
+    const deleteRes = await evolutionRequest(
+      credResult.credentials,
+      `/instance/delete/${encodeURIComponent(instanceName)}`,
+      { method: 'DELETE', timeoutMs: 8000 }
+    );
+
+    if (!deleteRes.ok && deleteRes.code !== 'EVOLUTION_INSTANCE_NOT_FOUND') {
+      return {
+        ok: false,
+        code: deleteRes.code,
+        userMessage: deleteRes.userMessage
+      };
+    }
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_INSTANCE_DELETED',
+      userMessage: 'Instância removida com segurança da Evolution API.'
+    };
+  },
+
+  async sendText(params): Promise<ProviderActionResult> {
+    const credResult = resolveChannelEvolutionCredentials(params.channel);
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: credResult.code,
+        userMessage: credResult.userMessage
+      };
+    }
+
+    const instanceName = params.channel.external_instance_id?.trim();
+    if (!instanceName || !isValidEvolutionInstanceName(instanceName)) {
+      return {
+        ok: false,
+        code: 'EVOLUTION_INSTANCE_NOT_INITIALIZED',
+        userMessage: 'Instância Evolution API não configurada para este canal.'
+      };
+    }
+
+    const normalized = normalizePhoneE164(params.toPhoneE164);
+    if (!normalized) {
+      return {
+        ok: false,
+        code: 'INVALID_PHONE',
+        userMessage: 'Número de destino inválido para envio.'
+      };
+    }
+
+    const res = await evolutionRequest(
+      credResult.credentials,
+      `/message/sendText/${encodeURIComponent(instanceName)}`,
+      {
+        method: 'POST',
+        body: {
+          number: normalized,
+          text: params.body
+        },
+        timeoutMs: 12000
+      }
+    );
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: res.code,
+        userMessage: res.userMessage
+      };
+    }
+
+    const externalMessageId =
+      res.data?.key?.id || res.data?.messageId || res.data?.id || null;
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_MESSAGE_SENT',
+      userMessage: 'Mensagem individual enviada pela Evolution API.',
+      details: {
+        externalMessageId: externalMessageId ? String(externalMessageId) : null
+      }
+    };
+  },
+
+  async sendTemplate(): Promise<ProviderActionResult> {
+    return {
+      ok: false,
+      code: 'TEMPLATES_NOT_SUPPORTED_ON_EVOLUTION',
+      userMessage:
+        'Templates oficiais da Meta não são suportados na conexão não oficial Evolution API.'
+    };
+  }
+};

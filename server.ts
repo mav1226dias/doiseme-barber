@@ -69,6 +69,7 @@ import {
   type DigitalMenuOrderStatus
 } from './src/lib/digitalMenu.js';
 import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
+import { createCommunicationRouter } from './src/modules/communication/routes.js';
 import {
   AffiliateCodeSchema,
   AffiliateLoginSchema,
@@ -10338,6 +10339,21 @@ async function startServer() {
       }
     });
   }
+
+  // Communication Hub Foundation Router (Stage 1 — additive, preserves legacy Evolution routes untouched)
+  api.use(
+    createCommunicationRouter({
+      authenticateToken,
+      requireMaster,
+      recordSecurityEvent: (eventType, req, details) => {
+        recordSecurityEvent(req, {
+          eventType,
+          severity: 'high',
+          details: details ? JSON.stringify(details) : undefined
+        });
+      }
+    })
+  );
 
   // API 404 Handler - Prevent falling through to SPA HTML
   api.use((req, res) => {

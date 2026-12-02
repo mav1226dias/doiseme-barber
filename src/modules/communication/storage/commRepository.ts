@@ -1,0 +1,832 @@
+import { supabaseAdmin, hasServiceRoleKey } from '../../../db/supabaseAdmin.js';
+import {
+  CommDomainError,
+  type CommAuditLog,
+  type CommChannelRecord,
+  type CommContact,
+  type CommConversation,
+  type CommEvent,
+  type CommMessage,
+  type CommSettings,
+  type CommSuppression
+} from '../types.js';
+import { commSqliteDevStore, isProductionOrVercelRuntime } from './commSqliteDevStore.js';
+
+export const COMM_TABLES = [
+  'comm_settings',
+  'comm_channels',
+  'comm_contacts',
+  'comm_suppressions',
+  'comm_conversations',
+  'comm_messages',
+  'comm_events',
+  'comm_audit_logs'
+] as const;
+
+const warnedDevFallback = new Set<string>();
+
+function isTableMissing(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('could not find the table') ||
+    msg.includes('schema cache') ||
+    msg.includes('does not exist')
+  );
+}
+
+function isUniqueViolation(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return code === '23505' || msg.includes('duplicate key') || msg.includes('unique constraint');
+}
+
+function useForcedLocalDev(): boolean {
+  if (isProductionOrVercelRuntime()) return false;
+  return (
+    process.env.COMM_STORAGE_MODE === 'local_dev' ||
+    process.env.NODE_ENV === 'test'
+  );
+}
+
+function handleSupabaseErrorOrDevFallback<T>(
+  table: string,
+  error: any,
+  devFallback: () => T
+): T {
+  if (isTableMissing(error)) {
+    if (isProductionOrVercelRuntime()) {
+      throw new CommDomainError(
+        503,
+        'COMM_MIGRATION_REQUIRED',
+        `A tabela "${table}" ainda não existe no Supabase. Execute supabase_communication_migration.sql no SQL Editor antes de usar a Central de Comunicação em produção.`
+      );
+    }
+    if (!warnedDevFallback.has(table)) {
+      warnedDevFallback.add(table);
+      console.warn(
+        `[COMM_DEV_FALLBACK] Tabela "${table}" não encontrada no Supabase em ambiente local. Usando armazenamento de desenvolvimento local.`
+      );
+    }
+    return devFallback();
+  }
+  throw error;
+}
+
+export interface StorageBackendStatus {
+  mode: 'supabase' | 'local_dev';
+  isProductionOrVercel: boolean;
+  hasServiceRoleKey: boolean;
+  tables: Array<{ table: string; ready: boolean; error?: string }>;
+}
+
+/**
+ * Production storage layer for the Communication Hub.
+ * - Production / Vercel: strictly Supabase (never relies on local/ephemeral SQLite).
+ * - Local development / automated tests: Supabase when migrated, with local dev SQLite fallback only outside production/Vercel.
+ */
+export const commRepository = {
+  async getStorageStatus(): Promise<StorageBackendStatus> {
+    const prod = isProductionOrVercelRuntime();
+    if (useForcedLocalDev()) {
+      return {
+        mode: 'local_dev',
+        isProductionOrVercel: false,
+        hasServiceRoleKey,
+        tables: COMM_TABLES.map((table) => ({ table, ready: true }))
+      };
+    }
+
+    const tables: Array<{ table: string; ready: boolean; error?: string }> = [];
+    for (const table of COMM_TABLES) {
+      const { error } = await supabaseAdmin.from(table).select('*').limit(1);
+      tables.push({
+        table,
+        ready: !error,
+        error: error ? `${error.code || 'ERR'}: ${error.message}` : undefined
+      });
+    }
+
+    const allReady = tables.every((t) => t.ready);
+    return {
+      mode: allReady || prod ? 'supabase' : 'local_dev',
+      isProductionOrVercel: prod,
+      hasServiceRoleKey,
+      tables
+    };
+  },
+
+  async getSettings(organizationId: string): Promise<CommSettings | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getSettings(organizationId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_settings')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_settings', error, () =>
+        commSqliteDevStore.getSettings(organizationId)
+      );
+    }
+    return (data as CommSettings) || null;
+  },
+
+  async upsertSettings(record: CommSettings): Promise<CommSettings> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.upsertSettings(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_settings')
+      .upsert(record, { onConflict: 'organization_id' })
+      .select('*')
+      .single();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_settings', error, () =>
+        commSqliteDevStore.upsertSettings(record)
+      );
+    }
+    return (data as CommSettings) || record;
+  },
+
+  async listChannels(organizationId: string): Promise<CommChannelRecord[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listChannels(organizationId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.listChannels(organizationId)
+      );
+    }
+    return (data || []) as CommChannelRecord[];
+  },
+
+  async getChannelById(organizationId: string, channelId: string): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getChannelById(organizationId, channelId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('id', channelId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.getChannelById(organizationId, channelId)
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
+  /** Internal lookup for authenticated incoming webhooks (caller MUST verify webhook_secret_hash). */
+  async getChannelByIdInternal(channelId: string): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getChannelByIdInternal(channelId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('id', channelId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.getChannelByIdInternal(channelId)
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
+  async findChannelByExternalInstanceId(
+    externalInstanceId: string,
+    excludeChannelId?: string
+  ): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findChannelByExternalInstanceId(externalInstanceId, excludeChannelId);
+    }
+    let query = supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('external_instance_id', externalInstanceId);
+    if (excludeChannelId) {
+      query = query.neq('id', excludeChannelId);
+    }
+    const { data, error } = await query.limit(1).maybeSingle();
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.findChannelByExternalInstanceId(externalInstanceId, excludeChannelId)
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
+  async findActiveChannelByPhone(
+    phoneE164: string,
+    excludeChannelId?: string
+  ): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findActiveChannelByPhone(phoneE164, excludeChannelId);
+    }
+    let query = supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('phone_e164', phoneE164)
+      .in('status', ['connecting', 'connected']);
+    if (excludeChannelId) {
+      query = query.neq('id', excludeChannelId);
+    }
+    const { data, error } = await query.limit(1).maybeSingle();
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.findActiveChannelByPhone(phoneE164, excludeChannelId)
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
+  async findOrgChannelByPhoneOtherProvider(
+    organizationId: string,
+    phoneE164: string,
+    provider: string,
+    excludeChannelId?: string
+  ): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findOrgChannelByPhoneOtherProvider(
+        organizationId,
+        phoneE164,
+        provider,
+        excludeChannelId
+      );
+    }
+    let query = supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('phone_e164', phoneE164)
+      .neq('provider', provider);
+    if (excludeChannelId) {
+      query = query.neq('id', excludeChannelId);
+    }
+    const { data, error } = await query.limit(1).maybeSingle();
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.findOrgChannelByPhoneOtherProvider(
+          organizationId,
+          phoneE164,
+          provider,
+          excludeChannelId
+        )
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
+  async upsertChannel(record: CommChannelRecord): Promise<CommChannelRecord> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.upsertChannel(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_channels')
+      .upsert(record, { onConflict: 'id' })
+      .select('*')
+      .single();
+
+    if (error) {
+      if (isUniqueViolation(error)) {
+        throw new CommDomainError(
+          409,
+          'CHANNEL_PHONE_CONFLICT',
+          'Este número já está em uso em outro canal ou modalidade. Cada número pode operar em apenas um adaptador por vez.'
+        );
+      }
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.upsertChannel(record)
+      );
+    }
+    return (data as CommChannelRecord) || record;
+  },
+
+  async deleteChannel(organizationId: string, channelId: string): Promise<boolean> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.deleteChannel(organizationId, channelId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_channels')
+      .delete()
+      .eq('organization_id', organizationId)
+      .eq('id', channelId)
+      .select('id');
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.deleteChannel(organizationId, channelId)
+      );
+    }
+    return Array.isArray(data) && data.length > 0;
+  },
+
+  async listContacts(organizationId: string, limit = 100): Promise<CommContact[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listContacts(organizationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_contacts')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('updated_at', { ascending: false })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_contacts', error, () =>
+        commSqliteDevStore.listContacts(organizationId, safeLimit)
+      );
+    }
+    return (data || []) as CommContact[];
+  },
+
+  async getContactById(organizationId: string, contactId: string): Promise<CommContact | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getContactById(organizationId, contactId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_contacts')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('id', contactId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_contacts', error, () =>
+        commSqliteDevStore.getContactById(organizationId, contactId)
+      );
+    }
+    return (data as CommContact) || null;
+  },
+
+  async getContactByPhone(organizationId: string, phoneE164: string): Promise<CommContact | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getContactByPhone(organizationId, phoneE164);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_contacts')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('phone_e164', phoneE164)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_contacts', error, () =>
+        commSqliteDevStore.getContactByPhone(organizationId, phoneE164)
+      );
+    }
+    return (data as CommContact) || null;
+  },
+
+  async upsertContact(record: CommContact): Promise<CommContact> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.upsertContact(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_contacts')
+      .upsert(record, { onConflict: 'organization_id,phone_e164' })
+      .select('*')
+      .single();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_contacts', error, () =>
+        commSqliteDevStore.upsertContact(record)
+      );
+    }
+    return (data as CommContact) || record;
+  },
+
+  async getSuppression(organizationId: string, phoneE164: string): Promise<CommSuppression | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getSuppression(organizationId, phoneE164);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_suppressions')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('phone_e164', phoneE164)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_suppressions', error, () =>
+        commSqliteDevStore.getSuppression(organizationId, phoneE164)
+      );
+    }
+    return (data as CommSuppression) || null;
+  },
+
+  async listSuppressions(organizationId: string, limit = 200): Promise<CommSuppression[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listSuppressions(organizationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_suppressions')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('created_at', { ascending: false })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_suppressions', error, () =>
+        commSqliteDevStore.listSuppressions(organizationId, safeLimit)
+      );
+    }
+    return (data || []) as CommSuppression[];
+  },
+
+  async upsertSuppression(record: CommSuppression): Promise<CommSuppression> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.upsertSuppression(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_suppressions')
+      .upsert(record, { onConflict: 'organization_id,phone_e164' })
+      .select('*')
+      .single();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_suppressions', error, () =>
+        commSqliteDevStore.upsertSuppression(record)
+      );
+    }
+    return (data as CommSuppression) || record;
+  },
+
+  async removeSuppression(organizationId: string, phoneE164: string): Promise<boolean> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.removeSuppression(organizationId, phoneE164);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_suppressions')
+      .delete()
+      .eq('organization_id', organizationId)
+      .eq('phone_e164', phoneE164)
+      .select('id');
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_suppressions', error, () =>
+        commSqliteDevStore.removeSuppression(organizationId, phoneE164)
+      );
+    }
+    return Array.isArray(data) && data.length > 0;
+  },
+
+  async listConversations(organizationId: string, limit = 100): Promise<CommConversation[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listConversations(organizationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(300, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_conversations')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('updated_at', { ascending: false })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_conversations', error, () =>
+        commSqliteDevStore.listConversations(organizationId, safeLimit)
+      );
+    }
+    return (data || []) as CommConversation[];
+  },
+
+  async getConversationById(
+    organizationId: string,
+    conversationId: string
+  ): Promise<CommConversation | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getConversationById(organizationId, conversationId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_conversations')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('id', conversationId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_conversations', error, () =>
+        commSqliteDevStore.getConversationById(organizationId, conversationId)
+      );
+    }
+    return (data as CommConversation) || null;
+  },
+
+  async findConversationByChannelAndContact(
+    organizationId: string,
+    channelId: string,
+    contactId: string
+  ): Promise<CommConversation | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findConversationByChannelAndContact(
+        organizationId,
+        channelId,
+        contactId
+      );
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_conversations')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('channel_id', channelId)
+      .eq('contact_id', contactId)
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_conversations', error, () =>
+        commSqliteDevStore.findConversationByChannelAndContact(organizationId, channelId, contactId)
+      );
+    }
+    return (data as CommConversation) || null;
+  },
+
+  async upsertConversation(record: CommConversation): Promise<CommConversation> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.upsertConversation(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_conversations')
+      .upsert(record, { onConflict: 'id' })
+      .select('*')
+      .single();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_conversations', error, () =>
+        commSqliteDevStore.upsertConversation(record)
+      );
+    }
+    return (data as CommConversation) || record;
+  },
+
+  async listMessages(
+    organizationId: string,
+    conversationId: string,
+    limit = 100
+  ): Promise<CommMessage[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listMessages(organizationId, conversationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: true })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.listMessages(organizationId, conversationId, safeLimit)
+      );
+    }
+    return (data || []) as CommMessage[];
+  },
+
+  async findMessageByIdempotencyKey(
+    organizationId: string,
+    idempotencyKey: string
+  ): Promise<CommMessage | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findMessageByIdempotencyKey(organizationId, idempotencyKey);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.findMessageByIdempotencyKey(organizationId, idempotencyKey)
+      );
+    }
+    return (data as CommMessage) || null;
+  },
+
+  async insertMessageIdempotent(
+    record: CommMessage
+  ): Promise<{ created: boolean; message: CommMessage }> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.insertMessageIdempotent(record);
+    }
+    if (record.idempotency_key) {
+      const { data: existing, error: lookupErr } = await supabaseAdmin
+        .from('comm_messages')
+        .select('*')
+        .eq('organization_id', record.organization_id)
+        .eq('idempotency_key', record.idempotency_key)
+        .maybeSingle();
+
+      if (lookupErr) {
+        return handleSupabaseErrorOrDevFallback('comm_messages', lookupErr, () =>
+          commSqliteDevStore.insertMessageIdempotent(record)
+        );
+      }
+      if (existing) {
+        return { created: false, message: existing as CommMessage };
+      }
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .insert(record)
+      .select('*')
+      .single();
+
+    if (error) {
+      if (isUniqueViolation(error) && record.idempotency_key) {
+        const { data: existing } = await supabaseAdmin
+          .from('comm_messages')
+          .select('*')
+          .eq('organization_id', record.organization_id)
+          .eq('idempotency_key', record.idempotency_key)
+          .maybeSingle();
+        if (existing) {
+          return { created: false, message: existing as CommMessage };
+        }
+      }
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.insertMessageIdempotent(record)
+      );
+    }
+    return { created: true, message: (data as CommMessage) || record };
+  },
+
+  async recordEventIdempotent(record: CommEvent): Promise<{ created: boolean; event: CommEvent }> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.recordEventIdempotent(record);
+    }
+    const { data: existing, error: lookupErr } = await supabaseAdmin
+      .from('comm_events')
+      .select('*')
+      .eq('organization_id', record.organization_id)
+      .eq('event_key', record.event_key)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return handleSupabaseErrorOrDevFallback('comm_events', lookupErr, () =>
+        commSqliteDevStore.recordEventIdempotent(record)
+      );
+    }
+    if (existing) {
+      return { created: false, event: existing as CommEvent };
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from('comm_events')
+      .insert(record)
+      .select('*')
+      .single();
+
+    if (error) {
+      if (isUniqueViolation(error)) {
+        const { data: raceExisting } = await supabaseAdmin
+          .from('comm_events')
+          .select('*')
+          .eq('organization_id', record.organization_id)
+          .eq('event_key', record.event_key)
+          .maybeSingle();
+        if (raceExisting) {
+          return { created: false, event: raceExisting as CommEvent };
+        }
+      }
+      return handleSupabaseErrorOrDevFallback('comm_events', error, () =>
+        commSqliteDevStore.recordEventIdempotent(record)
+      );
+    }
+    return { created: true, event: (data as CommEvent) || record };
+  },
+
+  async getEventById(organizationId: string, eventId: string): Promise<CommEvent | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getEventById(organizationId, eventId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_events')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('id', eventId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_events', error, () =>
+        commSqliteDevStore.getEventById(organizationId, eventId)
+      );
+    }
+    return (data as CommEvent) || null;
+  },
+
+  async updateEventStatus(
+    organizationId: string,
+    eventId: string,
+    updates: Partial<
+      Pick<CommEvent, 'status' | 'attempts' | 'next_retry_at' | 'last_error' | 'processed_at' | 'updated_at'>
+    >
+  ): Promise<CommEvent | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.updateEventStatus(organizationId, eventId, updates);
+    }
+    const payload = {
+      ...updates,
+      updated_at: updates.updated_at || new Date().toISOString()
+    };
+    const { data, error } = await supabaseAdmin
+      .from('comm_events')
+      .update(payload)
+      .eq('organization_id', organizationId)
+      .eq('id', eventId)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_events', error, () =>
+        commSqliteDevStore.updateEventStatus(organizationId, eventId, updates)
+      );
+    }
+    return (data as CommEvent) || null;
+  },
+
+  async listEvents(organizationId: string, limit = 100): Promise<CommEvent[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listEvents(organizationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(300, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_events')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('created_at', { ascending: false })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_events', error, () =>
+        commSqliteDevStore.listEvents(organizationId, safeLimit)
+      );
+    }
+    return (data || []) as CommEvent[];
+  },
+
+  async insertAuditLog(record: CommAuditLog): Promise<CommAuditLog> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.insertAuditLog(record);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_audit_logs')
+      .insert(record)
+      .select('*')
+      .single();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_audit_logs', error, () =>
+        commSqliteDevStore.insertAuditLog(record)
+      );
+    }
+    return (data as CommAuditLog) || record;
+  },
+
+  async listAuditLogs(organizationId: string, limit = 100): Promise<CommAuditLog[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listAuditLogs(organizationId, limit);
+    }
+    const safeLimit = Math.max(1, Math.min(300, Math.floor(limit)));
+    const { data, error } = await supabaseAdmin
+      .from('comm_audit_logs')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('created_at', { ascending: false })
+      .limit(safeLimit);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_audit_logs', error, () =>
+        commSqliteDevStore.listAuditLogs(organizationId, safeLimit)
+      );
+    }
+    return (data || []) as CommAuditLog[];
+  }
+};

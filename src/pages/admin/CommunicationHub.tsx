@@ -1,0 +1,786 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  Clock,
+  Info,
+  MessageSquare,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  XCircle
+} from 'lucide-react';
+import { toast } from 'sonner';
+import ConfirmModal from '../../components/ConfirmModal';
+import EvolutionConnectionTab from '../../components/communication/EvolutionConnectionTab';
+import MetaOfficialConnectionTab from '../../components/communication/MetaOfficialConnectionTab';
+import {
+  communicationApi,
+  extractCommApiError,
+  extractPairingCodeFromResult,
+  extractSafeQrDataUrl,
+  extractWebhookNoticeFromResult,
+  formatDateTimePtBr,
+  formatPhoneDisplay,
+  getProviderShortLabel,
+  resolveChannelDisplayState,
+  resolveProviderTabSummary,
+  type CommApiError,
+  type CommChannelPublicView,
+  type CommProvider,
+  type CommunicationOverview,
+  type CreateChannelPayload,
+  type EphemeralEvolutionConnectState,
+  type SendManualTextPayload
+} from '../../lib/communicationHub';
+
+type PendingConfirmAction =
+  | { type: 'disconnect'; channel: CommChannelPublicView }
+  | { type: 'delete'; channel: CommChannelPublicView }
+  | null;
+
+export default function CommunicationHub() {
+  const [activeTab, setActiveTab] = useState<CommProvider>('evolution');
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [overview, setOverview] = useState<CommunicationOverview | null>(null);
+  const [organizationName, setOrganizationName] = useState('');
+  const [loadError, setLoadError] = useState<CommApiError | null>(null);
+  const [actionError, setActionError] = useState<CommApiError | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<PendingConfirmAction>(null);
+  const [ephemeralConnectByChannel, setEphemeralConnectByChannel] = useState<
+    Record<string, EphemeralEvolutionConnectState>
+  >({});
+
+  const clearEphemeralConnect = useCallback((channelId: string) => {
+    setEphemeralConnectByChannel((prev) => {
+      if (!(channelId in prev)) return prev;
+      const next = { ...prev };
+      delete next[channelId];
+      return next;
+    });
+  }, []);
+
+  const loadData = useCallback(async (isRefresh = false) => {
+    if (isRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
+    setLoadError(null);
+
+    try {
+      const [overviewRes, shopNameRes] = await Promise.allSettled([
+        communicationApi.fetchOverview(),
+        communicationApi.fetchShopName()
+      ]);
+
+      if (shopNameRes.status === 'fulfilled' && shopNameRes.value) {
+        setOrganizationName(shopNameRes.value);
+      }
+
+      if (overviewRes.status === 'fulfilled') {
+        setOverview(overviewRes.value);
+      } else {
+        const parsedErr = extractCommApiError(
+          overviewRes.reason,
+          'Não foi possível carregar os dados da Central de Comunicação.'
+        );
+        setLoadError(parsedErr);
+      }
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData(false);
+  }, [loadData]);
+
+  const evolutionProvider = useMemo(
+    () => overview?.providers.find((p) => p.provider === 'evolution') || null,
+    [overview]
+  );
+
+  const metaProvider = useMemo(
+    () => overview?.providers.find((p) => p.provider === 'meta_cloud') || null,
+    [overview]
+  );
+
+  const evolutionChannels = useMemo(
+    () => (overview?.channels || []).filter((ch) => ch.provider === 'evolution'),
+    [overview]
+  );
+
+  const metaChannels = useMemo(
+    () => (overview?.channels || []).filter((ch) => ch.provider === 'meta_cloud'),
+    [overview]
+  );
+
+  const evolutionSummary = useMemo(
+    () =>
+      resolveProviderTabSummary({
+        provider: 'evolution',
+        providerInfo: evolutionProvider,
+        channels: overview?.channels || [],
+        storage: overview?.storage
+      }),
+    [evolutionProvider, overview]
+  );
+
+  const metaSummary = useMemo(
+    () =>
+      resolveProviderTabSummary({
+        provider: 'meta_cloud',
+        providerInfo: metaProvider,
+        channels: overview?.channels || [],
+        storage: overview?.storage
+      }),
+    [metaProvider, overview]
+  );
+
+  const pendingStorageTables = useMemo(
+    () => (overview?.storage.tables || []).filter((t) => !t.ready),
+    [overview]
+  );
+
+  const replaceChannelInState = useCallback((updated: CommChannelPublicView) => {
+    setOverview((prev) => {
+      if (!prev) return prev;
+      const exists = prev.channels.some((ch) => ch.id === updated.id);
+      const channels = exists
+        ? prev.channels.map((ch) => (ch.id === updated.id ? updated : ch))
+        : [updated, ...prev.channels];
+      return { ...prev, channels };
+    });
+  }, []);
+
+  const connectingEvolutionChannelIds = useMemo(
+    () =>
+      evolutionChannels
+        .filter((ch) => ch.status === 'connecting')
+        .map((ch) => ch.id)
+        .join(','),
+    [evolutionChannels]
+  );
+
+  // Gentle real status polling ONLY while an Evolution channel is actively connecting
+  useEffect(() => {
+    if (!connectingEvolutionChannelIds) return;
+    const ids = connectingEvolutionChannelIds.split(',').filter(Boolean);
+    if (ids.length === 0) return;
+
+    let cancelled = false;
+    let pollCount = 0;
+    const MAX_POLLS = 24; // ~2 minutes at 5s interval
+
+    const timer = window.setInterval(async () => {
+      pollCount += 1;
+      if (cancelled || pollCount > MAX_POLLS) {
+        window.clearInterval(timer);
+        return;
+      }
+
+      for (const id of ids) {
+        if (cancelled) break;
+        try {
+          const { channel } = await communicationApi.checkStatus(id);
+          if (cancelled) break;
+          replaceChannelInState(channel);
+          if (channel.status === 'connected') {
+            clearEphemeralConnect(id);
+            toast.success(`Canal "${channel.display_name}" conectado com sucesso.`);
+          } else if (channel.status === 'error' || channel.status === 'disconnected') {
+            clearEphemeralConnect(id);
+          }
+        } catch {
+          // Silent on background poll; user can still click "Verificar estado" to see details
+        }
+      }
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connectingEvolutionChannelIds, replaceChannelInState, clearEphemeralConnect]);
+
+  const handleCreateChannel = async (payload: CreateChannelPayload): Promise<boolean> => {
+    setActionError(null);
+    setBusyActionKey(`create:${payload.provider}`);
+    try {
+      const created = await communicationApi.createChannel(payload);
+      replaceChannelInState(created);
+      toast.success(`Canal "${created.display_name}" cadastrado com sucesso.`);
+      return true;
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível cadastrar o canal.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return false;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleAcceptEvolutionRisk = async (channelId: string) => {
+    setActionError(null);
+    setBusyActionKey(`accept-risk:${channelId}`);
+    try {
+      const updated = await communicationApi.acceptEvolutionRisk(channelId);
+      replaceChannelInState(updated);
+      toast.success('Aceite do aviso de risco registrado no backend.');
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível registrar o aceite de risco.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleConnectChannel = async (channelId: string) => {
+    setActionError(null);
+    setBusyActionKey(`connect:${channelId}`);
+    try {
+      const { result, channel } = await communicationApi.initiateConnection(channelId);
+      replaceChannelInState(channel);
+
+      if (channel.status === 'connected') {
+        clearEphemeralConnect(channelId);
+        toast.success(result.userMessage || 'Canal já está conectado.');
+      } else if (result.ok) {
+        const qrDataUrl = extractSafeQrDataUrl(result);
+        const pairingCode = extractPairingCodeFromResult(result);
+        const webhookNotice = extractWebhookNoticeFromResult(result);
+        const webhookConfigured = Boolean(result.details?.webhookConfigured);
+        if (qrDataUrl || pairingCode || webhookNotice) {
+          setEphemeralConnectByChannel((prev) => ({
+            ...prev,
+            [channelId]: {
+              qrDataUrl,
+              pairingCode,
+              webhookConfigured,
+              webhookNotice,
+              receivedAt: new Date().toISOString()
+            }
+          }));
+        } else {
+          clearEphemeralConnect(channelId);
+        }
+        toast.success(result.userMessage);
+      } else if (
+        result.code === 'ADAPTER_INTEGRATION_PENDING' ||
+        result.code === 'META_CONFIG_INCOMPLETE'
+      ) {
+        clearEphemeralConnect(channelId);
+        toast.info(result.userMessage);
+      } else {
+        clearEphemeralConnect(channelId);
+        setActionError({ status: 400, code: result.code, message: result.userMessage });
+        toast.error(result.userMessage);
+      }
+    } catch (err) {
+      clearEphemeralConnect(channelId);
+      const parsed = extractCommApiError(err, 'Não foi possível iniciar a conexão do canal.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleCheckStatus = async (channelId: string) => {
+    setActionError(null);
+    setBusyActionKey(`status:${channelId}`);
+    try {
+      const { result, channel } = await communicationApi.checkStatus(channelId);
+      replaceChannelInState(channel);
+      if (channel.status !== 'connecting') {
+        clearEphemeralConnect(channelId);
+      }
+      if (result.ok) {
+        toast.success(result.userMessage);
+      } else {
+        toast.info(result.userMessage);
+      }
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível consultar o estado do canal.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleSendManualText = async (
+    channelId: string,
+    payload: SendManualTextPayload
+  ): Promise<boolean> => {
+    setActionError(null);
+    setBusyActionKey(`send-text:${channelId}`);
+    try {
+      const response = await communicationApi.sendManualText(channelId, payload);
+      if (response.result.ok) {
+        toast.success(response.result.userMessage || 'Mensagem individual enviada com sucesso.');
+        return true;
+      }
+      setActionError({
+        status: 502,
+        code: response.result.code,
+        message: response.result.userMessage
+      });
+      toast.error(response.result.userMessage);
+      return false;
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível enviar a mensagem individual.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return false;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleConfirmAction = async () => {
+    if (!confirmAction) return;
+    const { type, channel } = confirmAction;
+    setActionError(null);
+    setBusyActionKey(`${type}:${channel.id}`);
+
+    try {
+      if (type === 'disconnect') {
+        const { result, channel: updated } = await communicationApi.disconnectChannel(channel.id);
+        replaceChannelInState(updated);
+        clearEphemeralConnect(channel.id);
+        if (result.ok) {
+          toast.success(result.userMessage || 'Canal desconectado.');
+        } else {
+          setActionError({ status: 400, code: result.code, message: result.userMessage });
+          toast.error(result.userMessage);
+        }
+      } else {
+        const res = await communicationApi.deleteChannel(channel.id);
+        clearEphemeralConnect(channel.id);
+        setOverview((prev) =>
+          prev
+            ? { ...prev, channels: prev.channels.filter((ch) => ch.id !== channel.id) }
+            : prev
+        );
+        if (res.remoteResult && !res.remoteResult.ok) {
+          toast.info(
+            `Canal "${channel.display_name}" removido da Central. Aviso na instância remota: ${res.remoteResult.userMessage}`
+          );
+        } else {
+          toast.success(`Canal "${channel.display_name}" removido.`);
+        }
+      }
+      setConfirmAction(null);
+    } catch (err) {
+      const parsed = extractCommApiError(
+        err,
+        type === 'disconnect'
+          ? 'Não foi possível desconectar o canal.'
+          : 'Não foi possível remover o canal.'
+      );
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400">
+            <span className="inline-flex items-center gap-1.5 font-medium text-gray-700 dark:text-zinc-300">
+              <Building2 className="w-3.5 h-3.5 shrink-0" />
+              {organizationName || 'Organização autenticada'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>Núcleo compartilhado (Agendamentos, Delivery e Loja Virtual)</span>
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-gray-900 dark:text-white">
+            Central de Comunicação
+          </h1>
+          <p className="text-sm text-gray-600 dark:text-zinc-400 max-w-2xl">
+            Gerencie as modalidades de conexão WhatsApp da empresa em adaptadores separados. Cada número conectado pode operar em apenas uma modalidade por vez.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={loading || refreshing}
+          onClick={() => void loadData(true)}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-gray-800 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 self-start sm:self-auto"
+        >
+          <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>{refreshing ? 'Atualizando...' : 'Atualizar dados'}</span>
+        </button>
+      </header>
+
+      {/* State 1: Loading Skeleton */}
+      {loading && (
+        <div className="space-y-4" aria-busy="true" aria-label="Carregando Central de Comunicação">
+          <div className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl p-6 space-y-3 animate-pulse">
+            <div className="h-4 w-48 bg-gray-200 dark:bg-zinc-800 rounded" />
+            <div className="h-6 w-80 max-w-full bg-gray-200 dark:bg-zinc-800 rounded" />
+            <div className="h-4 w-full max-w-xl bg-gray-100 dark:bg-zinc-800/70 rounded" />
+          </div>
+          <div className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl p-6 space-y-4 animate-pulse">
+            <div className="flex gap-3">
+              <div className="h-10 w-44 bg-gray-200 dark:bg-zinc-800 rounded-xl" />
+              <div className="h-10 w-44 bg-gray-100 dark:bg-zinc-800/70 rounded-xl" />
+            </div>
+            <div className="h-32 w-full bg-gray-100 dark:bg-zinc-800/60 rounded-xl" />
+          </div>
+        </div>
+      )}
+
+      {/* State 2: Fatal Backend Error (e.g., 503 COMM_MIGRATION_REQUIRED or network error) */}
+      {!loading && loadError && (
+        <section
+          role="alert"
+          className="bg-white dark:bg-zinc-900 border border-red-200 dark:border-red-900/60 rounded-2xl p-6 space-y-4"
+        >
+          <div className="flex items-start gap-3">
+            {loadError.code === 'COMM_MIGRATION_REQUIRED' ? (
+              <AlertTriangle className="w-6 h-6 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            ) : (
+              <XCircle className="w-6 h-6 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1.5">
+              <h2 className="text-base font-bold text-gray-900 dark:text-white">
+                {loadError.code === 'COMM_MIGRATION_REQUIRED'
+                  ? 'Configuração pendente no banco de dados (Supabase)'
+                  : 'Erro retornado pelo backend ao carregar a Central'}
+              </h2>
+              <p className="text-sm text-gray-700 dark:text-zinc-300 leading-relaxed">
+                {loadError.message}
+              </p>
+              <p className="text-xs font-mono text-gray-500 dark:text-zinc-400">
+                Código: {loadError.code}
+                {loadError.status ? ` · HTTP ${loadError.status}` : ''}
+              </p>
+            </div>
+          </div>
+          <div>
+            <button
+              type="button"
+              onClick={() => void loadData(false)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-black text-white dark:bg-[#D4AF37] dark:text-black hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Tentar novamente</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Loaded Content */}
+      {!loading && overview && (
+        <>
+          {/* Storage Migration Pending Banner (when backend reports missing tables) */}
+          {pendingStorageTables.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/25 p-4 flex items-start gap-3 text-xs text-amber-950 dark:text-amber-200"
+            >
+              <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-semibold">Configuração pendente de tabelas no Supabase</p>
+                <p className="leading-relaxed">
+                  As seguintes tabelas da Central ainda não estão disponíveis no Supabase:{' '}
+                  <span className="font-mono font-semibold">
+                    {pendingStorageTables.map((t) => t.table).join(', ')}
+                  </span>
+                  . Execute o script <span className="font-mono">supabase_communication_migration.sql</span> antes de operar em produção.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Action-Level Backend Error Banner */}
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/20 p-4 flex items-start justify-between gap-3 text-xs text-red-900 dark:text-red-200"
+            >
+              <div className="flex items-start gap-2.5">
+                <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold">
+                    Erro retornado pelo backend ({actionError.code})
+                  </p>
+                  <p className="leading-relaxed">{actionError.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="text-xs font-semibold text-red-700 dark:text-red-300 hover:underline whitespace-nowrap shrink-0"
+              >
+                Fechar
+              </button>
+            </div>
+          )}
+
+          {/* Connected & Registered Channels Overview Table (Company, Number, Modality, State, Last Checked) */}
+          <section className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-gray-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37] shrink-0" />
+                <h2 className="text-sm font-bold text-gray-900 dark:text-white">
+                  Resumo dos canais da empresa
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400 tabular-nums">
+                <span>
+                  {overview.channels.length === 0
+                    ? 'Nenhum canal cadastrado'
+                    : `${overview.channels.length} ${overview.channels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {overview.channels.filter((c) => c.status === 'connected').length} conectado(s)
+                </span>
+              </div>
+            </div>
+
+            {overview.channels.length === 0 ? (
+              <div className="px-6 py-5 text-xs text-gray-600 dark:text-zinc-400 flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-gray-400 dark:text-zinc-500 shrink-0 mt-0.5" />
+                <p>
+                  Nenhum canal foi cadastrado ainda para{' '}
+                  <strong className="font-semibold text-gray-800 dark:text-zinc-200">
+                    {organizationName || 'esta empresa'}
+                  </strong>
+                  . Escolha uma das modalidades abaixo para cadastrar um número — lembrando que um mesmo número não pode ser conectado simultaneamente nas duas modalidades.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-gray-100 dark:border-zinc-800 text-gray-500 dark:text-zinc-400 bg-gray-50/60 dark:bg-zinc-950/40">
+                      <th className="py-2.5 px-6 font-semibold">Empresa / Canal</th>
+                      <th className="py-2.5 px-4 font-semibold">Número</th>
+                      <th className="py-2.5 px-4 font-semibold">Modalidade</th>
+                      <th className="py-2.5 px-4 font-semibold">Estado</th>
+                      <th className="py-2.5 px-6 font-semibold text-right">Última verificação</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
+                    {overview.channels.map((ch) => {
+                      const pInfo = ch.provider === 'evolution' ? evolutionProvider : metaProvider;
+                      const display = resolveChannelDisplayState(ch, pInfo);
+                      return (
+                        <tr
+                          key={ch.id}
+                          className="hover:bg-gray-50/70 dark:hover:bg-zinc-800/30 transition-colors"
+                        >
+                          <td className="py-3 px-6">
+                            <div className="font-semibold text-gray-900 dark:text-white">
+                              {ch.display_name}
+                            </div>
+                            <div className="text-[11px] text-gray-500 dark:text-zinc-400">
+                              {organizationName || 'Organização atual'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-gray-700 dark:text-zinc-200 whitespace-nowrap">
+                            {formatPhoneDisplay(ch.phone_e164)}
+                          </td>
+                          <td className="py-3 px-4 text-gray-700 dark:text-zinc-300 whitespace-nowrap">
+                            {getProviderShortLabel(ch.provider)}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1.5 font-semibold ${
+                                display.state === 'connected'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : display.state === 'error'
+                                    ? 'text-red-700 dark:text-red-400'
+                                    : display.state === 'configuration_pending'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-gray-700 dark:text-zinc-300'
+                              }`}
+                            >
+                              {display.state === 'connected' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              ) : display.state === 'error' ? (
+                                <XCircle className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>{display.label}</span>
+                            </span>
+                          </td>
+                          <td className="py-3 px-6 text-right font-mono tabular-nums text-gray-500 dark:text-zinc-400 whitespace-nowrap">
+                            <span className="inline-flex items-center justify-end gap-1">
+                              <Clock className="w-3 h-3 shrink-0" />
+                              {formatDateTimePtBr(ch.last_checked_at)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* Two Visually Distinct Connection Tabs */}
+          <div className="space-y-5">
+            <div
+              role="tablist"
+              aria-label="Modalidades de conexão WhatsApp"
+              className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+            >
+              <button
+                type="button"
+                role="tab"
+                id="tab-evolution"
+                aria-selected={activeTab === 'evolution'}
+                aria-controls="panel-evolution"
+                onClick={() => setActiveTab('evolution')}
+                className={`text-left p-4 rounded-2xl border transition-all flex items-start justify-between gap-3 ${
+                  activeTab === 'evolution'
+                    ? 'bg-white dark:bg-zinc-900 border-amber-500 dark:border-amber-500 shadow-sm'
+                    : 'bg-white/70 dark:bg-zinc-900/50 border-gray-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <ShieldAlert
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'evolution'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-gray-400 dark:text-zinc-500'
+                      }`}
+                    />
+                    <span className="text-sm font-bold text-gray-900 dark:text-white whitespace-nowrap">
+                      Evolution API
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-zinc-400">
+                    Conexão não oficial · {evolutionSummary.label}
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-gray-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
+                  {evolutionChannels.length} {evolutionChannels.length === 1 ? 'canal' : 'canais'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                id="tab-meta-official"
+                aria-selected={activeTab === 'meta_cloud'}
+                aria-controls="panel-meta-official"
+                onClick={() => setActiveTab('meta_cloud')}
+                className={`text-left p-4 rounded-2xl border transition-all flex items-start justify-between gap-3 ${
+                  activeTab === 'meta_cloud'
+                    ? 'bg-white dark:bg-zinc-900 border-emerald-600 dark:border-emerald-500 shadow-sm'
+                    : 'bg-white/70 dark:bg-zinc-900/50 border-gray-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'meta_cloud'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-gray-400 dark:text-zinc-500'
+                      }`}
+                    />
+                    <span className="text-sm font-bold text-gray-900 dark:text-white whitespace-nowrap">
+                      WhatsApp Oficial
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 dark:text-zinc-400">
+                    API oficial da Meta · {metaSummary.label}
+                  </p>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-gray-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
+                  {metaChannels.length} {metaChannels.length === 1 ? 'canal' : 'canais'}
+                </span>
+              </button>
+            </div>
+
+            {activeTab === 'evolution' ? (
+              <div role="tabpanel" id="panel-evolution" aria-labelledby="tab-evolution">
+                <EvolutionConnectionTab
+                  organizationName={organizationName}
+                  providerInfo={evolutionProvider}
+                  channels={evolutionChannels}
+                  permissions={overview.permissions}
+                  storage={overview.storage}
+                  busyActionKey={busyActionKey}
+                  ephemeralConnectByChannel={ephemeralConnectByChannel}
+                  onClearEphemeralConnect={clearEphemeralConnect}
+                  onCreateChannel={handleCreateChannel}
+                  onAcceptRisk={handleAcceptEvolutionRisk}
+                  onConnectChannel={handleConnectChannel}
+                  onCheckStatus={handleCheckStatus}
+                  onSendManualText={handleSendManualText}
+                  onRequestDisconnect={(channel) =>
+                    setConfirmAction({ type: 'disconnect', channel })
+                  }
+                  onRequestDelete={(channel) => setConfirmAction({ type: 'delete', channel })}
+                />
+              </div>
+            ) : (
+              <div role="tabpanel" id="panel-meta-official" aria-labelledby="tab-meta-official">
+                <MetaOfficialConnectionTab
+                  organizationName={organizationName}
+                  providerInfo={metaProvider}
+                  settings={overview.settings}
+                  channels={metaChannels}
+                  permissions={overview.permissions}
+                  storage={overview.storage}
+                  busyActionKey={busyActionKey}
+                  onCreateChannel={handleCreateChannel}
+                  onConnectChannel={handleConnectChannel}
+                  onCheckStatus={handleCheckStatus}
+                  onRequestDisconnect={(channel) =>
+                    setConfirmAction({ type: 'disconnect', channel })
+                  }
+                  onRequestDelete={(channel) => setConfirmAction({ type: 'delete', channel })}
+                />
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Reusable Confirmation Modal for Disconnect / Delete */}
+      <ConfirmModal
+        open={Boolean(confirmAction)}
+        variant={confirmAction?.type === 'delete' ? 'danger' : 'warning'}
+        title={
+          confirmAction?.type === 'delete'
+            ? 'Remover canal cadastrado'
+            : 'Desconectar canal'
+        }
+        description={
+          confirmAction?.type === 'delete'
+            ? `Tem certeza que deseja remover o canal "${confirmAction.channel.display_name}"? Esta ação encerra e remove a instância associada na Evolution API (quando aplicável) e exclui o registro na Central de Comunicação.`
+            : `Deseja desconectar o canal "${confirmAction?.channel.display_name || ''}"? O sistema solicitará o encerramento da sessão no provedor e atualizará o estado para desconectado.`
+        }
+        confirmLabel={confirmAction?.type === 'delete' ? 'Remover canal' : 'Desconectar'}
+        loading={Boolean(
+          confirmAction && busyActionKey === `${confirmAction.type}:${confirmAction.channel.id}`
+        )}
+        onConfirm={() => void handleConfirmAction()}
+        onCancel={() => setConfirmAction(null)}
+      />
+    </div>
+  );
+}

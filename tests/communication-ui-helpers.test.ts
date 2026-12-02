@@ -1,0 +1,287 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  canCreateOfficialMetaChannel,
+  extractPairingCodeFromResult,
+  extractSafeQrDataUrl,
+  extractWebhookNoticeFromResult,
+  formatPhoneDisplay,
+  resolveChannelDisplayState,
+  resolveProviderTabSummary,
+  type CommChannelPublicView,
+  type CommPermissions,
+  type CommSettings,
+  type ProviderOverviewItem,
+  type StorageBackendStatus
+} from '../src/lib/communicationHub.js';
+
+const basePermissions: CommPermissions = {
+  role: 'admin',
+  canViewOverview: true,
+  canManageSettings: true,
+  canManageChannels: true,
+  canAcceptRiskNotice: true,
+  canManageContacts: true,
+  canManageConsentAndOptOut: true,
+  canViewConversations: true,
+  canHandleHumanTakeover: true,
+  canViewEvents: true,
+  canViewAuditLogs: true,
+  canManageOfficialModuleAccess: false
+};
+
+const baseSettings: CommSettings = {
+  organization_id: 'org-1',
+  timezone: 'America/Sao_Paulo',
+  quiet_hours_enabled: false,
+  quiet_hours_start: '22:00',
+  quiet_hours_end: '08:00',
+  max_automated_messages_per_contact_per_day: 3,
+  human_takeover_default_pause_minutes: 60,
+  allow_staff_takeover: true,
+  auto_resume_bot_after_pause: false,
+  official_module_enabled: false,
+  official_module_status: 'disabled',
+  official_module_updated_by: null,
+  official_module_updated_at: null,
+  created_at: '2026-12-01T10:00:00.000Z',
+  updated_at: '2026-12-01T10:00:00.000Z'
+};
+
+const readyStorage: StorageBackendStatus = {
+  mode: 'supabase',
+  isProductionOrVercel: true,
+  hasServiceRoleKey: true,
+  tables: [{ table: 'comm_channels', ready: true }]
+};
+
+const evoConfiguredProvider: ProviderOverviewItem = {
+  provider: 'evolution',
+  catalog: {
+    provider: 'evolution',
+    label: 'Evolution API',
+    classification: 'Conexão não oficial',
+    hasConnectionLicenseFee: false,
+    licenseFeeSummary: 'Sem mensalidade adicional de licença.',
+    infrastructureAndOperationalCostsNotice: 'Custos de VPS/infraestrutura podem existir.',
+    riskDisclaimer: 'Sujeito a banimento.',
+    secondaryNumberRecommendation: 'Use número secundário.',
+    requiresRiskAcknowledgement: true,
+    coexistenceNotice: null,
+    requiresOfficialModuleAccess: false
+  },
+  adapterConfigured: true,
+  missingRequirements: [],
+  accessEnabled: true
+};
+
+const metaDisabledProvider: ProviderOverviewItem = {
+  provider: 'meta_cloud',
+  catalog: {
+    provider: 'meta_cloud',
+    label: 'WhatsApp Cloud API Oficial',
+    classification: 'API oficial da Meta',
+    hasConnectionLicenseFee: true,
+    licenseFeeSummary: 'Mensalidade separada das tarifas Meta.',
+    infrastructureAndOperationalCostsNotice: 'Sem cobrança nesta etapa.',
+    riskDisclaimer: null,
+    secondaryNumberRecommendation: null,
+    requiresRiskAcknowledgement: false,
+    coexistenceNotice: 'Coexistência não garantida para todos os números.',
+    requiresOfficialModuleAccess: true
+  },
+  adapterConfigured: false,
+  missingRequirements: ['META_APP_ID', 'META_APP_SECRET'],
+  accessEnabled: false,
+  officialModuleStatus: 'disabled'
+};
+
+function makeChannel(overrides: Partial<CommChannelPublicView> = {}): CommChannelPublicView {
+  return {
+    id: 'ch-1',
+    organization_id: 'org-1',
+    provider: 'evolution',
+    display_name: 'Secundário',
+    phone_e164: '5511988887777',
+    status: 'disconnected',
+    last_error_code: null,
+    last_error_message: null,
+    last_checked_at: null,
+    external_instance_id: 'inst-1',
+    meta_waba_id: null,
+    meta_phone_number_id: null,
+    coexistence_eligible: null,
+    has_credentials: false,
+    has_webhook_secret: false,
+    risk_ack_accepted_at: null,
+    risk_ack_version: null,
+    created_at: '2026-12-01T10:00:00.000Z',
+    updated_at: '2026-12-01T10:00:00.000Z',
+    ...overrides
+  };
+}
+
+describe('Communication Hub UI Helpers (Stage 2)', () => {
+  it('distinguishes "no_channel" from an existing channel with status "disconnected"', () => {
+    const emptySummary = resolveProviderTabSummary({
+      provider: 'evolution',
+      providerInfo: evoConfiguredProvider,
+      channels: [],
+      storage: readyStorage
+    });
+    assert.equal(emptySummary.state, 'no_channel');
+    assert.equal(emptySummary.label, 'Nenhum canal cadastrado');
+
+    const disconnectedChannel = makeChannel({ status: 'disconnected' });
+    const withDisconnectedSummary = resolveProviderTabSummary({
+      provider: 'evolution',
+      providerInfo: evoConfiguredProvider,
+      channels: [disconnectedChannel],
+      storage: readyStorage
+    });
+    assert.equal(withDisconnectedSummary.state, 'disconnected');
+    assert.equal(withDisconnectedSummary.label, 'Desconectado');
+  });
+
+  it('reports configuration_pending when provider env or Meta module access is missing', () => {
+    const metaSummary = resolveProviderTabSummary({
+      provider: 'meta_cloud',
+      providerInfo: metaDisabledProvider,
+      channels: [],
+      storage: readyStorage
+    });
+    assert.equal(metaSummary.state, 'configuration_pending');
+    assert.deepEqual(metaSummary.missingRequirements, ['META_APP_ID', 'META_APP_SECRET']);
+
+    const storagePendingSummary = resolveProviderTabSummary({
+      provider: 'evolution',
+      providerInfo: evoConfiguredProvider,
+      channels: [],
+      storage: {
+        ...readyStorage,
+        tables: [{ table: 'comm_channels', ready: false, error: 'PGRST205' }]
+      }
+    });
+    assert.equal(storagePendingSummary.state, 'configuration_pending');
+    assert.equal(storagePendingSummary.hasStoragePending, true);
+  });
+
+  it('authorizes official Meta channel creation ONLY when backend enables module AND user canManageChannels', () => {
+    assert.equal(
+      canCreateOfficialMetaChannel({ settings: baseSettings, permissions: basePermissions }),
+      false
+    );
+
+    // Suspended status must block even if boolean were stale
+    assert.equal(
+      canCreateOfficialMetaChannel({
+        settings: { ...baseSettings, official_module_enabled: true, official_module_status: 'suspended' },
+        permissions: basePermissions
+      }),
+      false
+    );
+
+    // Enabled module but barber (canManageChannels: false) must remain blocked
+    assert.equal(
+      canCreateOfficialMetaChannel({
+        settings: { ...baseSettings, official_module_enabled: true, official_module_status: 'enabled' },
+        permissions: { ...basePermissions, role: 'barber', canManageChannels: false }
+      }),
+      false
+    );
+
+    // Enabled + admin/master permission -> allowed
+    assert.equal(
+      canCreateOfficialMetaChannel({
+        settings: { ...baseSettings, official_module_enabled: true, official_module_status: 'enabled' },
+        permissions: basePermissions
+      }),
+      true
+    );
+  });
+
+  it('surfaces real backend connected/error states without faking connection', () => {
+    const connected = resolveChannelDisplayState(
+      makeChannel({ status: 'connected' }),
+      evoConfiguredProvider
+    );
+    assert.equal(connected.state, 'connected');
+
+    const errored = resolveChannelDisplayState(
+      makeChannel({ status: 'error', last_error_code: 'PROVIDER_TIMEOUT' }),
+      evoConfiguredProvider
+    );
+    assert.equal(errored.state, 'error');
+
+    const pendingIntegration = resolveChannelDisplayState(
+      makeChannel({ status: 'disconnected', last_error_code: 'ADAPTER_INTEGRATION_PENDING' }),
+      evoConfiguredProvider
+    );
+    assert.equal(pendingIntegration.state, 'disconnected');
+
+    assert.equal(formatPhoneDisplay('5511988887777'), '+55 (11) 98888-7777');
+    assert.equal(formatPhoneDisplay(null), 'Não informado');
+  });
+
+  it('validates real QR data URLs strictly and renders connecting state honestly (Stage 3)', () => {
+    const validPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    assert.equal(
+      extractSafeQrDataUrl({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { qrBase64: validPng }
+      }),
+      validPng
+    );
+
+    // Reject unsafe or malformed QR payloads
+    const unsafeValues = [
+      'javascript:alert(1)',
+      'data:text/html;base64,PHNjcmlwdD4=',
+      'https://evil.example.com/qr.png',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      ''
+    ];
+    for (const unsafe of unsafeValues) {
+      assert.equal(
+        extractSafeQrDataUrl({
+          ok: true,
+          code: 'EVOLUTION_QR_READY',
+          userMessage: 'ok',
+          details: { qrBase64: unsafe }
+        }),
+        null,
+        `Expected unsafe QR value to be rejected: ${unsafe}`
+      );
+    }
+
+    assert.equal(
+      extractPairingCodeFromResult({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { pairingCode: 'ABCD-1234' }
+      }),
+      'ABCD-1234'
+    );
+
+    assert.equal(
+      extractWebhookNoticeFromResult({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { webhookNotice: 'Configure URL HTTPS pública.' }
+      }),
+      'Configure URL HTTPS pública.'
+    );
+
+    const connecting = resolveChannelDisplayState(
+      makeChannel({ status: 'connecting' }),
+      evoConfiguredProvider
+    );
+    assert.equal(connecting.state, 'connecting');
+    assert.equal(connecting.label, 'Aguardando leitura do QR Code');
+  });
+});
