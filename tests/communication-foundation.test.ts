@@ -316,8 +316,8 @@ describe('Communication Hub — Stage 1 Foundation', () => {
       provider: 'meta_cloud',
       display_name: 'WhatsApp Oficial',
       phone: '11955554444',
-      meta_waba_id: 'waba-alpha',
-      meta_phone_number_id: 'phone-id-alpha'
+      meta_waba_id: '204829104829101',
+      meta_phone_number_id: '104829104829101'
     });
     assert.equal(metaChannel.provider, 'meta_cloud');
     assert.equal(metaChannel.phone_e164, '5511955554444');
@@ -487,7 +487,7 @@ describe('Communication Hub — Stage 1 Foundation', () => {
       risk_ack_user_id: null
     }).has_credentials, true);
 
-    // Evolution adapter refuses sending without real config/connected state; Meta Cloud remains foundation-only
+    // Both Evolution and Meta Cloud adapters refuse sending without real configuration
     const evoAdapter = getProviderAdapter('evolution');
     const metaAdapter = getProviderAdapter('meta_cloud');
     const dummyRecord = {
@@ -512,7 +512,7 @@ describe('Communication Hub — Stage 1 Foundation', () => {
     assert.equal(evoSend.ok, false);
     assert.equal(evoSend.code, 'EVOLUTION_NOT_CONFIGURED');
     assert.equal(metaSend.ok, false);
-    assert.equal(metaSend.code, 'SEND_NOT_ENABLED_IN_FOUNDATION');
+    assert.equal(metaSend.code, 'META_CONFIG_INCOMPLETE');
 
     // Production / Vercel runtime guard strictly forbids local SQLite
     assert.equal(isProductionOrVercelRuntime({ NODE_ENV: 'production' }), true);

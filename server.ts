@@ -545,8 +545,17 @@ async function startServer() {
 
   // Route-scoped larger JSON payload parser ONLY for image upload endpoint
   app.use('/api/admin/upload', express.json({ limit: '10mb' }));
-  // Tight default payload limits elsewhere
-  app.use(express.json({ limit: '2mb' }));
+  // Tight default payload limits elsewhere (capture exact rawBody ONLY for Meta webhook HMAC verification)
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req: any, _res, buf) => {
+        if (typeof req.originalUrl === 'string' && req.originalUrl.startsWith('/api/comm/webhooks/meta')) {
+          req.rawBody = Buffer.from(buf);
+        }
+      }
+    })
+  );
   app.use(express.urlencoded({ limit: '2mb', extended: true }));
 
   app.use(

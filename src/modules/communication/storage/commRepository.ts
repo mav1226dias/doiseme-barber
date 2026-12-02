@@ -235,6 +235,29 @@ export const commRepository = {
     return (data as CommChannelRecord) || null;
   },
 
+  async findChannelByMetaPhoneNumberId(
+    metaPhoneNumberId: string,
+    excludeChannelId?: string
+  ): Promise<CommChannelRecord | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findChannelByMetaPhoneNumberId(metaPhoneNumberId, excludeChannelId);
+    }
+    let query = supabaseAdmin
+      .from('comm_channels')
+      .select('*')
+      .eq('meta_phone_number_id', metaPhoneNumberId);
+    if (excludeChannelId) {
+      query = query.neq('id', excludeChannelId);
+    }
+    const { data, error } = await query.limit(1).maybeSingle();
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_channels', error, () =>
+        commSqliteDevStore.findChannelByMetaPhoneNumberId(metaPhoneNumberId, excludeChannelId)
+      );
+    }
+    return (data as CommChannelRecord) || null;
+  },
+
   async findActiveChannelByPhone(
     phoneE164: string,
     excludeChannelId?: string
@@ -309,6 +332,13 @@ export const commRepository = {
     if (error) {
       if (isUniqueViolation(error)) {
         const errText = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+        if (errText.includes('meta_phone_number_id')) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_META_PHONE_ID_CONFLICT',
+            'Este Phone Number ID da Meta já está vinculado a outro canal.'
+          );
+        }
         if (errText.includes('external_instance_id')) {
           throw new CommDomainError(
             409,
@@ -632,6 +662,30 @@ export const commRepository = {
     if (error) {
       return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
         commSqliteDevStore.findMessageByIdempotencyKey(organizationId, idempotencyKey)
+      );
+    }
+    return (data as CommMessage) || null;
+  },
+
+  async findMessageByExternalId(
+    organizationId: string,
+    externalMessageId: string
+  ): Promise<CommMessage | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.findMessageByExternalId(organizationId, externalMessageId);
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('external_message_id', externalMessageId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.findMessageByExternalId(organizationId, externalMessageId)
       );
     }
     return (data as CommMessage) || null;

@@ -136,6 +136,40 @@ export interface CreateMetaCloudChannelPayload {
   phone?: string | null;
   meta_waba_id?: string | null;
   meta_phone_number_id?: string | null;
+  credentials_json?: { accessToken: string } | null;
+}
+
+export interface ConfigureMetaChannelPayload {
+  meta_waba_id?: string | null;
+  meta_phone_number_id?: string | null;
+  phone?: string | null;
+  access_token?: string | null;
+}
+
+export interface MetaApprovedTemplate {
+  id: string;
+  name: string;
+  language: string;
+  category: string;
+  status: string;
+  bodyText: string;
+  bodyParameterCount: number;
+}
+
+export interface ListMetaTemplatesResponse {
+  ok: boolean;
+  code: string;
+  userMessage: string;
+  templates: MetaApprovedTemplate[];
+}
+
+export interface SendManualTemplatePayload {
+  to_phone: string;
+  template_name: string;
+  language_code: string;
+  template_category?: 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+  body_parameters?: string[];
+  idempotency_key?: string | null;
 }
 
 export type CreateChannelPayload = CreateEvolutionChannelPayload | CreateMetaCloudChannelPayload;
@@ -315,9 +349,13 @@ export function resolveChannelDisplayState(
     channel.last_error_code &&
     channel.last_error_code !== 'ADAPTER_INTEGRATION_PENDING' &&
     channel.last_error_code !== 'META_CONFIG_INCOMPLETE' &&
+    channel.last_error_code !== 'META_NOT_CONFIGURED' &&
     channel.last_error_code !== 'LOCAL_STATE_DISCONNECTED'
   ) {
     return { state: 'error', label: 'Erro retornado pelo backend' };
+  }
+  if (channel.provider === 'meta_cloud' && !channel.meta_phone_number_id) {
+    return { state: 'configuration_pending', label: 'Desconectado · Phone Number ID pendente' };
   }
   if (providerInfo && (!providerInfo.accessEnabled || !providerInfo.adapterConfigured)) {
     return { state: 'configuration_pending', label: 'Desconectado · Configuração pendente' };
@@ -543,6 +581,35 @@ export const communicationApi = {
   ): Promise<SendManualTextResponse> {
     const { data } = await api.post<SendManualTextResponse>(
       `/comm/channels/${encodeURIComponent(channelId)}/send-text`,
+      payload
+    );
+    return data;
+  },
+
+  async configureMetaChannel(
+    channelId: string,
+    payload: ConfigureMetaChannelPayload
+  ): Promise<CommChannelPublicView> {
+    const { data } = await api.patch<{ channel: CommChannelPublicView }>(
+      `/comm/channels/${encodeURIComponent(channelId)}/meta-config`,
+      payload
+    );
+    return data.channel;
+  },
+
+  async listMetaTemplates(channelId: string): Promise<ListMetaTemplatesResponse> {
+    const { data } = await api.get<ListMetaTemplatesResponse>(
+      `/comm/channels/${encodeURIComponent(channelId)}/templates`
+    );
+    return data;
+  },
+
+  async sendManualTemplate(
+    channelId: string,
+    payload: SendManualTemplatePayload
+  ): Promise<SendManualTextResponse> {
+    const { data } = await api.post<SendManualTextResponse>(
+      `/comm/channels/${encodeURIComponent(channelId)}/send-template`,
       payload
     );
     return data;

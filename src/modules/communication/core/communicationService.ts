@@ -49,9 +49,51 @@ import {
   resolvePublicWebhookBaseUrl,
   sanitizeEvolutionPayloadForStorage
 } from '../adapters/evolutionAdapter.js';
+import {
+  fetchMetaApprovedTemplates,
+  isValidMetaLanguageCode,
+  isValidMetaNumericId,
+  isValidMetaTemplateName,
+  parseMetaWebhookPayload,
+  verifyMetaWebhookChallenge,
+  verifyMetaWebhookSignature,
+  type MetaApprovedTemplateSummary
+} from '../adapters/metaCloudAdapter.js';
 import { commRepository, type StorageBackendStatus } from '../storage/commRepository.js';
 
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
+const META_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function isWithinMeta24hWindow(lastInboundAt: string | null | undefined, nowMs = Date.now()): boolean {
+  if (!lastInboundAt) return false;
+  const parsedMs = Date.parse(lastInboundAt);
+  if (!Number.isFinite(parsedMs)) return false;
+  const elapsedMs = nowMs - parsedMs;
+  return elapsedMs >= -60_000 && elapsedMs < META_24H_WINDOW_MS;
+}
+
+const OUTBOUND_STATUS_RANK: Partial<Record<CommMessageStatus, number>> = {
+  queued: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4
+};
+
+function canTransitionOutboundMessageStatus(
+  current: CommMessageStatus,
+  next: CommMessageStatus
+): boolean {
+  if (current === next) return false;
+  if (next === 'failed') {
+    return current === 'queued' || current === 'sent';
+  }
+  const currentRank = OUTBOUND_STATUS_RANK[current];
+  const nextRank = OUTBOUND_STATUS_RANK[next];
+  if (currentRank === undefined || nextRank === undefined) {
+    return false;
+  }
+  return nextRank > currentRank;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -334,7 +376,7 @@ export const communicationService = {
       providers,
       channels: channels.map(toPublicChannelView),
       foundationNotice:
-        'Etapa 1 (Fundação): estrutura multiempresa, consentimento, opt-out, Human Takeover, auditoria e contratos de adaptadores ativos. Envio real de mensagens ainda não habilitado nesta etapa.'
+        'Central de Comunicação ativa com núcleo compartilhado multiempresa, adaptador Evolution API v2 (não oficial) e adaptador WhatsApp Cloud API oficial da Meta (configuração administrativa, templates aprovados e webhook assinado).'
     };
   },
 
@@ -626,10 +668,62 @@ export const communicationService = {
       }
     }
 
-    const encryptedCredentials =
-      input.credentials_json && Object.keys(input.credentials_json).length > 0
-        ? encryptChannelSecret(JSON.stringify(input.credentials_json))
-        : null;
+    let resolvedMetaWabaId: string | null = null;
+    let resolvedMetaPhoneNumberId: string | null = null;
+    if (input.provider === 'meta_cloud') {
+      if (input.meta_waba_id && String(input.meta_waba_id).trim()) {
+        const cleanWaba = String(input.meta_waba_id).trim();
+        if (!isValidMetaNumericId(cleanWaba)) {
+          throw new CommDomainError(
+            400,
+            'INVALID_META_WABA_ID',
+            'WABA ID inválido. Informe apenas dígitos (identificador numérico da conta WhatsApp Business na Meta).'
+          );
+        }
+        resolvedMetaWabaId = cleanWaba;
+      }
+      if (input.meta_phone_number_id && String(input.meta_phone_number_id).trim()) {
+        const cleanPhoneNumberId = String(input.meta_phone_number_id).trim();
+        if (!isValidMetaNumericId(cleanPhoneNumberId)) {
+          throw new CommDomainError(
+            400,
+            'INVALID_META_PHONE_NUMBER_ID',
+            'Phone Number ID inválido. Informe apenas dígitos (identificador numérico do número na Meta).'
+          );
+        }
+        const conflictingMetaPhone =
+          await commRepository.findChannelByMetaPhoneNumberId(cleanPhoneNumberId);
+        if (conflictingMetaPhone) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_META_PHONE_ID_CONFLICT',
+            'Este Phone Number ID da Meta já está vinculado a outro canal.'
+          );
+        }
+        resolvedMetaPhoneNumberId = cleanPhoneNumberId;
+      }
+    }
+
+    let encryptedCredentials: string | null = null;
+    if (input.credentials_json && Object.keys(input.credentials_json).length > 0) {
+      if (input.provider === 'meta_cloud') {
+        const rawAccessToken = String(
+          input.credentials_json.accessToken || input.credentials_json.access_token || ''
+        ).trim();
+        if (rawAccessToken) {
+          if (rawAccessToken.length < 20 || rawAccessToken.length > 4096) {
+            throw new CommDomainError(
+              400,
+              'INVALID_META_ACCESS_TOKEN',
+              'Token de acesso da Meta com tamanho inválido.'
+            );
+          }
+          encryptedCredentials = encryptChannelSecret(JSON.stringify({ accessToken: rawAccessToken }));
+        }
+      } else {
+        encryptedCredentials = encryptChannelSecret(JSON.stringify(input.credentials_json));
+      }
+    }
 
     const webhookSecretHash =
       input.webhook_secret && String(input.webhook_secret).trim()
@@ -648,14 +742,8 @@ export const communicationService = {
       last_error_message: null,
       last_checked_at: null,
       external_instance_id: resolvedExternalInstanceId,
-      meta_waba_id:
-        input.provider === 'meta_cloud' && input.meta_waba_id
-          ? String(input.meta_waba_id).trim()
-          : null,
-      meta_phone_number_id:
-        input.provider === 'meta_cloud' && input.meta_phone_number_id
-          ? String(input.meta_phone_number_id).trim()
-          : null,
+      meta_waba_id: resolvedMetaWabaId,
+      meta_phone_number_id: resolvedMetaPhoneNumberId,
       coexistence_eligible: null,
       credentials_encrypted: encryptedCredentials,
       webhook_secret_hash: webhookSecretHash,
@@ -739,6 +827,188 @@ export const communicationService = {
     });
 
     return toPublicChannelView(saved);
+  },
+
+  /**
+   * Administrative configuration / credential rotation for an official Meta WhatsApp Cloud API channel.
+   * Encrypts access_token at rest (AES-256-GCM) and never exposes it back to clients or logs.
+   */
+  async configureMetaChannelCredentials(
+    actor: AuthenticatedCommActor,
+    channelId: string,
+    input: {
+      meta_waba_id?: string | null;
+      meta_phone_number_id?: string | null;
+      phone?: string | null;
+      access_token?: string | null;
+    },
+    ip?: string | null
+  ): Promise<CommChannelPublicView> {
+    const { settings, permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(
+      permissions,
+      'canManageChannels',
+      'Apenas administradores podem configurar credenciais de canais da Central.'
+    );
+    if (!settings.official_module_enabled) {
+      const err = formatUserFriendlyCommError('OFFICIAL_MODULE_NOT_ENABLED');
+      throw new CommDomainError(403, err.code, err.message);
+    }
+
+    const channel = await commRepository.getChannelById(actor.organizationId, channelId);
+    if (!channel) {
+      throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado.');
+    }
+    if (channel.provider !== 'meta_cloud') {
+      throw new CommDomainError(
+        400,
+        'META_CONFIG_ONLY_FOR_META_CHANNEL',
+        'A configuração da WhatsApp Cloud API aplica-se apenas a canais oficiais da Meta.'
+      );
+    }
+
+    let nextWabaId = channel.meta_waba_id;
+    if (input.meta_waba_id !== undefined) {
+      const trimmed = String(input.meta_waba_id || '').trim();
+      if (!trimmed) {
+        nextWabaId = null;
+      } else {
+        if (!isValidMetaNumericId(trimmed)) {
+          throw new CommDomainError(
+            400,
+            'INVALID_META_WABA_ID',
+            'WABA ID inválido. Informe apenas dígitos.'
+          );
+        }
+        nextWabaId = trimmed;
+      }
+    }
+
+    let nextPhoneNumberId = channel.meta_phone_number_id;
+    if (input.meta_phone_number_id !== undefined) {
+      const trimmed = String(input.meta_phone_number_id || '').trim();
+      if (!trimmed) {
+        nextPhoneNumberId = null;
+      } else {
+        if (!isValidMetaNumericId(trimmed)) {
+          throw new CommDomainError(
+            400,
+            'INVALID_META_PHONE_NUMBER_ID',
+            'Phone Number ID inválido. Informe apenas dígitos.'
+          );
+        }
+        const conflicting = await commRepository.findChannelByMetaPhoneNumberId(trimmed, channel.id);
+        if (conflicting) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_META_PHONE_ID_CONFLICT',
+            'Este Phone Number ID da Meta já está vinculado a outro canal.'
+          );
+        }
+        nextPhoneNumberId = trimmed;
+      }
+    }
+
+    let nextPhone = channel.phone_e164;
+    if (input.phone !== undefined) {
+      const trimmed = String(input.phone || '').trim();
+      if (!trimmed) {
+        nextPhone = null;
+      } else {
+        const normalized = normalizePhoneE164(trimmed);
+        if (!normalized) {
+          throw new CommDomainError(400, 'INVALID_PHONE', 'Número de telefone inválido.');
+        }
+        await assertPhoneExclusivity({
+          organizationId: actor.organizationId,
+          provider: 'meta_cloud',
+          phoneE164: normalized,
+          excludeChannelId: channel.id
+        });
+        nextPhone = normalized;
+      }
+    }
+
+    let nextEncryptedCredentials = channel.credentials_encrypted;
+    let updatedAccessToken = false;
+    if (typeof input.access_token === 'string' && input.access_token.trim().length > 0) {
+      const cleanToken = input.access_token.trim();
+      if (cleanToken.length < 20 || cleanToken.length > 4096) {
+        throw new CommDomainError(
+          400,
+          'INVALID_META_ACCESS_TOKEN',
+          'Token de acesso da Meta com tamanho inválido.'
+        );
+      }
+      nextEncryptedCredentials = encryptChannelSecret(JSON.stringify({ accessToken: cleanToken }));
+      updatedAccessToken = true;
+    }
+
+    const credentialsOrIdChanged =
+      updatedAccessToken ||
+      nextPhoneNumberId !== channel.meta_phone_number_id ||
+      nextWabaId !== channel.meta_waba_id;
+
+    const timestamp = nowIso();
+    const saved = await commRepository.upsertChannel({
+      ...channel,
+      meta_waba_id: nextWabaId,
+      meta_phone_number_id: nextPhoneNumberId,
+      phone_e164: nextPhone,
+      credentials_encrypted: nextEncryptedCredentials,
+      status: credentialsOrIdChanged && channel.status === 'error' ? 'disconnected' : channel.status,
+      last_error_code: credentialsOrIdChanged ? null : channel.last_error_code,
+      last_error_message: credentialsOrIdChanged ? null : channel.last_error_message,
+      updated_at: timestamp
+    });
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.channel.meta_config_updated',
+      resourceType: 'comm_channel',
+      resourceId: saved.id,
+      details: {
+        has_meta_waba_id: Boolean(saved.meta_waba_id),
+        has_meta_phone_number_id: Boolean(saved.meta_phone_number_id),
+        updated_access_token: updatedAccessToken,
+        has_credentials: Boolean(saved.credentials_encrypted)
+      },
+      ip
+    });
+
+    return toPublicChannelView(saved);
+  },
+
+  async listMetaApprovedTemplates(
+    actor: AuthenticatedCommActor,
+    channelId: string
+  ): Promise<{
+    ok: boolean;
+    code: string;
+    userMessage: string;
+    templates: MetaApprovedTemplateSummary[];
+  }> {
+    const { settings, permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(permissions, 'canViewOverview');
+    if (!settings.official_module_enabled) {
+      const err = formatUserFriendlyCommError('OFFICIAL_MODULE_NOT_ENABLED');
+      throw new CommDomainError(403, err.code, err.message);
+    }
+
+    const channel = await commRepository.getChannelById(actor.organizationId, channelId);
+    if (!channel) {
+      throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado.');
+    }
+    if (channel.provider !== 'meta_cloud') {
+      throw new CommDomainError(
+        400,
+        'TEMPLATES_ONLY_FOR_META_CLOUD',
+        'A consulta de templates aprovados aplica-se apenas a canais oficiais da WhatsApp Cloud API.'
+      );
+    }
+
+    return fetchMetaApprovedTemplates(channel);
   },
 
   async initiateChannelConnection(
@@ -1781,9 +2051,9 @@ export const communicationService = {
   },
 
   /**
-   * Safe manual individual text send for a connected Evolution API channel.
+   * Safe manual individual text send for a connected Evolution API or Meta Cloud API channel.
    * Strictly single-recipient (no bulk/campaign loops), enforces tenant ownership,
-   * risk acknowledgement, connected status, opt-out/suppression list, and idempotency.
+   * provider access/risk rules, Meta 24h customer service window, opt-out/suppression list, and atomic idempotency.
    */
   async sendManualTextMessage(
     actor: AuthenticatedCommActor,
@@ -1795,7 +2065,7 @@ export const communicationService = {
     message: CommMessage;
     conversation: CommConversation;
   }> {
-    const { permissions } = await this.getPermissionsForActor(actor);
+    const { settings, permissions } = await this.getPermissionsForActor(actor);
     assertPermission(
       permissions,
       'canManageChannels',
@@ -1806,22 +2076,27 @@ export const communicationService = {
     if (!channel) {
       throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado nesta organização.');
     }
-    if (channel.provider !== 'evolution') {
-      throw new CommDomainError(
-        400,
-        'SEND_ONLY_SUPPORTED_ON_EVOLUTION_IN_STAGE_3',
-        'O envio manual nesta etapa está disponível apenas para canais Evolution API conectados.'
-      );
+    if (channel.provider === 'evolution') {
+      if (!channel.risk_ack_accepted_at) {
+        const err = formatUserFriendlyCommError('EVOLUTION_RISK_ACK_REQUIRED');
+        throw new CommDomainError(400, err.code, err.message);
+      }
+    } else if (channel.provider === 'meta_cloud') {
+      if (!settings.official_module_enabled) {
+        const err = formatUserFriendlyCommError('OFFICIAL_MODULE_NOT_ENABLED');
+        throw new CommDomainError(403, err.code, err.message);
+      }
+    } else {
+      throw new CommDomainError(400, 'INVALID_PROVIDER', 'Provedor não suportado para envio manual.');
     }
-    if (!channel.risk_ack_accepted_at) {
-      const err = formatUserFriendlyCommError('EVOLUTION_RISK_ACK_REQUIRED');
-      throw new CommDomainError(400, err.code, err.message);
-    }
+
     if (channel.status !== 'connected') {
       throw new CommDomainError(
         409,
         'CHANNEL_NOT_CONNECTED',
-        'Conecte o canal Evolution API antes de enviar mensagens.'
+        channel.provider === 'meta_cloud'
+          ? 'Valide e conecte o canal WhatsApp Cloud API antes de enviar mensagens.'
+          : 'Conecte o canal Evolution API antes de enviar mensagens.'
       );
     }
 
@@ -1930,7 +2205,51 @@ export const communicationService = {
         resourceType: 'comm_channel',
         resourceId: channel.id,
         status: 'denied',
-        details: { error_code: err.code, contact_id: contact.id },
+        details: { error_code: err.code, contact_id: contact.id, provider: channel.provider },
+        ip
+      });
+      throw new CommDomainError(409, err.code, err.message);
+    }
+
+    // Official Meta Cloud API enforces a 24-hour customer service window for free-form text messages
+    if (channel.provider === 'meta_cloud' && !isWithinMeta24hWindow(conversation.last_inbound_at)) {
+      const err = formatUserFriendlyCommError('META_OUTSIDE_24H_WINDOW');
+      await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: channel.provider,
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: 'text',
+        body,
+        template_name: null,
+        template_category: null,
+        status: 'blocked',
+        error_code: err.code,
+        error_message: err.message,
+        actor_type: 'human',
+        actor_user_id: actor.userId,
+        idempotency_key: idempotencyKey,
+        metadata_json: { manual_send: true, reason: 'outside_24h_window' },
+        created_at: timestamp,
+        updated_at: timestamp
+      });
+      await writeAudit({
+        organizationId: actor.organizationId,
+        actor,
+        action: 'comm.message.manual_send_blocked',
+        resourceType: 'comm_channel',
+        resourceId: channel.id,
+        status: 'denied',
+        details: {
+          error_code: err.code,
+          contact_id: contact.id,
+          provider: channel.provider,
+          last_inbound_at: conversation.last_inbound_at
+        },
         ip
       });
       throw new CommDomainError(409, err.code, err.message);
@@ -1984,14 +2303,17 @@ export const communicationService = {
       }
       if (
         existingDispatchState === 'timeout_uncertain' ||
-        reservedMessage.error_code === 'EVOLUTION_TIMEOUT'
+        reservedMessage.error_code === 'EVOLUTION_TIMEOUT' ||
+        reservedMessage.error_code === 'META_TIMEOUT'
       ) {
         return {
           result: {
             ok: false,
             code: 'MESSAGE_TIMEOUT_UNCERTAIN',
             userMessage:
-              'O envio anterior sofreu timeout na Evolution API e a entrega no WhatsApp é incerta. Não reenviamos automaticamente para evitar duplicidade.',
+              channel.provider === 'meta_cloud'
+                ? 'O envio anterior sofreu timeout na Meta Cloud API e a entrega é incerta. Não reenviamos automaticamente para evitar duplicidade.'
+                : 'O envio anterior sofreu timeout na Evolution API e a entrega no WhatsApp é incerta. Não reenviamos automaticamente para evitar duplicidade.',
             details: {
               messageId: reservedMessage.id,
               status: reservedMessage.status
@@ -2034,8 +2356,14 @@ export const communicationService = {
     } catch (adapterErr: any) {
       sendRes = {
         ok: false,
-        code: 'EVOLUTION_UNEXPECTED_SEND_ERROR',
-        userMessage: 'Falha inesperada ao acionar o provedor Evolution API para envio de mensagem.',
+        code:
+          channel.provider === 'meta_cloud'
+            ? 'META_UNEXPECTED_SEND_ERROR'
+            : 'EVOLUTION_UNEXPECTED_SEND_ERROR',
+        userMessage:
+          channel.provider === 'meta_cloud'
+            ? 'Falha inesperada ao acionar a WhatsApp Cloud API da Meta para envio de mensagem.'
+            : 'Falha inesperada ao acionar o provedor Evolution API para envio de mensagem.',
         details: {
           errorName: String(adapterErr?.name || 'Error').slice(0, 64)
         }
@@ -2047,14 +2375,15 @@ export const communicationService = {
       typeof sendRes.details?.externalMessageId === 'string'
         ? sendRes.details.externalMessageId
         : null;
-    const isTimeoutUncertain = !sendRes.ok && sendRes.code === 'EVOLUTION_TIMEOUT';
+    const isTimeoutUncertain =
+      !sendRes.ok && (sendRes.code === 'EVOLUTION_TIMEOUT' || sendRes.code === 'META_TIMEOUT');
     const finalDispatchState = sendRes.ok
       ? 'sent'
       : isTimeoutUncertain
         ? 'timeout_uncertain'
         : 'failed';
 
-    const message = await commRepository.updateMessage(actor.organizationId, reservedMessage.id, {
+    const updatedMessage = await commRepository.updateMessage(actor.organizationId, reservedMessage.id, {
       external_message_id: externalMessageId,
       status: sendRes.ok ? 'sent' : 'failed',
       error_code: sendRes.ok ? null : sendRes.code,
@@ -2065,6 +2394,7 @@ export const communicationService = {
       },
       updated_at: sentAt
     });
+    const message = updatedMessage || reservedMessage;
 
     const updatedConv = await commRepository.upsertConversation({
       ...conversation,
@@ -2084,6 +2414,437 @@ export const communicationService = {
         channel_id: channel.id,
         conversation_id: updatedConv.id,
         provider: channel.provider,
+        resultCode: sendRes.code,
+        dispatchState: finalDispatchState
+      },
+      ip
+    });
+
+    return { result: sendRes, message, conversation: updatedConv };
+  },
+
+  /**
+   * Safe manual single-recipient approved template send for a connected Meta WhatsApp Cloud API channel.
+   * Enforces opt-out/suppression, explicit opt-in consent outside 24h window or for MARKETING templates,
+   * and atomic pre-send idempotency. Never performs bulk sends or campaigns.
+   */
+  async sendManualTemplateMessage(
+    actor: AuthenticatedCommActor,
+    channelId: string,
+    input: {
+      toPhone: string;
+      templateName: string;
+      languageCode: string;
+      templateCategory?: string | null;
+      bodyParameters?: string[];
+      idempotencyKey?: string | null;
+    },
+    ip?: string | null
+  ): Promise<{
+    result: ProviderActionResult;
+    message: CommMessage;
+    conversation: CommConversation;
+  }> {
+    const { settings, permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(
+      permissions,
+      'canManageChannels',
+      'Apenas administradores podem enviar templates manuais por um canal oficial.'
+    );
+    if (!settings.official_module_enabled) {
+      const err = formatUserFriendlyCommError('OFFICIAL_MODULE_NOT_ENABLED');
+      throw new CommDomainError(403, err.code, err.message);
+    }
+
+    const channel = await commRepository.getChannelById(actor.organizationId, channelId);
+    if (!channel) {
+      throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado nesta organização.');
+    }
+    if (channel.provider !== 'meta_cloud') {
+      throw new CommDomainError(
+        400,
+        'TEMPLATES_ONLY_FOR_META_CLOUD',
+        'O envio de templates aprovados aplica-se apenas a canais oficiais da WhatsApp Cloud API.'
+      );
+    }
+    if (channel.status !== 'connected') {
+      throw new CommDomainError(
+        409,
+        'CHANNEL_NOT_CONNECTED',
+        'Valide e conecte o canal WhatsApp Cloud API antes de enviar templates.'
+      );
+    }
+
+    const toPhoneE164 = normalizePhoneE164(input.toPhone);
+    if (!toPhoneE164) {
+      throw new CommDomainError(400, 'INVALID_PHONE', 'Número de destino inválido.');
+    }
+
+    const templateName = String(input.templateName || '').trim();
+    if (!isValidMetaTemplateName(templateName)) {
+      throw new CommDomainError(
+        400,
+        'META_INVALID_TEMPLATE_NAME',
+        'Nome de template inválido. Utilize apenas letras minúsculas, números e underscore.'
+      );
+    }
+
+    const languageCode = String(input.languageCode || '').trim();
+    if (!isValidMetaLanguageCode(languageCode)) {
+      throw new CommDomainError(
+        400,
+        'META_INVALID_LANGUAGE_CODE',
+        'Código de idioma do template inválido (ex.: pt_BR ou en_US).'
+      );
+    }
+
+    const rawCategory = String(input.templateCategory || 'UTILITY').trim().toUpperCase();
+    const normalizedCategory =
+      rawCategory === 'MARKETING' || rawCategory === 'AUTHENTICATION' || rawCategory === 'UTILITY'
+        ? rawCategory
+        : 'UTILITY';
+
+    const rawBodyParams = Array.isArray(input.bodyParameters) ? input.bodyParameters : [];
+    if (rawBodyParams.length > 20) {
+      throw new CommDomainError(
+        400,
+        'INVALID_TEMPLATE_PARAMETERS',
+        'Número máximo de parâmetros de corpo excedido (máx. 20).'
+      );
+    }
+    const cleanBodyParams: string[] = [];
+    for (const p of rawBodyParams) {
+      const text = String(p ?? '').trim();
+      if (!text || text.length > 1024) {
+        throw new CommDomainError(
+          400,
+          'INVALID_TEMPLATE_PARAMETERS',
+          'Cada parâmetro de texto do template deve ter entre 1 e 1024 caracteres.'
+        );
+      }
+      cleanBodyParams.push(text);
+    }
+
+    const components =
+      cleanBodyParams.length > 0
+        ? [
+            {
+              type: 'body',
+              parameters: cleanBodyParams.map((text) => ({ type: 'text', text }))
+            }
+          ]
+        : undefined;
+
+    const [existingContact, suppression] = await Promise.all([
+      commRepository.getContactByPhone(actor.organizationId, toPhoneE164),
+      commRepository.getSuppression(actor.organizationId, toPhoneE164)
+    ]);
+
+    const timestamp = nowIso();
+    const isSuppressed = Boolean(suppression) || Boolean(existingContact?.suppressed);
+    const contact: CommContact = existingContact
+      ? existingContact
+      : await commRepository.upsertContact({
+          id: crypto.randomUUID(),
+          organization_id: actor.organizationId,
+          phone_e164: toPhoneE164,
+          name: '',
+          email: null,
+          client_id: null,
+          source_product: 'manual',
+          opt_in_status: isSuppressed ? 'opted_out' : 'unknown',
+          consent_source: null,
+          consent_at: null,
+          opted_out_at: isSuppressed ? suppression?.created_at || timestamp : null,
+          opt_out_reason: isSuppressed ? suppression?.reason || 'suppressed' : null,
+          suppressed: isSuppressed,
+          suppressed_at: isSuppressed ? suppression?.created_at || timestamp : null,
+          metadata_json: {},
+          created_at: timestamp,
+          updated_at: timestamp
+        });
+
+    let conversation = await commRepository.findConversationByChannelAndContact(
+      actor.organizationId,
+      channel.id,
+      contact.id
+    );
+    if (!conversation || conversation.control_state === 'CLOSED') {
+      conversation = await commRepository.upsertConversation({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        control_state: 'HUMAN_ACTIVE',
+        assigned_user_id: actor.userId,
+        human_paused_until: null,
+        takeover_reason: 'Envio manual de template iniciado por atendente',
+        source_product: 'manual',
+        last_inbound_at: null,
+        last_outbound_at: null,
+        last_message_at: null,
+        unread_count: 0,
+        created_at: timestamp,
+        updated_at: timestamp
+      });
+    }
+
+    const idempotencyKey =
+      input.idempotencyKey && String(input.idempotencyKey).trim()
+        ? String(input.idempotencyKey).trim().slice(0, 160)
+        : `template:${channel.id}:${crypto.randomUUID()}`;
+
+    const summaryBody = `[Template ${templateName} (${languageCode})]${
+      cleanBodyParams.length > 0 ? `: ${cleanBodyParams.join(' | ')}` : ''
+    }`.slice(0, 4096);
+
+    if (suppression || contact.suppressed || contact.opt_in_status === 'opted_out') {
+      const err = formatUserFriendlyCommError('CONTACT_OPTED_OUT');
+      await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: 'meta_cloud',
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: 'template',
+        body: summaryBody,
+        template_name: templateName,
+        template_category: normalizedCategory,
+        status: 'blocked',
+        error_code: err.code,
+        error_message: err.message,
+        actor_type: 'human',
+        actor_user_id: actor.userId,
+        idempotency_key: idempotencyKey,
+        metadata_json: { manual_send: true, template_language: languageCode },
+        created_at: timestamp,
+        updated_at: timestamp
+      });
+      await writeAudit({
+        organizationId: actor.organizationId,
+        actor,
+        action: 'comm.message.template_send_blocked',
+        resourceType: 'comm_channel',
+        resourceId: channel.id,
+        status: 'denied',
+        details: { error_code: err.code, contact_id: contact.id, template_name: templateName },
+        ip
+      });
+      throw new CommDomainError(409, err.code, err.message);
+    }
+
+    const hasActive24hWindow = isWithinMeta24hWindow(conversation.last_inbound_at);
+    const requiresExplicitOptIn = normalizedCategory === 'MARKETING' || !hasActive24hWindow;
+    if (requiresExplicitOptIn && contact.opt_in_status !== 'opted_in') {
+      const err = formatUserFriendlyCommError('CONTACT_CONSENT_REQUIRED');
+      await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: 'meta_cloud',
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: 'template',
+        body: summaryBody,
+        template_name: templateName,
+        template_category: normalizedCategory,
+        status: 'blocked',
+        error_code: err.code,
+        error_message: err.message,
+        actor_type: 'human',
+        actor_user_id: actor.userId,
+        idempotency_key: idempotencyKey,
+        metadata_json: {
+          manual_send: true,
+          template_language: languageCode,
+          reason: 'missing_opt_in_consent'
+        },
+        created_at: timestamp,
+        updated_at: timestamp
+      });
+      await writeAudit({
+        organizationId: actor.organizationId,
+        actor,
+        action: 'comm.message.template_send_blocked',
+        resourceType: 'comm_channel',
+        resourceId: channel.id,
+        status: 'denied',
+        details: {
+          error_code: err.code,
+          contact_id: contact.id,
+          template_name: templateName,
+          template_category: normalizedCategory,
+          has_active_24h_window: hasActive24hWindow
+        },
+        ip
+      });
+      throw new CommDomainError(409, err.code, err.message);
+    }
+
+    const reservedAt = nowIso();
+    const { created: reservationCreated, message: reservedMessage } =
+      await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: 'meta_cloud',
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: 'template',
+        body: summaryBody,
+        template_name: templateName,
+        template_category: normalizedCategory,
+        status: 'queued',
+        error_code: null,
+        error_message: null,
+        actor_type: 'human',
+        actor_user_id: actor.userId,
+        idempotency_key: idempotencyKey,
+        metadata_json: {
+          manual_send: true,
+          template_language: languageCode,
+          dispatch_state: 'in_flight'
+        },
+        created_at: reservedAt,
+        updated_at: reservedAt
+      });
+
+    if (!reservationCreated) {
+      const existingDispatchState = String(
+        (reservedMessage.metadata_json as Record<string, unknown> | null)?.dispatch_state || ''
+      );
+      if (reservedMessage.status === 'queued' || existingDispatchState === 'in_flight') {
+        return {
+          result: {
+            ok: false,
+            code: 'MESSAGE_DISPATCH_IN_PROGRESS',
+            userMessage:
+              'Este template já está em processamento para esta chave de idempotência. Aguarde a conclusão para evitar envio duplicado.',
+            details: {
+              messageId: reservedMessage.id,
+              status: reservedMessage.status
+            }
+          },
+          message: reservedMessage,
+          conversation
+        };
+      }
+      if (
+        existingDispatchState === 'timeout_uncertain' ||
+        reservedMessage.error_code === 'META_TIMEOUT'
+      ) {
+        return {
+          result: {
+            ok: false,
+            code: 'MESSAGE_TIMEOUT_UNCERTAIN',
+            userMessage:
+              'O envio anterior do template sofreu timeout na Meta Cloud API e a entrega é incerta. Não reenviamos automaticamente para evitar duplicidade.',
+            details: {
+              messageId: reservedMessage.id,
+              status: reservedMessage.status
+            }
+          },
+          message: reservedMessage,
+          conversation
+        };
+      }
+      const alreadyDelivered =
+        reservedMessage.status === 'sent' ||
+        reservedMessage.status === 'delivered' ||
+        reservedMessage.status === 'read';
+      return {
+        result: {
+          ok: alreadyDelivered,
+          code: 'MESSAGE_ALREADY_SENT_IDEMPOTENT',
+          userMessage: alreadyDelivered
+            ? 'Template já processado anteriormente para esta chave de idempotência.'
+            : 'Esta chave de idempotência já foi utilizada em uma tentativa anterior sem sucesso. Utilize uma nova chave para tentar novamente.',
+          details: {
+            externalMessageId: reservedMessage.external_message_id,
+            status: reservedMessage.status
+          }
+        },
+        message: reservedMessage,
+        conversation
+      };
+    }
+
+    const adapter = getProviderAdapter('meta_cloud');
+    let sendRes: ProviderActionResult;
+    try {
+      sendRes = await adapter.sendTemplate({
+        channel,
+        toPhoneE164,
+        templateName,
+        languageCode,
+        components,
+        idempotencyKey
+      });
+    } catch (adapterErr: any) {
+      sendRes = {
+        ok: false,
+        code: 'META_UNEXPECTED_SEND_ERROR',
+        userMessage: 'Falha inesperada ao acionar a WhatsApp Cloud API da Meta para envio de template.',
+        details: {
+          errorName: String(adapterErr?.name || 'Error').slice(0, 64)
+        }
+      };
+    }
+
+    const sentAt = nowIso();
+    const externalMessageId =
+      typeof sendRes.details?.externalMessageId === 'string'
+        ? sendRes.details.externalMessageId
+        : null;
+    const isTimeoutUncertain = !sendRes.ok && sendRes.code === 'META_TIMEOUT';
+    const finalDispatchState = sendRes.ok
+      ? 'sent'
+      : isTimeoutUncertain
+        ? 'timeout_uncertain'
+        : 'failed';
+
+    const updatedMessage = await commRepository.updateMessage(actor.organizationId, reservedMessage.id, {
+      external_message_id: externalMessageId,
+      status: sendRes.ok ? 'sent' : 'failed',
+      error_code: sendRes.ok ? null : sendRes.code,
+      error_message: sendRes.ok ? null : sendRes.userMessage,
+      metadata_json: {
+        manual_send: true,
+        template_language: languageCode,
+        dispatch_state: finalDispatchState
+      },
+      updated_at: sentAt
+    });
+    const message = updatedMessage || reservedMessage;
+
+    const updatedConv = await commRepository.upsertConversation({
+      ...conversation,
+      last_outbound_at: sendRes.ok ? sentAt : conversation.last_outbound_at,
+      last_message_at: sendRes.ok ? sentAt : conversation.last_message_at || sentAt,
+      updated_at: sentAt
+    });
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.message.template_sent',
+      resourceType: 'comm_message',
+      resourceId: message.id,
+      status: sendRes.ok ? 'success' : 'failed',
+      details: {
+        channel_id: channel.id,
+        conversation_id: updatedConv.id,
+        provider: 'meta_cloud',
+        template_name: templateName,
+        template_category: normalizedCategory,
+        language_code: languageCode,
         resultCode: sendRes.code,
         dispatchState: finalDispatchState
       },
@@ -2413,5 +3174,304 @@ export const communicationService = {
       });
       throw err;
     }
+  },
+
+  /**
+   * Verifies Meta's official GET webhook handshake using META_WEBHOOK_VERIFY_TOKEN.
+   */
+  verifyMetaWebhookHandshake(params: {
+    mode?: string | null;
+    verifyToken?: string | null;
+    challenge?: string | null;
+  }): { ok: boolean; statusCode: number; challenge?: string; code?: string; message?: string } {
+    return verifyMetaWebhookChallenge({
+      mode: params.mode,
+      verifyToken: params.verifyToken,
+      challenge: params.challenge,
+      expectedVerifyToken: process.env.META_WEBHOOK_VERIFY_TOKEN
+    });
+  },
+
+  /**
+   * Processes authenticated incoming Meta WhatsApp Cloud API webhooks.
+   * Enforces fail-closed HMAC-SHA256 verification against exact raw request bytes (`META_APP_SECRET`),
+   * maps `metadata.phone_number_id` strictly to a registered `meta_cloud` channel (tenant isolation),
+   * persists events idempotently, ingests inbound messages (updating `last_inbound_at` for 24h window),
+   * and applies outbound delivery status updates with monotonic out-of-order protection.
+   */
+  async processMetaWebhook(params: {
+    rawBody: Buffer | string | null | undefined;
+    signatureHeader: string | null | undefined;
+    payload: Record<string, unknown>;
+    ip?: string | null;
+  }): Promise<{
+    accepted: boolean;
+    ignored?: boolean;
+    processedCount: number;
+    duplicateCount: number;
+    ignoredCount: number;
+  }> {
+    const appSecret = String(process.env.META_APP_SECRET || '').trim();
+    if (!appSecret) {
+      throw new CommDomainError(
+        503,
+        'META_APP_SECRET_NOT_CONFIGURED',
+        'META_APP_SECRET não configurado no servidor. Webhook Meta bloqueado em modo fail-closed.'
+      );
+    }
+
+    const signatureValid = verifyMetaWebhookSignature({
+      rawBody: params.rawBody,
+      signatureHeader: params.signatureHeader,
+      appSecret
+    });
+    if (!signatureValid) {
+      throw new CommDomainError(
+        401,
+        'META_WEBHOOK_INVALID_SIGNATURE',
+        'Assinatura X-Hub-Signature-256 inválida ou ausente.'
+      );
+    }
+
+    const parsed = parseMetaWebhookPayload(params.payload || {});
+    if (!parsed.validObject) {
+      return {
+        accepted: true,
+        ignored: true,
+        processedCount: 0,
+        duplicateCount: 0,
+        ignoredCount: 1
+      };
+    }
+
+    let processedCount = 0;
+    let duplicateCount = 0;
+    let ignoredCount = 0;
+
+    const nowMs = Date.now();
+    const maxAllowedFutureMs = nowMs + 5 * 60 * 1000;
+
+    for (const item of parsed.items) {
+      const channel = await commRepository.findChannelByMetaPhoneNumberId(item.phoneNumberId);
+      if (!channel || channel.provider !== 'meta_cloud') {
+        ignoredCount += 1;
+        continue;
+      }
+
+      if (channel.meta_waba_id && item.wabaId && channel.meta_waba_id !== item.wabaId) {
+        ignoredCount += 1;
+        continue;
+      }
+
+      const timestamp = nowIso();
+      const { created, event } = await commRepository.recordEventIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: channel.organization_id,
+        event_key: item.eventKey,
+        direction: 'inbound',
+        source: 'meta_webhook',
+        provider: 'meta_cloud',
+        event_type: item.kind === 'message' ? 'messages.inbound' : 'messages.status',
+        payload_json: item.rawItem,
+        status: 'processing',
+        attempts: 1,
+        max_attempts: 3,
+        next_retry_at: null,
+        last_error: null,
+        processed_at: null,
+        created_at: timestamp,
+        updated_at: timestamp
+      });
+
+      if (!created) {
+        if (event.status === 'failed' && event.attempts < event.max_attempts) {
+          await commRepository.updateEventStatus(channel.organization_id, event.id, {
+            status: 'processing',
+            attempts: event.attempts + 1,
+            last_error: null,
+            updated_at: timestamp
+          });
+        } else {
+          duplicateCount += 1;
+          continue;
+        }
+      }
+
+      try {
+        if (item.kind === 'message') {
+          const [existingContact, suppression] = await Promise.all([
+            commRepository.getContactByPhone(channel.organization_id, item.fromPhoneE164),
+            commRepository.getSuppression(channel.organization_id, item.fromPhoneE164)
+          ]);
+
+          const isSuppressed = Boolean(suppression) || Boolean(existingContact?.suppressed);
+          const contact = await commRepository.upsertContact({
+            id: existingContact?.id || crypto.randomUUID(),
+            organization_id: channel.organization_id,
+            phone_e164: item.fromPhoneE164,
+            name: existingContact?.name || item.profileName || '',
+            email: existingContact?.email || null,
+            client_id: existingContact?.client_id || null,
+            source_product: existingContact?.source_product || 'inbound',
+            opt_in_status: isSuppressed ? 'opted_out' : existingContact?.opt_in_status || 'unknown',
+            consent_source: existingContact?.consent_source || null,
+            consent_at: existingContact?.consent_at || null,
+            opted_out_at: isSuppressed
+              ? existingContact?.opted_out_at || suppression?.created_at || timestamp
+              : existingContact?.opted_out_at || null,
+            opt_out_reason: isSuppressed
+              ? existingContact?.opt_out_reason || suppression?.reason || 'suppressed'
+              : existingContact?.opt_out_reason || null,
+            suppressed: isSuppressed,
+            suppressed_at: isSuppressed
+              ? existingContact?.suppressed_at || suppression?.created_at || timestamp
+              : null,
+            metadata_json: existingContact?.metadata_json || {},
+            created_at: existingContact?.created_at || timestamp,
+            updated_at: timestamp
+          });
+
+          let conversation = await commRepository.findConversationByChannelAndContact(
+            channel.organization_id,
+            channel.id,
+            contact.id
+          );
+          if (!conversation || conversation.control_state === 'CLOSED') {
+            conversation = await commRepository.upsertConversation({
+              id: crypto.randomUUID(),
+              organization_id: channel.organization_id,
+              channel_id: channel.id,
+              contact_id: contact.id,
+              control_state: 'BOT_ACTIVE',
+              assigned_user_id: null,
+              human_paused_until: null,
+              takeover_reason: null,
+              source_product: 'inbound',
+              last_inbound_at: null,
+              last_outbound_at: null,
+              last_message_at: null,
+              unread_count: 0,
+              created_at: timestamp,
+              updated_at: timestamp
+            });
+          }
+
+          const rawMsgMs = item.occurredAt ? Date.parse(item.occurredAt) : NaN;
+          const msgTime =
+            Number.isFinite(rawMsgMs) && rawMsgMs <= maxAllowedFutureMs
+              ? item.occurredAt!
+              : timestamp;
+
+          const { created: msgCreated } = await commRepository.insertMessageIdempotent({
+            id: crypto.randomUUID(),
+            organization_id: channel.organization_id,
+            conversation_id: conversation.id,
+            channel_id: channel.id,
+            contact_id: contact.id,
+            provider: 'meta_cloud',
+            external_message_id: item.externalMessageId,
+            direction: 'inbound',
+            message_type: item.messageType,
+            body: item.body,
+            template_name: null,
+            template_category: null,
+            status: 'received',
+            error_code: null,
+            error_message: null,
+            actor_type: 'contact',
+            actor_user_id: null,
+            idempotency_key: item.eventKey,
+            metadata_json: {
+              source: 'meta_webhook',
+              phone_number_id: item.phoneNumberId
+            },
+            created_at: msgTime,
+            updated_at: timestamp
+          });
+
+          if (msgCreated) {
+            const existingInboundMs = conversation.last_inbound_at
+              ? Date.parse(conversation.last_inbound_at)
+              : NaN;
+            const incomingMs = Date.parse(msgTime);
+            const nextLastInbound =
+              !Number.isFinite(existingInboundMs) || incomingMs >= existingInboundMs
+                ? msgTime
+                : conversation.last_inbound_at;
+
+            await commRepository.upsertConversation({
+              ...conversation,
+              last_inbound_at: nextLastInbound,
+              last_message_at: msgTime,
+              unread_count: conversation.unread_count + 1,
+              updated_at: timestamp
+            });
+          }
+
+          await commRepository.updateEventStatus(channel.organization_id, event.id, {
+            status: 'processed',
+            processed_at: nowIso(),
+            updated_at: nowIso()
+          });
+          processedCount += 1;
+        } else if (item.kind === 'status') {
+          const existingMessage = await commRepository.findMessageByExternalId(
+            channel.organization_id,
+            item.externalMessageId
+          );
+          if (
+            existingMessage &&
+            existingMessage.channel_id === channel.id &&
+            existingMessage.provider === 'meta_cloud' &&
+            existingMessage.direction === 'outbound'
+          ) {
+            if (canTransitionOutboundMessageStatus(existingMessage.status, item.status)) {
+              const statusAt =
+                item.occurredAt && Date.parse(item.occurredAt) <= maxAllowedFutureMs
+                  ? item.occurredAt
+                  : timestamp;
+              await commRepository.updateMessage(channel.organization_id, existingMessage.id, {
+                status: item.status,
+                error_code:
+                  item.status === 'failed'
+                    ? item.errorCode || 'META_DELIVERY_FAILED'
+                    : existingMessage.error_code,
+                error_message:
+                  item.status === 'failed'
+                    ? item.errorMessage || 'A Meta reportou falha na entrega da mensagem.'
+                    : existingMessage.error_message,
+                metadata_json: {
+                  ...(existingMessage.metadata_json || {}),
+                  last_meta_status: item.rawStatus,
+                  last_meta_status_at: statusAt
+                },
+                updated_at: timestamp
+              });
+            }
+          }
+
+          await commRepository.updateEventStatus(channel.organization_id, event.id, {
+            status: 'processed',
+            processed_at: nowIso(),
+            updated_at: nowIso()
+          });
+          processedCount += 1;
+        }
+      } catch (err: any) {
+        await commRepository.updateEventStatus(channel.organization_id, event.id, {
+          status: 'failed',
+          last_error: String(err?.message || 'Erro ao processar webhook Meta').slice(0, 400),
+          updated_at: nowIso()
+        });
+        throw err;
+      }
+    }
+
+    return {
+      accepted: true,
+      processedCount,
+      duplicateCount,
+      ignoredCount
+    };
   }
 };

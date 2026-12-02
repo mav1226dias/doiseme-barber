@@ -137,6 +137,11 @@ function getLocalDevDb(customDbPath?: string): any {
     WHERE phone_e164 IS NOT NULL
       AND phone_e164 <> '';
 
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_comm_channels_meta_phone_number_id
+    ON comm_channels (meta_phone_number_id)
+    WHERE meta_phone_number_id IS NOT NULL
+      AND meta_phone_number_id <> '';
+
     CREATE TABLE IF NOT EXISTS comm_contacts (
       id TEXT PRIMARY KEY,
       organization_id TEXT NOT NULL,
@@ -221,6 +226,10 @@ function getLocalDevDb(customDbPath?: string): any {
     CREATE UNIQUE INDEX IF NOT EXISTS uq_comm_messages_idempotency
     ON comm_messages (organization_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
+
+    CREATE INDEX IF NOT EXISTS idx_comm_messages_org_external_id
+    ON comm_messages (organization_id, external_message_id)
+    WHERE external_message_id IS NOT NULL AND external_message_id <> '';
 
     CREATE TABLE IF NOT EXISTS comm_events (
       id TEXT PRIMARY KEY,
@@ -558,6 +567,23 @@ export const commSqliteDevStore = {
     return row ? mapChannel(row) : null;
   },
 
+  findChannelByMetaPhoneNumberId(
+    metaPhoneNumberId: string,
+    excludeChannelId?: string
+  ): CommChannelRecord | null {
+    const db = getLocalDevDb();
+    const row = excludeChannelId
+      ? db
+          .prepare(
+            `SELECT * FROM comm_channels WHERE meta_phone_number_id = ? AND id <> ? LIMIT 1`
+          )
+          .get(metaPhoneNumberId, excludeChannelId)
+      : db
+          .prepare(`SELECT * FROM comm_channels WHERE meta_phone_number_id = ? LIMIT 1`)
+          .get(metaPhoneNumberId);
+    return row ? mapChannel(row) : null;
+  },
+
   findActiveChannelByPhone(phoneE164: string, excludeChannelId?: string): CommChannelRecord | null {
     const db = getLocalDevDb();
     const row = excludeChannelId
@@ -656,7 +682,22 @@ export const commSqliteDevStore = {
       );
       return record;
     } catch (err: any) {
-      if (String(err?.code || '').includes('SQLITE_CONSTRAINT_UNIQUE') || String(err?.message || '').includes('UNIQUE')) {
+      const msg = String(err?.message || '');
+      if (String(err?.code || '').includes('SQLITE_CONSTRAINT_UNIQUE') || msg.includes('UNIQUE')) {
+        if (msg.toLowerCase().includes('meta_phone_number_id')) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_META_PHONE_ID_CONFLICT',
+            'Este Phone Number ID da Meta já está vinculado a outro canal.'
+          );
+        }
+        if (msg.toLowerCase().includes('external_instance_id')) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_INSTANCE_CONFLICT',
+            'Este identificador de instância já está vinculado a outro canal.'
+          );
+        }
         throw new CommDomainError(
           409,
           'CHANNEL_PHONE_CONFLICT',
@@ -888,6 +929,18 @@ export const commSqliteDevStore = {
         `SELECT * FROM comm_messages WHERE organization_id = ? AND idempotency_key = ? LIMIT 1`
       )
       .get(organizationId, idempotencyKey);
+    return row ? mapMessage(row) : null;
+  },
+
+  findMessageByExternalId(organizationId: string, externalMessageId: string): CommMessage | null {
+    const db = getLocalDevDb();
+    const row = db
+      .prepare(
+        `SELECT * FROM comm_messages
+         WHERE organization_id = ? AND external_message_id = ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(organizationId, externalMessageId);
     return row ? mapMessage(row) : null;
   },
 

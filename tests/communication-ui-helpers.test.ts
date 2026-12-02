@@ -336,4 +336,60 @@ describe('Communication Hub UI Helpers (Stage 2)', () => {
     assert.equal(extracted.code, 'MESSAGE_TIMEOUT_UNCERTAIN');
     assert.equal(extracted.message, 'Entrega incerta por timeout.');
   });
+
+  it('renders honest Meta Cloud API channel states (Stage 4)', () => {
+    const metaEnabledProvider: ProviderOverviewItem = {
+      ...metaDisabledProvider,
+      adapterConfigured: true,
+      missingRequirements: [],
+      accessEnabled: true,
+      officialModuleStatus: 'enabled'
+    };
+
+    const missingPhoneId = resolveChannelDisplayState(
+      makeChannel({
+        provider: 'meta_cloud',
+        external_instance_id: null,
+        meta_phone_number_id: null,
+        status: 'disconnected'
+      }),
+      metaEnabledProvider
+    );
+    assert.equal(missingPhoneId.state, 'configuration_pending');
+
+    const readyDisconnected = resolveChannelDisplayState(
+      makeChannel({
+        provider: 'meta_cloud',
+        external_instance_id: null,
+        meta_phone_number_id: '104829104829104',
+        has_credentials: true,
+        status: 'disconnected'
+      }),
+      metaEnabledProvider
+    );
+    assert.equal(readyDisconnected.state, 'disconnected');
+
+    const connected = resolveChannelDisplayState(
+      makeChannel({
+        provider: 'meta_cloud',
+        external_instance_id: null,
+        meta_phone_number_id: '104829104829104',
+        has_credentials: true,
+        status: 'connected'
+      }),
+      metaEnabledProvider
+    );
+    assert.equal(connected.state, 'connected');
+
+    const suspended = resolveChannelDisplayState(
+      makeChannel({
+        provider: 'meta_cloud',
+        external_instance_id: null,
+        meta_phone_number_id: '104829104829104',
+        status: 'suspended'
+      }),
+      metaEnabledProvider
+    );
+    assert.equal(suspended.state, 'suspended');
+  });
 });

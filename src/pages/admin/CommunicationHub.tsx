@@ -31,8 +31,11 @@ import {
   type CommChannelPublicView,
   type CommProvider,
   type CommunicationOverview,
+  type ConfigureMetaChannelPayload,
   type CreateChannelPayload,
   type EphemeralEvolutionConnectState,
+  type MetaApprovedTemplate,
+  type SendManualTemplatePayload,
   type SendManualTextPayload
 } from '../../lib/communicationHub';
 
@@ -347,6 +350,86 @@ export default function CommunicationHub() {
       return false;
     } catch (err) {
       const parsed = extractCommApiError(err, 'Não foi possível enviar a mensagem individual.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return false;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleConfigureMetaChannel = async (
+    channelId: string,
+    payload: ConfigureMetaChannelPayload
+  ): Promise<boolean> => {
+    setActionError(null);
+    setBusyActionKey(`meta-config:${channelId}`);
+    try {
+      const updated = await communicationApi.configureMetaChannel(channelId, payload);
+      replaceChannelInState(updated);
+      toast.success('Configuração do canal WhatsApp Oficial atualizada.');
+      return true;
+    } catch (err) {
+      const parsed = extractCommApiError(
+        err,
+        'Não foi possível salvar as credenciais do canal WhatsApp Oficial.'
+      );
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return false;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleLoadMetaTemplates = async (
+    channelId: string
+  ): Promise<MetaApprovedTemplate[] | null> => {
+    setActionError(null);
+    setBusyActionKey(`meta-templates:${channelId}`);
+    try {
+      const response = await communicationApi.listMetaTemplates(channelId);
+      if (response.ok) {
+        toast.success(response.userMessage);
+        return response.templates;
+      }
+      setActionError({ status: 502, code: response.code, message: response.userMessage });
+      toast.error(response.userMessage);
+      return null;
+    } catch (err) {
+      const parsed = extractCommApiError(
+        err,
+        'Não foi possível consultar templates aprovados na Meta.'
+      );
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return null;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleSendManualTemplate = async (
+    channelId: string,
+    payload: SendManualTemplatePayload
+  ): Promise<boolean> => {
+    setActionError(null);
+    setBusyActionKey(`send-template:${channelId}`);
+    try {
+      const response = await communicationApi.sendManualTemplate(channelId, payload);
+      if (response.result.ok) {
+        toast.success(response.result.userMessage || 'Template aprovado enviado com sucesso.');
+        return true;
+      }
+      setActionError({
+        status: 502,
+        code: response.result.code,
+        message: response.result.userMessage
+      });
+      toast.error(response.result.userMessage);
+      return false;
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível enviar o template aprovado.');
       setActionError(parsed);
       toast.error(parsed.message);
       return false;
@@ -757,8 +840,12 @@ export default function CommunicationHub() {
                   storage={overview.storage}
                   busyActionKey={busyActionKey}
                   onCreateChannel={handleCreateChannel}
+                  onConfigureMetaChannel={handleConfigureMetaChannel}
                   onConnectChannel={handleConnectChannel}
                   onCheckStatus={handleCheckStatus}
+                  onLoadMetaTemplates={handleLoadMetaTemplates}
+                  onSendManualText={handleSendManualText}
+                  onSendManualTemplate={handleSendManualTemplate}
                   onRequestDisconnect={(channel) =>
                     setConfirmAction({ type: 'disconnect', channel })
                   }

@@ -107,6 +107,22 @@ const sendManualTextSchema = z.object({
   idempotency_key: z.string().trim().max(160).nullable().optional()
 });
 
+const configureMetaChannelSchema = z.object({
+  meta_waba_id: z.string().trim().max(64).nullable().optional(),
+  meta_phone_number_id: z.string().trim().max(64).nullable().optional(),
+  phone: z.string().trim().max(32).nullable().optional(),
+  access_token: z.string().trim().max(4096).nullable().optional()
+});
+
+const sendManualTemplateSchema = z.object({
+  to_phone: z.string().trim().min(10).max(32),
+  template_name: z.string().trim().min(1).max(512),
+  language_code: z.string().trim().min(2).max(16),
+  template_category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
+  body_parameters: z.array(z.string().trim().min(1).max(1024)).max(20).optional(),
+  idempotency_key: z.string().trim().max(160).nullable().optional()
+});
+
 function getClientIp(req: Request): string {
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff === 'string' && xff.trim()) {
@@ -274,6 +290,82 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   );
 
+  // Official Meta WhatsApp Cloud API Webhook Handshake (GET) — constant-time verify_token check
+  router.get('/comm/webhooks/meta', webhookGlobalIpRateLimiter, (req, res) => {
+    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : '';
+    const verifyToken =
+      typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+    const challenge =
+      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
+
+    const result = communicationService.verifyMetaWebhookHandshake({
+      mode,
+      verifyToken,
+      challenge
+    });
+
+    if (!result.ok || !result.challenge) {
+      res.status(result.statusCode).json({
+        error: result.message || 'Falha na verificação do webhook Meta.',
+        code: result.code || 'META_WEBHOOK_CHALLENGE_REJECTED'
+      });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).type('text/plain').send(result.challenge);
+  });
+
+  // Official Meta WhatsApp Cloud API Webhook Events (POST) — fail-closed X-Hub-Signature-256 HMAC verification
+  router.post('/comm/webhooks/meta', webhookGlobalIpRateLimiter, async (req, res) => {
+    try {
+      const contentLength = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_PAYLOAD_BYTES) {
+        throw new CommDomainError(
+          413,
+          'COMM_WEBHOOK_PAYLOAD_TOO_LARGE',
+          'Payload do webhook excede o limite máximo permitido.'
+        );
+      }
+
+      const rawBody = (req as any).rawBody as Buffer | undefined;
+      if (rawBody && rawBody.byteLength > MAX_WEBHOOK_PAYLOAD_BYTES) {
+        throw new CommDomainError(
+          413,
+          'COMM_WEBHOOK_PAYLOAD_TOO_LARGE',
+          'Payload do webhook excede o limite máximo permitido.'
+        );
+      }
+
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        throw new CommDomainError(
+          400,
+          'COMM_WEBHOOK_INVALID_PAYLOAD',
+          'Payload de webhook inválido: esperado objeto JSON.'
+        );
+      }
+
+      const sigHeader = req.headers['x-hub-signature-256'];
+      const signatureHeader = typeof sigHeader === 'string' ? sigHeader : '';
+
+      const output = await communicationService.processMetaWebhook({
+        rawBody: rawBody || null,
+        signatureHeader,
+        payload: req.body as Record<string, unknown>,
+        ip: getClientIp(req)
+      });
+
+      res.status(200).json(output);
+    } catch (err) {
+      if (err instanceof CommDomainError && err.code === 'META_WEBHOOK_INVALID_SIGNATURE') {
+        deps.recordSecurityEvent?.('META_WEBHOOK_INVALID_SIGNATURE', req, {
+          hasSignatureHeader: Boolean(req.headers['x-hub-signature-256'])
+        });
+      }
+      sendCommError(res, err);
+    }
+  });
+
   router.use('/comm', commRateLimiter, deps.authenticateToken);
 
   router.get('/comm/overview', async (req, res) => {
@@ -431,6 +523,64 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
         {
           toPhone: parsed.to_phone,
           body: parsed.body,
+          idempotencyKey: parsed.idempotency_key
+        },
+        getClientIp(req)
+      );
+      const statusCode = output.result.ok
+        ? 200
+        : output.result.code === 'MESSAGE_DISPATCH_IN_PROGRESS' ||
+            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN'
+          ? 409
+          : 502;
+      res.status(statusCode).json(output);
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.patch('/comm/channels/:id/meta-config', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const parsed = configureMetaChannelSchema.parse(req.body || {});
+      const channel = await communicationService.configureMetaChannelCredentials(
+        actor,
+        String(req.params.id || ''),
+        parsed,
+        getClientIp(req)
+      );
+      res.json({ channel });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.get('/comm/channels/:id/templates', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const output = await communicationService.listMetaApprovedTemplates(
+        actor,
+        String(req.params.id || '')
+      );
+      res.status(output.ok ? 200 : 502).json(output);
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.post('/comm/channels/:id/send-template', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const parsed = sendManualTemplateSchema.parse(req.body || {});
+      const output = await communicationService.sendManualTemplateMessage(
+        actor,
+        String(req.params.id || ''),
+        {
+          toPhone: parsed.to_phone,
+          templateName: parsed.template_name,
+          languageCode: parsed.language_code,
+          templateCategory: parsed.template_category,
+          bodyParameters: parsed.body_parameters,
           idempotencyKey: parsed.idempotency_key
         },
         getClientIp(req)

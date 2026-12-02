@@ -42,7 +42,7 @@ export const PROVIDER_CATALOG: Record<CommProvider, ProviderCatalogEntry> = {
     licenseFeeSummary:
       'Módulo oficial sujeito à mensalidade própria da plataforma (quando comercializado) e às tarifas de mensagens da Meta cobradas separadamente.',
     infrastructureAndOperationalCostsNotice:
-      'Nesta etapa de fundação está preparado apenas o controle de acesso e configuração do módulo oficial, sem cobrança ativa nem tabela de tarifas da Meta.',
+      'Integração oficial via WhatsApp Cloud API (configuração administrativa de Phone Number ID, WABA ID e token criptografado). Não há cobrança ativa da plataforma nem tabela de tarifas Meta cadastrada nesta etapa; o fluxo OAuth / Embedded Signup segue pendente para etapa futura.',
     riskDisclaimer: null,
     secondaryNumberRecommendation: null,
     requiresRiskAcknowledgement: false,
@@ -75,7 +75,13 @@ const ERROR_DICTIONARY: Record<string, string> = {
   HUMAN_TAKEOVER_ACTIVE:
     'Automação bloqueada: um atendente humano está com esta conversa ativa.',
   CONTACT_OPTED_OUT:
-    'Envio bloqueado: o contato solicitou opt-out ou está na lista de supressão.'
+    'Envio bloqueado: o contato solicitou opt-out ou está na lista de supressão.',
+  META_OUTSIDE_24H_WINDOW:
+    'Envio de texto livre bloqueado pela regra da janela de 24 horas da Meta. Envie um template aprovado ou aguarde nova mensagem do cliente.',
+  CONTACT_CONSENT_REQUIRED:
+    'Envio de template bloqueado: fora da janela de 24h (ou em templates de marketing) é obrigatório que o contato tenha consentimento (opt-in) registrado.',
+  CHANNEL_META_PHONE_ID_CONFLICT:
+    'Este Phone Number ID da Meta já está vinculado a outro canal.'
 };
 
 export function formatUserFriendlyCommError(code: string, fallbackMessage?: string): UserFriendlyError {

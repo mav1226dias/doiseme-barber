@@ -754,14 +754,14 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
     assert.equal(secondSend.message.id, firstSend.message.id);
     assert.equal(sendCalls, 1);
 
-    // Meta Cloud channel cannot use Evolution manual send route (remains Stage 4)
+    // Disconnected Meta Cloud channel rejects manual send with 409 CHANNEL_NOT_CONNECTED
     await communicationService.setOfficialModuleAccess(masterActor, alphaAdmin.organizationId, {
       enabled: true,
       status: 'enabled'
     });
     const metaCh = await communicationService.createChannel(alphaAdmin, {
       provider: 'meta_cloud',
-      display_name: 'Meta Futuro'
+      display_name: 'Meta Desconectado'
     });
     await assert.rejects(
       () =>
@@ -771,8 +771,8 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
         }),
       (err: unknown) =>
         err instanceof CommDomainError &&
-        err.statusCode === 400 &&
-        err.code === 'SEND_ONLY_SUPPORTED_ON_EVOLUTION_IN_STAGE_3'
+        err.statusCode === 409 &&
+        err.code === 'CHANNEL_NOT_CONNECTED'
     );
   });
 
