@@ -5,16 +5,23 @@ import {
   CheckCircle2,
   Clock,
   Info,
+  KeyRound,
   MessageSquare,
+  MessagesSquare,
   RefreshCw,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
+  Users,
   XCircle
 } from 'lucide-react';
 import { toast } from 'sonner';
 import ConfirmModal from '../../components/ConfirmModal';
 import EvolutionConnectionTab from '../../components/communication/EvolutionConnectionTab';
 import MetaOfficialConnectionTab from '../../components/communication/MetaOfficialConnectionTab';
+import CommContactsTab from '../../components/communication/CommContactsTab';
+import CommConversationsTab from '../../components/communication/CommConversationsTab';
+import CommSettingsAndLogsTab from '../../components/communication/CommSettingsAndLogsTab';
 import {
   communicationApi,
   extractCommApiError,
@@ -30,6 +37,7 @@ import {
   type CommApiError,
   type CommChannelPublicView,
   type CommProvider,
+  type CommSettings,
   type CommunicationOverview,
   type ConfigureMetaChannelPayload,
   type CreateChannelPayload,
@@ -44,7 +52,10 @@ type PendingConfirmAction =
   | { type: 'delete'; channel: CommChannelPublicView }
   | null;
 
+type HubSection = 'channels' | 'conversations' | 'contacts' | 'settings';
+
 export default function CommunicationHub() {
+  const [activeSection, setActiveSection] = useState<HubSection>('channels');
   const [activeTab, setActiveTab] = useState<CommProvider>('evolution');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -104,24 +115,34 @@ export default function CommunicationHub() {
     void loadData(false);
   }, [loadData]);
 
-  const evolutionProvider = useMemo(
-    () => overview?.providers.find((p) => p.provider === 'evolution') || null,
+  const safeProviders = useMemo(
+    () => (Array.isArray(overview?.providers) ? overview.providers : []),
     [overview]
+  );
+
+  const safeChannels = useMemo(
+    () => (Array.isArray(overview?.channels) ? overview.channels : []),
+    [overview]
+  );
+
+  const evolutionProvider = useMemo(
+    () => safeProviders.find((p) => p.provider === 'evolution') || null,
+    [safeProviders]
   );
 
   const metaProvider = useMemo(
-    () => overview?.providers.find((p) => p.provider === 'meta_cloud') || null,
-    [overview]
+    () => safeProviders.find((p) => p.provider === 'meta_cloud') || null,
+    [safeProviders]
   );
 
   const evolutionChannels = useMemo(
-    () => (overview?.channels || []).filter((ch) => ch.provider === 'evolution'),
-    [overview]
+    () => safeChannels.filter((ch) => ch.provider === 'evolution'),
+    [safeChannels]
   );
 
   const metaChannels = useMemo(
-    () => (overview?.channels || []).filter((ch) => ch.provider === 'meta_cloud'),
-    [overview]
+    () => safeChannels.filter((ch) => ch.provider === 'meta_cloud'),
+    [safeChannels]
   );
 
   const evolutionSummary = useMemo(
@@ -129,10 +150,10 @@ export default function CommunicationHub() {
       resolveProviderTabSummary({
         provider: 'evolution',
         providerInfo: evolutionProvider,
-        channels: overview?.channels || [],
+        channels: safeChannels,
         storage: overview?.storage
       }),
-    [evolutionProvider, overview]
+    [evolutionProvider, safeChannels, overview?.storage]
   );
 
   const metaSummary = useMemo(
@@ -140,24 +161,28 @@ export default function CommunicationHub() {
       resolveProviderTabSummary({
         provider: 'meta_cloud',
         providerInfo: metaProvider,
-        channels: overview?.channels || [],
+        channels: safeChannels,
         storage: overview?.storage
       }),
-    [metaProvider, overview]
+    [metaProvider, safeChannels, overview?.storage]
   );
 
   const pendingStorageTables = useMemo(
-    () => (overview?.storage.tables || []).filter((t) => !t.ready),
+    () =>
+      (Array.isArray(overview?.storage?.tables) ? overview.storage.tables : []).filter(
+        (t) => !t.ready
+      ),
     [overview]
   );
 
   const replaceChannelInState = useCallback((updated: CommChannelPublicView) => {
     setOverview((prev) => {
       if (!prev) return prev;
-      const exists = prev.channels.some((ch) => ch.id === updated.id);
+      const currentChannels = Array.isArray(prev.channels) ? prev.channels : [];
+      const exists = currentChannels.some((ch) => ch.id === updated.id);
       const channels = exists
-        ? prev.channels.map((ch) => (ch.id === updated.id ? updated : ch))
-        : [updated, ...prev.channels];
+        ? currentChannels.map((ch) => (ch.id === updated.id ? updated : ch))
+        : [updated, ...currentChannels];
       return { ...prev, channels };
     });
   }, []);
@@ -460,7 +485,12 @@ export default function CommunicationHub() {
         clearEphemeralConnect(channel.id);
         setOverview((prev) =>
           prev
-            ? { ...prev, channels: prev.channels.filter((ch) => ch.id !== channel.id) }
+            ? {
+                ...prev,
+                channels: (Array.isArray(prev.channels) ? prev.channels : []).filter(
+                  (ch) => ch.id !== channel.id
+                )
+              }
             : prev
         );
         if (res.remoteResult && !res.remoteResult.ok) {
@@ -478,6 +508,53 @@ export default function CommunicationHub() {
         type === 'disconnect'
           ? 'Não foi possível desconectar o canal.'
           : 'Não foi possível remover o canal.'
+      );
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleSettingsUpdated = (nextSettings: CommSettings) => {
+    setOverview((prev) => (prev ? { ...prev, settings: nextSettings } : prev));
+  };
+
+  const handleToggleOfficialAccess = async (enabled: boolean) => {
+    if (!overview) return;
+    setActionError(null);
+    setBusyActionKey('official_access');
+    try {
+      const updatedSettings = await communicationApi.setOfficialModuleAccess(
+        overview.organizationId,
+        { enabled, status: enabled ? 'enabled' : 'disabled' }
+      );
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: updatedSettings,
+              providers: (Array.isArray(prev.providers) ? prev.providers : []).map((p) =>
+                p.provider === 'meta_cloud'
+                  ? {
+                      ...p,
+                      accessEnabled: updatedSettings.official_module_enabled,
+                      officialModuleStatus: updatedSettings.official_module_status
+                    }
+                  : p
+              )
+            }
+          : prev
+      );
+      toast.success(
+        enabled
+          ? 'Módulo WhatsApp Oficial habilitado para esta organização.'
+          : 'Módulo WhatsApp Oficial desativado para esta organização.'
+      );
+    } catch (err) {
+      const parsed = extractCommApiError(
+        err,
+        'Não foi possível atualizar o acesso ao módulo WhatsApp Oficial.'
       );
       setActionError(parsed);
       toast.error(parsed.message);
@@ -593,7 +670,30 @@ export default function CommunicationHub() {
                   <span className="font-mono font-semibold">
                     {pendingStorageTables.map((t) => t.table).join(', ')}
                   </span>
-                  . Execute o script <span className="font-mono">supabase_communication_migration.sql</span> antes de operar em produção.
+                  . Execute os scripts aditivos{' '}
+                  <span className="font-mono">supabase_communication_migration.sql</span> e{' '}
+                  <span className="font-mono">supabase_communication_stage4_meta_migration.sql</span>{' '}
+                  no SQL Editor do Supabase (também disponíveis para cópia no Painel Master).
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Encryption Key Missing Warning (honest backend readiness feedback, zero secrets) */}
+          {!overview.encryptionKeyConfigured && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-xs text-amber-950 dark:text-amber-200"
+            >
+              <KeyRound className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  Chave de criptografia de credenciais (COMM_ENCRYPTION_KEY) não configurada
+                </p>
+                <p className="leading-relaxed">
+                  Defina <span className="font-mono font-semibold">COMM_ENCRYPTION_KEY</span> (64
+                  caracteres hexadecimais) nas variáveis de ambiente do servidor para criptografar
+                  tokens Meta e credenciais de canais em produção.
                 </p>
               </div>
             </div>
@@ -624,6 +724,71 @@ export default function CommunicationHub() {
             </div>
           )}
 
+          {/* Section Navigation */}
+          <nav
+            aria-label="Seções da Central de Comunicação"
+            className="flex flex-wrap items-center gap-2 border-b border-gray-200 dark:border-zinc-800 pb-3"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveSection('channels')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                activeSection === 'channels'
+                  ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                  : 'bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Canais WhatsApp</span>
+            </button>
+
+            {overview.permissions?.canViewConversations && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('conversations')}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                  activeSection === 'conversations'
+                    ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                    : 'bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <MessagesSquare className="w-3.5 h-3.5" />
+                <span>Conversas &amp; Takeover</span>
+              </button>
+            )}
+
+            {overview.permissions?.canManageContacts && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('contacts')}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                  activeSection === 'contacts'
+                    ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                    : 'bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Contatos, Opt-in &amp; Supressão</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setActiveSection('settings')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                activeSection === 'settings'
+                  ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                  : 'bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              <span>Configurações &amp; Auditoria</span>
+            </button>
+          </nav>
+
+          {activeSection === 'channels' && (
+            <>
+
           {/* Connected & Registered Channels Overview Table (Company, Number, Modality, State, Last Checked) */}
           <section className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl overflow-hidden">
             <div className="px-6 py-4 border-b border-gray-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -635,18 +800,18 @@ export default function CommunicationHub() {
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400 tabular-nums">
                 <span>
-                  {overview.channels.length === 0
+                  {safeChannels.length === 0
                     ? 'Nenhum canal cadastrado'
-                    : `${overview.channels.length} ${overview.channels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
+                    : `${safeChannels.length} ${safeChannels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {overview.channels.filter((c) => c.status === 'connected').length} conectado(s)
+                  {safeChannels.filter((c) => c.status === 'connected').length} conectado(s)
                 </span>
               </div>
             </div>
 
-            {overview.channels.length === 0 ? (
+            {safeChannels.length === 0 ? (
               <div className="px-6 py-5 text-xs text-gray-600 dark:text-zinc-400 flex items-start gap-2.5">
                 <Info className="w-4 h-4 text-gray-400 dark:text-zinc-500 shrink-0 mt-0.5" />
                 <p>
@@ -670,7 +835,7 @@ export default function CommunicationHub() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
-                    {overview.channels.map((ch) => {
+                    {safeChannels.map((ch) => {
                       const pInfo = ch.provider === 'evolution' ? evolutionProvider : metaProvider;
                       const display = resolveChannelDisplayState(ch, pInfo);
                       return (
@@ -850,10 +1015,36 @@ export default function CommunicationHub() {
                     setConfirmAction({ type: 'disconnect', channel })
                   }
                   onRequestDelete={(channel) => setConfirmAction({ type: 'delete', channel })}
+                  onToggleOfficialAccess={
+                    overview.permissions?.canManageOfficialModuleAccess
+                      ? handleToggleOfficialAccess
+                      : undefined
+                  }
                 />
               </div>
             )}
           </div>
+            </>
+          )}
+
+          {activeSection === 'conversations' && (
+            <CommConversationsTab
+              channels={safeChannels}
+              permissions={overview.permissions}
+              settings={overview.settings}
+            />
+          )}
+
+          {activeSection === 'contacts' && (
+            <CommContactsTab permissions={overview.permissions} />
+          )}
+
+          {activeSection === 'settings' && (
+            <CommSettingsAndLogsTab
+              overview={overview}
+              onSettingsUpdated={handleSettingsUpdated}
+            />
+          )}
         </>
       )}
 

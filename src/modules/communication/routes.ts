@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
@@ -530,7 +532,8 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
       const statusCode = output.result.ok
         ? 200
         : output.result.code === 'MESSAGE_DISPATCH_IN_PROGRESS' ||
-            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN'
+            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN' ||
+            output.result.code === 'MESSAGE_ALREADY_SENT_IDEMPOTENT'
           ? 409
           : 502;
       res.status(statusCode).json(output);
@@ -588,7 +591,8 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
       const statusCode = output.result.ok
         ? 200
         : output.result.code === 'MESSAGE_DISPATCH_IN_PROGRESS' ||
-            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN'
+            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN' ||
+            output.result.code === 'MESSAGE_ALREADY_SENT_IDEMPOTENT'
           ? 409
           : 502;
       res.status(statusCode).json(output);
@@ -898,7 +902,23 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   });
 
-  // Master-only official Meta module access control (NO billing/tariffs in Stage 1)
+  // Master-only official Meta module access overview & control
+  router.get(
+    '/admin/master/comm/official-access',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const actor = resolveVerifiedActor((req as any).user);
+        const overview = await communicationService.listOfficialModuleAccess(actor);
+        res.json(overview);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
   router.patch(
     '/admin/master/comm/organizations/:organizationId/official-access',
     commRateLimiter,
@@ -915,6 +935,47 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
           getClientIp(req)
         );
         res.json({ settings });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  // Master-only read-only endpoint returning additive, idempotent SQL migrations for the existing Supabase DB
+  router.get(
+    '/admin/master/comm/migration-sql',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (_req, res) => {
+      try {
+        const files = [
+          'supabase_communication_migration.sql',
+          'supabase_communication_stage4_meta_migration.sql'
+        ];
+        const parts: string[] = [];
+        const includedFiles: string[] = [];
+
+        for (const filename of files) {
+          const fullPath = path.join(process.cwd(), filename);
+          if (fs.existsSync(fullPath)) {
+            parts.push(fs.readFileSync(fullPath, 'utf-8').trim());
+            includedFiles.push(filename);
+          }
+        }
+
+        if (parts.length === 0) {
+          throw new CommDomainError(
+            404,
+            'COMM_MIGRATION_FILES_NOT_FOUND',
+            'Arquivos SQL de migração da Central de Comunicação não encontrados no servidor.'
+          );
+        }
+
+        res.json({
+          files: includedFiles,
+          sql: parts.join('\n\n-- =============================================================================\n\n')
+        });
       } catch (err) {
         sendCommError(res, err);
       }

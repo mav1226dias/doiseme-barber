@@ -132,7 +132,13 @@ export default function MasterAdmin() {
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [migratingCloud, setMigratingCloud] = useState(false);
   const [copyingSql, setCopyingSql] = useState(false);
+  const [copyingCommSql, setCopyingCommSql] = useState(false);
   const [showCloudDetails, setShowCloudDetails] = useState(false);
+  const [officialCommEnabledShopIds, setOfficialCommEnabledShopIds] = useState<string[]>([]);
+  const [loadingOfficialComm, setLoadingOfficialComm] = useState(false);
+  const [selectedOfficialCommShopId, setSelectedOfficialCommShopId] = useState('');
+  const [togglingOfficialCommShopId, setTogglingOfficialCommShopId] = useState<string | null>(null);
+  const [commTablesPendingCount, setCommTablesPendingCount] = useState(0);
   const [supportWhatsapp, setSupportWhatsapp] = useState('');
   const [savingWhatsapp, setSavingWhatsapp] = useState(false);
 
@@ -247,6 +253,42 @@ export default function MasterAdmin() {
       toast.error('Erro ao copiar script SQL');
     } finally {
       setCopyingSql(false);
+    }
+  };
+
+  const handleCopyCommMigrationSql = async () => {
+    const token = localStorage.getItem('token');
+    setCopyingCommSql(true);
+    try {
+      const res = await fetch('/api/admin/master/comm/migration-sql', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (!res.ok || !data.sql) {
+        toast.error(data.error || 'Não foi possível carregar o SQL da Central de Comunicação');
+        return;
+      }
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(data.sql);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = data.sql;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+
+      toast.success(
+        'SQL aditivo da Central de Comunicação copiado! Revise e execute no SQL Editor do Supabase.'
+      );
+    } catch {
+      toast.error('Erro ao copiar SQL da Central de Comunicação');
+    } finally {
+      setCopyingCommSql(false);
     }
   };
 
@@ -714,6 +756,82 @@ export default function MasterAdmin() {
     }
   };
 
+  const fetchOfficialCommAccess = async () => {
+    const token = localStorage.getItem('token');
+    setLoadingOfficialComm(true);
+    try {
+      const res = await fetch('/api/admin/master/comm/official-access', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const enabledIds = Array.isArray(data.organizations)
+          ? data.organizations
+              .filter((o: any) => o.official_module_enabled && o.official_module_status === 'enabled')
+              .map((o: any) => String(o.organization_id))
+          : [];
+        setOfficialCommEnabledShopIds(enabledIds);
+        const pendingTables = Array.isArray(data.storage?.tables)
+          ? data.storage.tables.filter((t: any) => !t.ready).length
+          : 0;
+        setCommTablesPendingCount(pendingTables);
+      }
+    } catch (e) {
+      console.error('Failed to load official communication access:', e);
+    } finally {
+      setLoadingOfficialComm(false);
+    }
+  };
+
+  const handleToggleShopOfficialComm = async (
+    shopId: string,
+    shopName: string,
+    currentlyEnabled: boolean
+  ) => {
+    const token = localStorage.getItem('token');
+    const nextEnabled = !currentlyEnabled;
+    setTogglingOfficialCommShopId(shopId);
+    try {
+      const res = await fetch(
+        `/api/admin/master/comm/organizations/${encodeURIComponent(shopId)}/official-access`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            enabled: nextEnabled,
+            status: nextEnabled ? 'enabled' : 'disabled'
+          })
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(
+          data.error ||
+            'Não foi possível atualizar o acesso ao WhatsApp Oficial para este estabelecimento.'
+        );
+        return;
+      }
+      setOfficialCommEnabledShopIds((prev) =>
+        nextEnabled ? Array.from(new Set([...prev, shopId])) : prev.filter((id) => id !== shopId)
+      );
+      if (nextEnabled && selectedOfficialCommShopId === shopId) {
+        setSelectedOfficialCommShopId('');
+      }
+      toast.success(
+        nextEnabled
+          ? `WhatsApp Oficial (Meta) habilitado para "${shopName}"!`
+          : `WhatsApp Oficial (Meta) desativado para "${shopName}".`
+      );
+    } catch {
+      toast.error('Erro de conexão ao atualizar acesso do WhatsApp Oficial.');
+    } finally {
+      setTogglingOfficialCommShopId(null);
+    }
+  };
+
   const fetchEvolutionConfig = async () => {
     const token = localStorage.getItem('token');
     try {
@@ -881,6 +999,7 @@ export default function MasterAdmin() {
     fetchBillingConfigAndPayments();
     fetchSalesChannels();
     fetchFeatureFlags();
+    fetchOfficialCommAccess();
     if (showEvolutionSetup) {
       fetchEvolutionConfig();
     }
@@ -1770,6 +1889,157 @@ export default function MasterAdmin() {
             );
           })()}
 
+          {/* Liberação do WhatsApp Oficial (Meta Cloud API) por Estabelecimento */}
+          {(() => {
+            const unlockedOfficialShops = shops.filter((s) =>
+              officialCommEnabledShopIds.includes(s.id)
+            );
+            const lockedOfficialShops = shops.filter(
+              (s) => !officialCommEnabledShopIds.includes(s.id)
+            );
+            const selectedOfficialObj =
+              lockedOfficialShops.find((s) => s.id === selectedOfficialCommShopId) || null;
+
+            return (
+              <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200 dark:border-zinc-800 p-4 sm:p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                        unlockedOfficialShops.length > 0
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-gray-100 dark:bg-zinc-800 text-gray-500 dark:text-zinc-400'
+                      }`}
+                    >
+                      <ShieldCheck className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-bold text-gray-900 dark:text-white">
+                          Liberação do WhatsApp Oficial (Meta Cloud API) por Estabelecimento
+                        </h2>
+                        <span className="text-xs font-semibold text-gray-500 dark:text-zinc-400">
+                          ·{' '}
+                          {loadingOfficialComm
+                            ? 'Verificando...'
+                            : commTablesPendingCount > 0
+                              ? `${commTablesPendingCount} tabela(s) comm_* pendente(s) no Supabase`
+                              : unlockedOfficialShops.length > 0
+                                ? `${unlockedOfficialShops.length} ${
+                                    unlockedOfficialShops.length === 1
+                                      ? 'estabelecimento habilitado'
+                                      : 'estabelecimentos habilitados'
+                                  }`
+                                : 'Nenhum estabelecimento habilitado'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-500 dark:text-zinc-400 mt-1">
+                        Autoriza organizações específicas a cadastrar canais, validar Phone Number ID
+                        e enviar templates pela API oficial da Meta na Central de Comunicação.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      aria-label="Selecionar estabelecimento para habilitar WhatsApp Oficial"
+                      value={selectedOfficialCommShopId}
+                      onChange={(e) => setSelectedOfficialCommShopId(e.target.value)}
+                      disabled={
+                        loadingOfficialComm ||
+                        commTablesPendingCount > 0 ||
+                        lockedOfficialShops.length === 0
+                      }
+                      className="min-h-[40px] max-w-[260px] bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-xs font-medium text-gray-900 dark:text-gray-100 outline-none focus:border-[#D4AF37] disabled:opacity-50"
+                    >
+                      <option value="">
+                        {commTablesPendingCount > 0
+                          ? 'Execute o SQL da Central no Supabase'
+                          : lockedOfficialShops.length === 0
+                            ? 'Todos estabelecimentos já habilitados'
+                            : 'Selecione um estabelecimento...'}
+                      </option>
+                      {lockedOfficialShops.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} (/b/{s.slug})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={
+                        !selectedOfficialObj ||
+                        commTablesPendingCount > 0 ||
+                        togglingOfficialCommShopId !== null
+                      }
+                      onClick={() => {
+                        if (!selectedOfficialObj) return;
+                        void handleToggleShopOfficialComm(
+                          selectedOfficialObj.id,
+                          selectedOfficialObj.name,
+                          false
+                        );
+                      }}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-black dark:bg-[#D4AF37] text-white dark:text-black text-xs font-bold hover:opacity-90 disabled:opacity-40 transition-opacity whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {togglingOfficialCommShopId &&
+                      togglingOfficialCommShopId === selectedOfficialCommShopId
+                        ? 'Habilitando...'
+                        : 'Habilitar'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-gray-100 dark:border-zinc-800/80">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-400 dark:text-zinc-500">
+                      Habilitados na API Oficial:
+                    </span>
+                    {unlockedOfficialShops.length === 0 ? (
+                      <span className="text-xs text-gray-500 dark:text-zinc-400">
+                        Nenhum estabelecimento habilitado ainda.
+                      </span>
+                    ) : (
+                      unlockedOfficialShops.map((s) => (
+                        <span
+                          key={s.id}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs font-semibold text-emerald-800 dark:text-emerald-300"
+                        >
+                          <span>{s.name}</span>
+                          <button
+                            type="button"
+                            disabled={togglingOfficialCommShopId === s.id}
+                            onClick={() => void handleToggleShopOfficialComm(s.id, s.name, true)}
+                            aria-label={`Desativar WhatsApp Oficial de ${s.name}`}
+                            title={`Desativar módulo oficial de ${s.name}`}
+                            className="p-0.5 rounded hover:bg-emerald-200/70 dark:hover:bg-emerald-900/80 transition-colors disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  {commTablesPendingCount > 0 && (
+                    <button
+                      type="button"
+                      disabled={copyingCommSql}
+                      onClick={() => void handleCopyCommMigrationSql()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 shrink-0"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>
+                        {copyingCommSql ? 'Copiando...' : 'Copiar SQL da Central de Comunicação'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Master Revenue Dashboard Filters */}
           <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200 dark:border-zinc-800 p-4 sm:p-5 space-y-4">
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
@@ -2090,6 +2360,15 @@ export default function MasterAdmin() {
             >
               <Copy className="w-4 h-4" />
               {copyingSql ? 'Copiando...' : 'Copiar SQL de Migração'}
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyCommMigrationSql}
+              disabled={copyingCommSql}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold border border-gray-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-gray-800 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+            >
+              <Copy className="w-4 h-4" />
+              {copyingCommSql ? 'Copiando...' : 'Copiar SQL Central de Comunicação'}
             </button>
             <button
               type="button"

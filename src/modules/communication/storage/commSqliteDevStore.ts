@@ -13,12 +13,10 @@ import {
   type CommSuppression
 } from '../types.js';
 
+import { isStrictStagingOrProductionRuntime } from '../../../config/envConfig.js';
+
 export function isProductionOrVercelRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (
-    env.NODE_ENV === 'production' ||
-    env.VERCEL === '1' ||
-    Boolean(env.VERCEL_ENV)
-  );
+  return isStrictStagingOrProductionRuntime(env);
 }
 
 let sqliteDb: any = null;
@@ -44,7 +42,7 @@ function getLocalDevDb(customDbPath?: string): any {
     throw new CommDomainError(
       503,
       'COMM_SUPABASE_REQUIRED_IN_PRODUCTION',
-      'Em produção/Vercel a Central de Comunicação exige exclusivamente Supabase (SQLite local é permitido apenas em desenvolvimento/testes).'
+      'Em staging/produção/Vercel a Central de Comunicação exige exclusivamente Supabase (SQLite local é permitido apenas quando ativado explicitamente em ambiente local).'
     );
   }
 
@@ -141,6 +139,11 @@ function getLocalDevDb(customDbPath?: string): any {
     ON comm_channels (meta_phone_number_id)
     WHERE meta_phone_number_id IS NOT NULL
       AND meta_phone_number_id <> '';
+
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_comm_channels_external_instance_id
+    ON comm_channels (external_instance_id)
+    WHERE external_instance_id IS NOT NULL
+      AND external_instance_id <> '';
 
     CREATE TABLE IF NOT EXISTS comm_contacts (
       id TEXT PRIMARY KEY,
@@ -479,6 +482,14 @@ export const commSqliteDevStore = {
       .prepare(`SELECT * FROM comm_settings WHERE organization_id = ? LIMIT 1`)
       .get(organizationId);
     return row ? mapSettings(row) : null;
+  },
+
+  listAllSettings(): CommSettings[] {
+    const db = getLocalDevDb();
+    const rows = db
+      .prepare(`SELECT * FROM comm_settings ORDER BY updated_at DESC`)
+      .all();
+    return rows.map(mapSettings);
   },
 
   upsertSettings(record: CommSettings): CommSettings {

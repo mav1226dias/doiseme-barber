@@ -79,9 +79,19 @@ const ERROR_DICTIONARY: Record<string, string> = {
   META_OUTSIDE_24H_WINDOW:
     'Envio de texto livre bloqueado pela regra da janela de 24 horas da Meta. Envie um template aprovado ou aguarde nova mensagem do cliente.',
   CONTACT_CONSENT_REQUIRED:
-    'Envio de template bloqueado: fora da janela de 24h (ou em templates de marketing) é obrigatório que o contato tenha consentimento (opt-in) registrado.',
+    'Envio de template bloqueado: é obrigatório que o contato possua consentimento (opt-in) explícito registrado com origem e data.',
   CHANNEL_META_PHONE_ID_CONFLICT:
-    'Este Phone Number ID da Meta já está vinculado a outro canal.'
+    'Este Phone Number ID da Meta já está vinculado a outro canal.',
+  META_NUMBER_NOT_READY:
+    'O número foi localizado na Meta, mas ainda não está em estado CONNECTED/verificado para envio.',
+  META_TEMPLATE_NOT_APPROVED:
+    'O template e idioma informados não foram encontrados com status APPROVED nesta conta WABA.',
+  META_TEMPLATE_CATEGORY_MISMATCH:
+    'A categoria informada na requisição diverge da categoria real aprovada pela Meta para este template.',
+  META_TEMPLATE_PARAMETERS_MISMATCH:
+    'Os parâmetros enviados não correspondem à quantidade ou nomes exigidos pelo template aprovado.',
+  META_TEMPLATE_UNSUPPORTED_COMPONENTS:
+    'Este template exige parâmetros dinâmicos de cabeçalho ou botão ainda não suportados no envio manual simplificado.'
 };
 
 export function formatUserFriendlyCommError(code: string, fallbackMessage?: string): UserFriendlyError {

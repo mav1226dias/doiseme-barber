@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Copy,
   FileText,
   Info,
   KeyRound,
@@ -17,6 +18,7 @@ import {
   Webhook,
   XCircle
 } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   canCreateOfficialMetaChannel,
   formatDateTimePtBr,
@@ -58,6 +60,7 @@ interface MetaOfficialConnectionTabProps {
   ) => Promise<boolean>;
   onRequestDisconnect: (channel: CommChannelPublicView) => void;
   onRequestDelete: (channel: CommChannelPublicView) => void;
+  onToggleOfficialAccess?: (enabled: boolean) => Promise<void>;
 }
 
 function makeDraftKey(prefix: string, channelId: string): string {
@@ -84,7 +87,8 @@ export default function MetaOfficialConnectionTab({
   onSendManualText,
   onSendManualTemplate,
   onRequestDisconnect,
-  onRequestDelete
+  onRequestDelete,
+  onToggleOfficialAccess
 }: MetaOfficialConnectionTabProps) {
   const [displayName, setDisplayName] = useState('');
   const [phone, setPhone] = useState('');
@@ -367,7 +371,7 @@ export default function MetaOfficialConnectionTab({
             </div>
             <p className="text-xs text-gray-600 dark:text-zinc-400 leading-relaxed">
               {catalog?.infrastructureAndOperationalCostsNotice ||
-                'Integração oficial via WhatsApp Cloud API sem cobrança ativa da plataforma nem tabela de tarifas Meta nesta etapa.'}
+                'A cobrança das conversas/templates da WhatsApp Cloud API ocorre diretamente na conta Meta Business do cliente, de forma independente da assinatura da plataforma.'}
             </p>
           </div>
 
@@ -413,6 +417,25 @@ export default function MetaOfficialConnectionTab({
                 {providerInfo?.adapterConfigured ? 'Configuradas' : 'Configuração pendente'}
               </strong>
             </span>
+            {permissions.canManageOfficialModuleAccess && onToggleOfficialAccess && (
+              <button
+                type="button"
+                disabled={busyActionKey === 'official_access'}
+                onClick={() => void onToggleOfficialAccess(!settings.official_module_enabled)}
+                className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50"
+              >
+                {busyActionKey === 'official_access' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {settings.official_module_enabled
+                    ? 'Desativar módulo oficial nesta empresa'
+                    : 'Habilitar módulo oficial nesta empresa (Master)'}
+                </span>
+              </button>
+            )}
           </div>
 
           {!settings.official_module_enabled && (
@@ -422,7 +445,7 @@ export default function MetaOfficialConnectionTab({
                 <p className="font-semibold">Módulo oficial não habilitado para esta organização</p>
                 <p className="leading-relaxed">
                   O cadastro e uso de canais da API oficial da Meta só são liberados quando o acesso
-                  oficial está ativo para a empresa no backend.
+                  oficial está ativo para a empresa no Painel Master.
                 </p>
               </div>
             </div>
@@ -446,35 +469,59 @@ export default function MetaOfficialConnectionTab({
 
           {/* Webhook & Onboarding Honesty Notice */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-950/60 p-3.5 flex items-start gap-2.5 text-gray-700 dark:text-zinc-300">
-              <Webhook className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
-              <div className="space-y-0.5">
-                <p className="font-semibold text-gray-900 dark:text-white">
-                  Endpoint oficial de Webhook da Meta
-                </p>
-                <p className="leading-relaxed">
-                  Configure no Meta Developers o Callback URL{' '}
-                  <span className="font-mono font-semibold text-gray-900 dark:text-white">
-                    /api/comm/webhooks/meta
-                  </span>{' '}
-                  assinando o campo <span className="font-mono">messages</span>. A verificação usa{' '}
-                  <span className="font-mono">META_WEBHOOK_VERIFY_TOKEN</span> e a assinatura{' '}
-                  <span className="font-mono">X-Hub-Signature-256</span> via{' '}
-                  <span className="font-mono">META_APP_SECRET</span>.
-                </p>
+            <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-950/60 p-3.5 flex items-start justify-between gap-2.5 text-gray-700 dark:text-zinc-300">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Webhook className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold text-gray-900 dark:text-white">
+                    Endpoint oficial de Webhook da Meta
+                  </p>
+                  <p className="leading-relaxed break-words">
+                    Configure no Meta Developers o Callback URL{' '}
+                    <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                      {typeof window !== 'undefined'
+                        ? `${window.location.origin}/api/comm/webhooks/meta`
+                        : '/api/comm/webhooks/meta'}
+                    </span>{' '}
+                    assinando o campo <span className="font-mono">messages</span>. A verificação usa{' '}
+                    <span className="font-mono">META_WEBHOOK_VERIFY_TOKEN</span> e a assinatura{' '}
+                    <span className="font-mono">X-Hub-Signature-256</span> via{' '}
+                    <span className="font-mono">META_APP_SECRET</span>.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const url =
+                    typeof window !== 'undefined'
+                      ? `${window.location.origin}/api/comm/webhooks/meta`
+                      : '/api/comm/webhooks/meta';
+                  if (navigator.clipboard?.writeText) {
+                    void navigator.clipboard
+                      .writeText(url)
+                      .then(() => toast.success('URL do webhook Meta copiada.'))
+                      .catch(() => toast.error('Não foi possível copiar a URL.'));
+                  }
+                }}
+                title="Copiar Callback URL"
+                className="p-1.5 rounded-lg border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-gray-600 dark:text-zinc-300 hover:bg-gray-100 dark:hover:bg-zinc-800 shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
             </div>
 
             <div className="rounded-xl border border-gray-200 dark:border-zinc-800 bg-gray-50 dark:bg-zinc-950/60 p-3.5 flex items-start gap-2.5 text-gray-700 dark:text-zinc-300">
               <Info className="w-4 h-4 shrink-0 mt-0.5 text-gray-500 dark:text-zinc-400" />
               <div className="space-y-0.5">
                 <p className="font-semibold text-gray-900 dark:text-white">
-                  Configuração administrativa ativa (OAuth / Embedded Signup pendente)
+                  Configuração administrativa via credenciais oficiais
                 </p>
                 <p className="leading-relaxed">
-                  Nesta etapa a conexão usa credenciais administrativas da WhatsApp Cloud API (Phone
-                  Number ID, WABA ID e System User Access Token criptografado em AES-256-GCM). O
-                  fluxo automatizado de Embedded Signup / OAuth Meta segue planejado para etapa futura.
+                  A conexão utiliza as credenciais oficiais da WhatsApp Cloud API (Phone Number ID,
+                  WABA ID e System User Access Token armazenado criptografado em AES-256-GCM no
+                  servidor). O onboarding automatizado via Embedded Signup / OAuth Meta é opcional e
+                  não é necessário para operar.
                 </p>
               </div>
             </div>
@@ -585,7 +632,7 @@ export default function MetaOfficialConnectionTab({
                   htmlFor="meta-access-token"
                   className="block text-xs font-semibold text-gray-700 dark:text-zinc-300"
                 >
-                  System User Access Token da Meta (opcional se já configurado no servidor)
+                  System User Access Token da Meta (dedicado ao canal — obrigatório para conectar)
                 </label>
                 <input
                   id="meta-access-token"
@@ -722,7 +769,7 @@ export default function MetaOfficialConnectionTab({
                         <span>
                           Token no canal:{' '}
                           <strong className="font-medium text-gray-700 dark:text-zinc-200">
-                            {channel.has_credentials ? 'Salvo (criptografado)' : 'Usar variável do servidor'}
+                            {channel.has_credentials ? 'Salvo (criptografado)' : 'Não configurado'}
                           </strong>
                         </span>
                         {channel.meta_phone_number_id && (
@@ -1000,8 +1047,8 @@ export default function MetaOfficialConnectionTab({
                               <span>Envio individual de template aprovado</span>
                             </div>
                             <p className="text-[11px] text-gray-500 dark:text-zinc-400 leading-relaxed">
-                              Respeita lista de supressão e exige opt-in registrado fora da janela de
-                              24h ou para templates de marketing.
+                              Validado contra os templates APPROVED da WABA, respeita supressão/opt-out
+                              e exige opt-in explícito registrado do contato.
                             </p>
                           </div>
 

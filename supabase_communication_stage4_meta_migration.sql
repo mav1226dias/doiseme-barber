@@ -19,9 +19,17 @@ ON comm_messages (organization_id, external_message_id)
 WHERE external_message_id IS NOT NULL
   AND external_message_id <> '';
 
+-- 3. Unicidade global de external_instance_id (Evolution API) para garantir isolamento
+--    mesmo em bancos que executaram a versão anterior de supabase_communication_migration.sql.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_comm_channels_external_instance_id
+ON comm_channels (external_instance_id)
+WHERE external_instance_id IS NOT NULL
+  AND external_instance_id <> '';
+
 -- =============================================================================
--- ROLLBACK SEGURO (somente se desejar remover estes índices da Etapa 4):
+-- ROLLBACK SEGURO (somente se desejar remover estes índices):
 --
+-- DROP INDEX IF EXISTS uq_comm_channels_external_instance_id;
 -- DROP INDEX IF EXISTS idx_comm_messages_org_external_id;
 -- DROP INDEX IF EXISTS uq_comm_channels_meta_phone_number_id;
 -- =============================================================================

@@ -224,6 +224,157 @@ export interface SendManualTextResponse {
   };
 }
 
+export type CommSourceProduct = 'appointments' | 'delivery' | 'store' | 'manual' | 'inbound';
+export type CommOptInStatus = 'unknown' | 'opted_in' | 'opted_out';
+export type CommControlState = 'BOT_ACTIVE' | 'HUMAN_ACTIVE' | 'CLOSED';
+export type CommMessageDirection = 'inbound' | 'outbound';
+export type CommMessageStatus =
+  | 'received'
+  | 'queued'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'blocked';
+
+export interface CommContact {
+  id: string;
+  organization_id: string;
+  phone_e164: string;
+  name: string;
+  email: string | null;
+  client_id: string | null;
+  source_product: CommSourceProduct;
+  opt_in_status: CommOptInStatus;
+  consent_source: string | null;
+  consent_at: string | null;
+  opted_out_at: string | null;
+  opt_out_reason: string | null;
+  suppressed: boolean;
+  suppressed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommSuppression {
+  id: string;
+  organization_id: string;
+  phone_e164: string;
+  reason: string;
+  source: string;
+  created_by_user_id: string | null;
+  created_at: string;
+}
+
+export interface CommConversation {
+  id: string;
+  organization_id: string;
+  channel_id: string;
+  contact_id: string;
+  control_state: CommControlState;
+  assigned_user_id: string | null;
+  human_paused_until: string | null;
+  takeover_reason: string | null;
+  source_product: CommSourceProduct;
+  last_inbound_at: string | null;
+  last_outbound_at: string | null;
+  last_message_at: string | null;
+  unread_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommMessage {
+  id: string;
+  organization_id: string;
+  conversation_id: string;
+  channel_id: string;
+  contact_id: string;
+  provider: CommProvider;
+  external_message_id: string | null;
+  direction: CommMessageDirection;
+  message_type: string;
+  body: string;
+  template_name: string | null;
+  template_category: string | null;
+  status: CommMessageStatus;
+  error_code: string | null;
+  error_message: string | null;
+  actor_type: 'contact' | 'human' | 'automation' | 'system';
+  actor_user_id: string | null;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommEvent {
+  id: string;
+  organization_id: string;
+  event_key: string;
+  direction: 'inbound' | 'outbound' | 'internal';
+  source: string;
+  provider: CommProvider | null;
+  event_type: string;
+  status: 'pending' | 'processing' | 'processed' | 'failed' | 'cancelled';
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  processed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommAuditLog {
+  id: string;
+  organization_id: string;
+  actor_user_id: string | null;
+  actor_role: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  status: 'success' | 'denied' | 'failed';
+  details_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AutomationEligibility {
+  allowed: boolean;
+  reasonCode: string | null;
+  reasonMessage: string | null;
+}
+
+export interface UpdateCommSettingsPayload {
+  timezone?: string;
+  quiet_hours_enabled?: boolean;
+  quiet_hours_start?: string;
+  quiet_hours_end?: string;
+  max_automated_messages_per_contact_per_day?: number;
+  human_takeover_default_pause_minutes?: number;
+  allow_staff_takeover?: boolean;
+  auto_resume_bot_after_pause?: boolean;
+}
+
+export interface UpsertCommContactPayload {
+  phone: string;
+  name?: string;
+  email?: string | null;
+  source_product?: CommSourceProduct;
+}
+
+export interface MasterOfficialAccessOrgItem {
+  organization_id: string;
+  official_module_enabled: boolean;
+  official_module_status: CommOfficialModuleStatus;
+  official_module_updated_by: string | null;
+  official_module_updated_at: string | null;
+}
+
+export interface MasterOfficialAccessOverview {
+  organizations: MasterOfficialAccessOrgItem[];
+  encryptionKeyConfigured: boolean;
+  storage: StorageBackendStatus;
+}
+
 const SAFE_QR_DATA_URL_REGEX = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
 
 /**
@@ -291,11 +442,13 @@ export function extractCommApiError(err: unknown, fallbackMessage: string): Comm
     const message =
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
-        : typeof nestedResult?.userMessage === 'string' && nestedResult.userMessage.trim()
-          ? nestedResult.userMessage.trim()
-          : status === 0
-            ? 'Não foi possível comunicar com o servidor. Verifique sua conexão e tente novamente.'
-            : fallbackMessage;
+        : typeof data?.userMessage === 'string' && data.userMessage.trim()
+          ? data.userMessage.trim()
+          : typeof nestedResult?.userMessage === 'string' && nestedResult.userMessage.trim()
+            ? nestedResult.userMessage.trim()
+            : status === 0
+              ? 'Não foi possível comunicar com o servidor. Verifique sua conexão e tente novamente.'
+              : fallbackMessage;
     const code =
       typeof data?.code === 'string' && data.code.trim()
         ? data.code.trim()
@@ -318,10 +471,56 @@ export function extractCommApiError(err: unknown, fallbackMessage: string): Comm
   }
 
   if (err instanceof Error && err.message.trim()) {
-    return { status: 0, code: 'CLIENT_ERROR', message: err.message.trim() };
+    const customCode =
+      'code' in err && typeof (err as { code?: unknown }).code === 'string' && (err as { code: string }).code.trim()
+        ? (err as { code: string }).code.trim()
+        : 'CLIENT_ERROR';
+    const customStatus =
+      'status' in err && typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 0;
+    return { status: customStatus, code: customCode, message: err.message.trim() };
   }
 
   return { status: 0, code: 'COMM_UNKNOWN_ERROR', message: fallbackMessage };
+}
+
+/**
+ * Type guard validating that an API response actually matches CommunicationOverview
+ * (preventing runtime crashes if a proxy, stale server, or HTML fallback returns HTTP 200).
+ */
+export function isValidCommunicationOverview(data: unknown): data is CommunicationOverview {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return false;
+  }
+  const candidate = data as Record<string, unknown>;
+  if (typeof candidate.organizationId !== 'string') return false;
+  if (!Array.isArray(candidate.providers)) return false;
+  if (!Array.isArray(candidate.channels)) return false;
+  if (!candidate.permissions || typeof candidate.permissions !== 'object' || Array.isArray(candidate.permissions)) {
+    return false;
+  }
+  if (!candidate.settings || typeof candidate.settings !== 'object' || Array.isArray(candidate.settings)) {
+    return false;
+  }
+  if (!candidate.storage || typeof candidate.storage !== 'object' || Array.isArray(candidate.storage)) {
+    return false;
+  }
+  const storage = candidate.storage as Record<string, unknown>;
+  if (!Array.isArray(storage.tables)) return false;
+  return true;
+}
+
+export function assertValidCommunicationOverview(data: unknown): CommunicationOverview {
+  if (!isValidCommunicationOverview(data)) {
+    const err = new Error(
+      'Resposta inesperada recebida do servidor ao carregar a Central de Comunicação. Atualize a página ou tente novamente.'
+    ) as Error & { code: string; status: number };
+    err.code = 'COMM_INVALID_OVERVIEW_RESPONSE';
+    err.status = 502;
+    throw err;
+  }
+  return data;
 }
 
 /**
@@ -374,9 +573,13 @@ export function resolveProviderTabSummary(params: {
   storage?: StorageBackendStatus | null;
 }): ProviderTabUiSummary {
   const { provider, providerInfo, channels, storage } = params;
-  const providerChannels = channels.filter((ch) => ch.provider === provider);
-  const missingRequirements = providerInfo?.missingRequirements || [];
-  const pendingTables = (storage?.tables || []).filter((t) => !t.ready);
+  const safeChannels = Array.isArray(channels) ? channels : [];
+  const providerChannels = safeChannels.filter((ch) => ch.provider === provider);
+  const missingRequirements = Array.isArray(providerInfo?.missingRequirements)
+    ? providerInfo.missingRequirements
+    : [];
+  const storageTables = Array.isArray(storage?.tables) ? storage.tables : [];
+  const pendingTables = storageTables.filter((t) => !t.ready);
   const hasStoragePending = pendingTables.length > 0;
 
   if (providerChannels.some((ch) => ch.status === 'connected')) {
@@ -514,8 +717,8 @@ export function getProviderShortLabel(provider: CommProvider): string {
  */
 export const communicationApi = {
   async fetchOverview(): Promise<CommunicationOverview> {
-    const { data } = await api.get<CommunicationOverview>('/comm/overview');
-    return data;
+    const { data } = await api.get<unknown>('/comm/overview');
+    return assertValidCommunicationOverview(data);
   },
 
   async fetchShopName(): Promise<string> {
@@ -611,6 +814,159 @@ export const communicationApi = {
     const { data } = await api.post<SendManualTextResponse>(
       `/comm/channels/${encodeURIComponent(channelId)}/send-template`,
       payload
+    );
+    return data;
+  },
+
+  async updateSettings(payload: UpdateCommSettingsPayload): Promise<CommSettings> {
+    const { data } = await api.put<{ settings: CommSettings }>('/comm/settings', payload);
+    return data.settings;
+  },
+
+  async listContacts(limit = 150): Promise<CommContact[]> {
+    const { data } = await api.get<{ contacts: CommContact[] }>('/comm/contacts', {
+      params: { limit }
+    });
+    return Array.isArray(data?.contacts) ? data.contacts : [];
+  },
+
+  async upsertContact(payload: UpsertCommContactPayload): Promise<CommContact> {
+    const { data } = await api.post<{ contact: CommContact }>('/comm/contacts', payload);
+    return data.contact;
+  },
+
+  async recordConsent(
+    contactId: string,
+    payload: { consent_source: string; remove_suppression?: boolean }
+  ): Promise<CommContact> {
+    const { data } = await api.post<{ contact: CommContact }>(
+      `/comm/contacts/${encodeURIComponent(contactId)}/consent`,
+      payload
+    );
+    return data.contact;
+  },
+
+  async recordContactOptOut(
+    contactId: string,
+    payload: { reason?: string; source?: string }
+  ): Promise<{ contact: CommContact | null; suppression: CommSuppression }> {
+    const { data } = await api.post<{ contact: CommContact | null; suppression: CommSuppression }>(
+      `/comm/contacts/${encodeURIComponent(contactId)}/opt-out`,
+      payload
+    );
+    return data;
+  },
+
+  async listSuppressions(limit = 200): Promise<CommSuppression[]> {
+    const { data } = await api.get<{ suppressions: CommSuppression[] }>('/comm/suppressions', {
+      params: { limit }
+    });
+    return Array.isArray(data?.suppressions) ? data.suppressions : [];
+  },
+
+  async addSuppression(payload: {
+    phone: string;
+    reason?: string;
+    source?: string;
+  }): Promise<{ contact: CommContact | null; suppression: CommSuppression }> {
+    const { data } = await api.post<{ contact: CommContact | null; suppression: CommSuppression }>(
+      '/comm/suppressions',
+      payload
+    );
+    return data;
+  },
+
+  async removeSuppression(phone: string): Promise<boolean> {
+    const { data } = await api.delete<{ removed: boolean }>(
+      `/comm/suppressions/${encodeURIComponent(phone)}`
+    );
+    return Boolean(data?.removed);
+  },
+
+  async listConversations(limit = 100): Promise<CommConversation[]> {
+    const { data } = await api.get<{ conversations: CommConversation[] }>('/comm/conversations', {
+      params: { limit }
+    });
+    return Array.isArray(data?.conversations) ? data.conversations : [];
+  },
+
+  async listMessages(conversationId: string, limit = 150): Promise<CommMessage[]> {
+    const { data } = await api.get<{ messages: CommMessage[] }>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/messages`,
+      { params: { limit } }
+    );
+    return Array.isArray(data?.messages) ? data.messages : [];
+  },
+
+  async takeOverConversation(
+    conversationId: string,
+    payload: { pause_minutes?: number; reason?: string }
+  ): Promise<CommConversation> {
+    const { data } = await api.post<{ conversation: CommConversation }>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/takeover`,
+      payload
+    );
+    return data.conversation;
+  },
+
+  async releaseConversation(conversationId: string): Promise<CommConversation> {
+    const { data } = await api.post<{ conversation: CommConversation }>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/release`,
+      {}
+    );
+    return data.conversation;
+  },
+
+  async closeConversation(conversationId: string): Promise<CommConversation> {
+    const { data } = await api.post<{ conversation: CommConversation }>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/close`,
+      {}
+    );
+    return data.conversation;
+  },
+
+  async checkAutomationEligibility(conversationId: string): Promise<AutomationEligibility> {
+    const { data } = await api.get<AutomationEligibility>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/automation-eligibility`
+    );
+    return data;
+  },
+
+  async listEvents(limit = 80): Promise<CommEvent[]> {
+    const { data } = await api.get<{ events: CommEvent[] }>('/comm/events', {
+      params: { limit }
+    });
+    return Array.isArray(data?.events) ? data.events : [];
+  },
+
+  async listAuditLogs(limit = 80): Promise<CommAuditLog[]> {
+    const { data } = await api.get<{ logs: CommAuditLog[] }>('/comm/audit-logs', {
+      params: { limit }
+    });
+    return Array.isArray(data?.logs) ? data.logs : [];
+  },
+
+  async setOfficialModuleAccess(
+    organizationId: string,
+    payload: { enabled: boolean; status?: CommOfficialModuleStatus }
+  ): Promise<CommSettings> {
+    const { data } = await api.patch<{ settings: CommSettings }>(
+      `/admin/master/comm/organizations/${encodeURIComponent(organizationId)}/official-access`,
+      payload
+    );
+    return data.settings;
+  },
+
+  async listMasterOfficialAccess(): Promise<MasterOfficialAccessOverview> {
+    const { data } = await api.get<MasterOfficialAccessOverview>(
+      '/admin/master/comm/official-access'
+    );
+    return data;
+  },
+
+  async getMasterCommMigrationSql(): Promise<{ files: string[]; sql: string }> {
+    const { data } = await api.get<{ files: string[]; sql: string }>(
+      '/admin/master/comm/migration-sql'
     );
     return data;
   }

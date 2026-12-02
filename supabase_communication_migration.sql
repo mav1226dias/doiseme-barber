@@ -70,6 +70,12 @@ ON comm_channels (organization_id, phone_e164, provider)
 WHERE phone_e164 IS NOT NULL
   AND phone_e164 <> '';
 
+-- Unicidade global de external_instance_id (Evolution API) para isolamento entre organizações
+CREATE UNIQUE INDEX IF NOT EXISTS uq_comm_channels_external_instance_id
+ON comm_channels (external_instance_id)
+WHERE external_instance_id IS NOT NULL
+  AND external_instance_id <> '';
+
 -- 3. Contatos Unificados + Consentimento e Opt-out
 CREATE TABLE IF NOT EXISTS comm_contacts (
   id TEXT PRIMARY KEY,

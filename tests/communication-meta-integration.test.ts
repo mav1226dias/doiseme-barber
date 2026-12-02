@@ -49,7 +49,8 @@ const SAVED_ENV_KEYS = [
   'META_APP_SECRET',
   'META_WEBHOOK_VERIFY_TOKEN',
   'META_GRAPH_API_VERSION',
-  'META_SYSTEM_USER_ACCESS_TOKEN'
+  'META_SYSTEM_USER_ACCESS_TOKEN',
+  'META_SYSTEM_USER_ALLOWED_ORG_IDS'
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -87,6 +88,7 @@ describe('Communication Hub — Stage 4 Official Meta WhatsApp Cloud API Integra
     process.env.META_WEBHOOK_VERIFY_TOKEN = 'meta-verify-token-secret-12345';
     process.env.META_GRAPH_API_VERSION = DEFAULT_META_GRAPH_API_VERSION;
     delete process.env.META_SYSTEM_USER_ACCESS_TOKEN;
+    delete process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS;
 
     setMetaCloudAdapterFetchForTests(null);
     commSqliteDevStore.resetForTests(':memory:');
@@ -898,5 +900,691 @@ describe('Communication Hub — Stage 4 Official Meta WhatsApp Cloud API Integra
         err.code === 'CONTACT_OPTED_OUT'
     );
     assert.equal(templateSendCalls, 1);
+  });
+
+  it('8. blocks cross-tenant fallback to global META_SYSTEM_USER_ACCESS_TOKEN unless org is explicitly allowlisted', async () => {
+    await communicationService.setOfficialModuleAccess(masterActor, betaAdmin.organizationId, {
+      enabled: true,
+      status: 'enabled'
+    });
+
+    process.env.META_SYSTEM_USER_ACCESS_TOKEN = 'EAA_GLOBAL_PLATFORM_SECRET_TOKEN_999999999';
+    delete process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS;
+
+    const betaCh = await communicationService.createChannel(betaAdmin, {
+      provider: 'meta_cloud',
+      display_name: 'Beta Sem Token Proprio',
+      meta_phone_number_id: '104444444444444',
+      meta_waba_id: '204444444444444'
+    });
+
+    let fetchCalled = 0;
+    setMetaCloudAdapterFetchForTests(async () => {
+      fetchCalled += 1;
+      return makeJsonResponse({ id: '104444444444444', status: 'CONNECTED' });
+    });
+
+    // Without allowlist, global token MUST NOT be used
+    const blockedNoAllowlist = await communicationService.checkChannelStatus(betaAdmin, betaCh.id);
+    assert.equal(blockedNoAllowlist.result.ok, false);
+    assert.equal(blockedNoAllowlist.result.code, 'META_NOT_CONFIGURED');
+    assert.equal(fetchCalled, 0);
+
+    // Wildcard '*' MUST NEVER unlock global token
+    process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS = '*';
+    const blockedWildcard = await communicationService.listMetaApprovedTemplates(betaAdmin, betaCh.id);
+    assert.equal(blockedWildcard.ok, false);
+    assert.equal(blockedWildcard.code, 'META_NOT_CONFIGURED');
+    assert.equal(fetchCalled, 0);
+
+    // Allowlisting only org-alpha still blocks org-beta
+    process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS = 'org-alpha';
+    const blockedWrongOrg = await communicationService.checkChannelStatus(betaAdmin, betaCh.id);
+    assert.equal(blockedWrongOrg.result.ok, false);
+    assert.equal(blockedWrongOrg.result.code, 'META_NOT_CONFIGURED');
+    assert.equal(fetchCalled, 0);
+
+    // Explicitly allowlisting org-beta permits controlled fallback
+    process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS = 'org-alpha, org-beta';
+    setMetaCloudAdapterFetchForTests(async (input) => {
+      fetchCalled += 1;
+      const url = String(input);
+      return makeJsonResponse({
+        id: url.includes('204444444444444') ? '204444444444444' : '104444444444444',
+        display_phone_number: '+55 11 95555-6666',
+        status: 'CONNECTED'
+      });
+    });
+    const allowedRes = await communicationService.checkChannelStatus(betaAdmin, betaCh.id);
+    assert.equal(allowedRes.result.ok, true);
+    assert.equal(allowedRes.channel.status, 'connected');
+    assert.ok(fetchCalled >= 1);
+  });
+
+  it('9. never marks PENDING/DISCONNECTED/unverified/incomplete Meta responses as connected and resets status on credential rotation', async () => {
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'meta_cloud',
+      display_name: 'Meta Strict Status',
+      meta_phone_number_id: '103333333333333',
+      meta_waba_id: '203333333333333',
+      credentials_json: { accessToken: 'EAA_STRICT_STATUS_TOKEN_1234567890' }
+    });
+
+    // HTTP 200 with status PENDING -> disconnected (META_NUMBER_NOT_READY), NOT connected
+    setMetaCloudAdapterFetchForTests(async (input) =>
+      makeJsonResponse({
+        id: String(input).includes('203333333333333') ? '203333333333333' : '103333333333333',
+        display_phone_number: '+55 11 90000-1111',
+        status: 'PENDING'
+      })
+    );
+    const pendingRes = await communicationService.initiateChannelConnection(alphaAdmin, ch.id);
+    assert.equal(pendingRes.result.ok, false);
+    assert.equal(pendingRes.result.code, 'META_NUMBER_NOT_READY');
+    assert.equal(pendingRes.channel.status, 'disconnected');
+
+    // HTTP 200 with status DISCONNECTED -> disconnected (META_NUMBER_NOT_READY)
+    setMetaCloudAdapterFetchForTests(async (input) =>
+      makeJsonResponse({
+        id: String(input).includes('203333333333333') ? '203333333333333' : '103333333333333',
+        status: 'DISCONNECTED'
+      })
+    );
+    const discRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(discRes.result.ok, false);
+    assert.equal(discRes.result.code, 'META_NUMBER_NOT_READY');
+    assert.equal(discRes.channel.status, 'disconnected');
+
+    // HTTP 200 with CONNECTED but code_verification_status NOT_VERIFIED -> disconnected
+    setMetaCloudAdapterFetchForTests(async (input) =>
+      makeJsonResponse({
+        id: String(input).includes('203333333333333') ? '203333333333333' : '103333333333333',
+        status: 'CONNECTED',
+        code_verification_status: 'NOT_VERIFIED'
+      })
+    );
+    const unverifiedRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(unverifiedRes.result.ok, false);
+    assert.equal(unverifiedRes.result.code, 'META_NUMBER_NOT_READY');
+    assert.equal(unverifiedRes.channel.status, 'disconnected');
+
+    // HTTP 200 with missing status or missing id -> error (META_INCOMPLETE_STATUS_RESPONSE)
+    setMetaCloudAdapterFetchForTests(async () => makeJsonResponse({ display_phone_number: '+55 11 90000-1111' }));
+    const noIdRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(noIdRes.result.ok, false);
+    assert.equal(noIdRes.result.code, 'META_INCOMPLETE_STATUS_RESPONSE');
+    assert.equal(noIdRes.channel.status, 'error');
+
+    setMetaCloudAdapterFetchForTests(async (input) =>
+      makeJsonResponse({
+        id: String(input).includes('203333333333333') ? '203333333333333' : '103333333333333'
+      })
+    );
+    const noStatusRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(noStatusRes.result.ok, false);
+    assert.equal(noStatusRes.result.code, 'META_INCOMPLETE_STATUS_RESPONSE');
+    assert.equal(noStatusRes.channel.status, 'error');
+
+    // Meta error 133010 (number not registered) -> disconnected
+    setMetaCloudAdapterFetchForTests(async () =>
+      makeJsonResponse({ error: { code: 133010, message: 'Account not registered' } }, 400)
+    );
+    const notRegRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(notRegRes.result.ok, false);
+    assert.equal(notRegRes.result.code, 'META_NUMBER_NOT_REGISTERED');
+    assert.equal(notRegRes.channel.status, 'disconnected');
+
+    // Meta error 131031 (account locked/restricted) -> suspended
+    setMetaCloudAdapterFetchForTests(async () =>
+      makeJsonResponse({ error: { code: 131031, message: 'Account has been locked' } }, 400)
+    );
+    const lockedRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(lockedRes.result.ok, false);
+    assert.equal(lockedRes.result.code, 'META_ACCOUNT_RESTRICTED');
+    assert.equal(lockedRes.channel.status, 'suspended');
+
+    // WABA review REJECTED -> suspended
+    setMetaCloudAdapterFetchForTests(async (input) => {
+      if (String(input).includes('203333333333333')) {
+        return makeJsonResponse({ id: '203333333333333', account_review_status: 'REJECTED' });
+      }
+      return makeJsonResponse({
+        id: '103333333333333',
+        status: 'CONNECTED',
+        code_verification_status: 'VERIFIED'
+      });
+    });
+    const wabaRejectedRes = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(wabaRejectedRes.result.ok, false);
+    assert.equal(wabaRejectedRes.result.code, 'META_ACCOUNT_RESTRICTED');
+    assert.equal(wabaRejectedRes.channel.status, 'suspended');
+
+    // Connect cleanly, then rotate token -> MUST reset status to 'disconnected' until re-validated
+    setMetaCloudAdapterFetchForTests(async (input) => {
+      if (String(input).includes('203333333333333')) {
+        return makeJsonResponse({ id: '203333333333333', account_review_status: 'APPROVED' });
+      }
+      return makeJsonResponse({
+        id: '103333333333333',
+        display_phone_number: '+55 11 90000-1111',
+        status: 'CONNECTED',
+        code_verification_status: 'VERIFIED'
+      });
+    });
+    const connected = await communicationService.initiateChannelConnection(alphaAdmin, ch.id);
+    assert.equal(connected.channel.status, 'connected');
+
+    const rotated = await communicationService.configureMetaChannelCredentials(alphaAdmin, ch.id, {
+      access_token: 'EAA_ROTATED_NEW_TOKEN_12345678901234'
+    });
+    assert.equal(rotated.status, 'disconnected');
+  });
+
+  it('10. validates approved templates strictly (status, language, category spoofing, positional/named params, explicit opt-in even inside 24h, concurrency, timeout)', async () => {
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'meta_cloud',
+      display_name: 'Meta Template Audit',
+      meta_waba_id: '206666666666666',
+      meta_phone_number_id: '106666666666666',
+      credentials_json: { accessToken: 'EAA_TEMPLATE_AUDIT_TOKEN_1234567890' }
+    });
+
+    let sendCalls = 0;
+    let lastBodySent: any = null;
+    let delayMs = 0;
+    let throwAbortOnSend = false;
+
+    setMetaCloudAdapterFetchForTests(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/206666666666666/message_templates')) {
+        return makeJsonResponse({
+          data: [
+            {
+              id: 'tpl-mkt',
+              name: 'oferta_vip',
+              status: 'APPROVED',
+              language: 'pt_BR',
+              category: 'MARKETING',
+              parameter_format: 'POSITIONAL',
+              components: [{ type: 'BODY', text: 'Oi {{1}}, oferta válida até {{2}}!' }]
+            },
+            {
+              id: 'tpl-named',
+              name: 'lembrete_nomeado',
+              status: 'APPROVED',
+              language: 'pt_BR',
+              category: 'UTILITY',
+              parameter_format: 'NAMED',
+              components: [{ type: 'BODY', text: 'Olá {{customer_name}}, pedido {{order_id}} pronto.' }]
+            },
+            {
+              id: 'tpl-header',
+              name: 'com_imagem',
+              status: 'APPROVED',
+              language: 'pt_BR',
+              category: 'UTILITY',
+              components: [
+                { type: 'HEADER', format: 'IMAGE' },
+                { type: 'BODY', text: 'Veja seu comprovante.' }
+              ]
+            },
+            {
+              id: 'tpl-pending',
+              name: 'nao_aprovado',
+              status: 'PENDING',
+              language: 'pt_BR',
+              category: 'UTILITY',
+              components: [{ type: 'BODY', text: 'Aguardando aprovação.' }]
+            }
+          ]
+        });
+      }
+      if (url.includes('/106666666666666/messages')) {
+        sendCalls += 1;
+        if (throwAbortOnSend) {
+          const e = new Error('timeout');
+          e.name = 'AbortError';
+          throw e;
+        }
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        lastBodySent = JSON.parse(String(init?.body || '{}'));
+        return makeJsonResponse({
+          messaging_product: 'whatsapp',
+          messages: [{ id: `wamid.TPL_AUDIT_${sendCalls}` }]
+        });
+      }
+      return makeJsonResponse({
+        id: url.includes('206666666666666') ? '206666666666666' : '106666666666666',
+        display_phone_number: '+55 11 97777-8888',
+        status: 'CONNECTED'
+      });
+    });
+
+    await communicationService.initiateChannelConnection(alphaAdmin, ch.id);
+
+    // 1) User initiates conversation (opens 24h window) WITHOUT explicit opt-in consent
+    const inbound = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: '206666666666666',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '106666666666666' },
+                messages: [
+                  {
+                    from: '5511955551111',
+                    id: 'wamid.INBOUND_NO_OPTIN',
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: 'text',
+                    text: { body: 'Olá, tudo bem?' }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    };
+    const signedInbound = signMetaBody(inbound, process.env.META_APP_SECRET!);
+    await communicationService.processMetaWebhook({
+      rawBody: signedInbound.rawBody,
+      signatureHeader: signedInbound.signature,
+      payload: inbound
+    });
+
+    // Even inside active 24h window, template MUST NOT infer consent from inbound message
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'lembrete_nomeado',
+          languageCode: 'pt_BR',
+          bodyParameters: ['customer_name=Ana', 'order_id=901']
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 409 &&
+        err.code === 'CONTACT_CONSENT_REQUIRED'
+    );
+
+    // Record explicit opt-in for contact
+    const contact = await commRepository.getContactByPhone(alphaAdmin.organizationId, '5511955551111');
+    assert.ok(contact);
+    await communicationService.recordConsent(alphaAdmin, contact!.id, {
+      consentSource: 'web_checkout_explicit_checkbox'
+    });
+
+    // 2) Unapproved/pending or wrong-language template MUST be rejected before calling Meta /messages
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'nao_aprovado',
+          languageCode: 'pt_BR'
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'META_TEMPLATE_NOT_APPROVED'
+    );
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'oferta_vip',
+          languageCode: 'en_US',
+          bodyParameters: ['Ana', 'amanhã']
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'META_TEMPLATE_NOT_APPROVED'
+    );
+
+    // 3) Client category spoofing (UTILITY sent for MARKETING template) MUST be rejected
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'oferta_vip',
+          languageCode: 'pt_BR',
+          templateCategory: 'UTILITY',
+          bodyParameters: ['Ana', 'hoje']
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'META_TEMPLATE_CATEGORY_MISMATCH'
+    );
+
+    // 4) Wrong parameter count & forbidden newline/5-spaces & unsupported HEADER component rejected
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'oferta_vip',
+          languageCode: 'pt_BR',
+          bodyParameters: ['SóUmParam']
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'META_TEMPLATE_PARAMETERS_MISMATCH'
+    );
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'oferta_vip',
+          languageCode: 'pt_BR',
+          bodyParameters: ['Ana\nQuebra', 'hoje']
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'INVALID_TEMPLATE_PARAMETERS'
+    );
+    await assert.rejects(
+      () =>
+        communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+          toPhone: '11955551111',
+          templateName: 'com_imagem',
+          languageCode: 'pt_BR'
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 400 &&
+        err.code === 'META_TEMPLATE_UNSUPPORTED_COMPONENTS'
+    );
+    assert.equal(sendCalls, 0);
+
+    // 5) NAMED parameter format emits parameter_name correctly + concurrent same-key protection
+    delayMs = 25;
+    const [t1, t2] = await Promise.all([
+      communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+        toPhone: '11955551111',
+        templateName: 'lembrete_nomeado',
+        languageCode: 'pt_BR',
+        bodyParameters: ['order_id=901', 'customer_name=Ana'],
+        idempotencyKey: 'tpl-concurrent-named-1'
+      }),
+      communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+        toPhone: '11955551111',
+        templateName: 'lembrete_nomeado',
+        languageCode: 'pt_BR',
+        bodyParameters: ['order_id=901', 'customer_name=Ana'],
+        idempotencyKey: 'tpl-concurrent-named-1'
+      })
+    ]);
+    assert.equal(sendCalls, 1);
+    assert.deepEqual([t1.result.code, t2.result.code].sort(), [
+      'MESSAGE_DISPATCH_IN_PROGRESS',
+      'META_TEMPLATE_SENT'
+    ]);
+    assert.deepEqual(lastBodySent?.template?.components, [
+      {
+        type: 'body',
+        parameters: [
+          { type: 'text', parameter_name: 'customer_name', text: 'Ana' },
+          { type: 'text', parameter_name: 'order_id', text: '901' }
+        ]
+      }
+    ]);
+
+    // 6) Template timeout uncertainty blocks retry under same idempotencyKey
+    delayMs = 0;
+    throwAbortOnSend = true;
+    const firstTimeout = await communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+      toPhone: '11955551111',
+      templateName: 'oferta_vip',
+      languageCode: 'pt_BR',
+      bodyParameters: ['Ana', 'sexta'],
+      idempotencyKey: 'tpl-timeout-key-1'
+    });
+    assert.equal(firstTimeout.result.ok, false);
+    assert.equal(firstTimeout.result.code, 'META_TIMEOUT');
+    assert.equal(sendCalls, 2);
+
+    const retryTimeout = await communicationService.sendManualTemplateMessage(alphaAdmin, ch.id, {
+      toPhone: '11955551111',
+      templateName: 'oferta_vip',
+      languageCode: 'pt_BR',
+      bodyParameters: ['Ana', 'sexta'],
+      idempotencyKey: 'tpl-timeout-key-1'
+    });
+    assert.equal(retryTimeout.result.ok, false);
+    assert.equal(retryTimeout.result.code, 'MESSAGE_TIMEOUT_UNCERTAIN');
+    assert.equal(sendCalls, 2);
+  });
+
+  it('11. hardens Meta webhook WABA binding, disabled module guard, monotonic timestamps, delivery failure audit, challenge sanitization, and retry recovery', async () => {
+    // Reject unsafe HTML/newline in hub.challenge
+    const unsafeChallenge = communicationService.verifyMetaWebhookHandshake({
+      mode: 'subscribe',
+      verifyToken: 'meta-verify-token-secret-12345',
+      challenge: '<script>alert(1)</script>'
+    });
+    assert.equal(unsafeChallenge.ok, false);
+    assert.equal(unsafeChallenge.statusCode, 403);
+
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'meta_cloud',
+      display_name: 'Meta Webhook Audit',
+      meta_waba_id: '202222222222222',
+      meta_phone_number_id: '102222222222222',
+      credentials_json: { accessToken: 'EAA_WH_AUDIT_TOKEN_12345678901234' }
+    });
+
+    setMetaCloudAdapterFetchForTests(async (input) => {
+      const url = String(input);
+      if (url.includes('/messages')) {
+        return makeJsonResponse({ messaging_product: 'whatsapp', messages: [{ id: 'wamid.OUT_FAIL_1' }] });
+      }
+      return makeJsonResponse({
+        id: url.includes('202222222222222') ? '202222222222222' : '102222222222222',
+        display_phone_number: '+55 11 91234-5678',
+        status: 'CONNECTED'
+      });
+    });
+    await communicationService.initiateChannelConnection(alphaAdmin, ch.id);
+
+    // 1) Unknown object ignored safely
+    const unknownObjPayload = { object: 'page', entry: [] };
+    const signedUnknownObj = signMetaBody(unknownObjPayload, process.env.META_APP_SECRET!);
+    const unknownObjRes = await communicationService.processMetaWebhook({
+      rawBody: signedUnknownObj.rawBody,
+      signatureHeader: signedUnknownObj.signature,
+      payload: unknownObjPayload
+    });
+    assert.equal(unknownObjRes.ignored, true);
+    assert.equal(unknownObjRes.processedCount, 0);
+
+    // 2) Missing or mismatched entry.id (WABA ID) rejected and audited
+    const missingWabaPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '102222222222222' },
+                messages: [
+                  {
+                    from: '5511988881111',
+                    id: 'wamid.MISSING_WABA',
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: 'text',
+                    text: { body: 'Sem WABA' }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    };
+    const signedMissingWaba = signMetaBody(missingWabaPayload, process.env.META_APP_SECRET!);
+    const missingWabaRes = await communicationService.processMetaWebhook({
+      rawBody: signedMissingWaba.rawBody,
+      signatureHeader: signedMissingWaba.signature,
+      payload: missingWabaPayload
+    });
+    assert.equal(missingWabaRes.processedCount, 0);
+    assert.equal(missingWabaRes.ignoredCount, 1);
+
+    const auditLogs = await communicationService.listAuditLogs(alphaAdmin, 50);
+    assert.ok(auditLogs.some((l) => l.action === 'comm.webhook.meta.waba_mismatch'));
+
+    // 3) Out-of-order older inbound message MUST NOT regress last_inbound_at or last_message_at
+    const nowSec = Math.floor(Date.now() / 1000);
+    const newerSec = nowSec - 10;
+    const olderSec = nowSec - 3600;
+
+    const makeInbound = (id: string, tsSec: number, body: string) => ({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: '202222222222222',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '102222222222222' },
+                messages: [{ from: '5511988882222', id, timestamp: String(tsSec), type: 'text', text: { body } }]
+              }
+            }
+          ]
+        }
+      ]
+    });
+
+    const newerPayload = makeInbound('wamid.IN_NEW', newerSec, 'Mensagem recente');
+    const signedNewer = signMetaBody(newerPayload, process.env.META_APP_SECRET!);
+    await communicationService.processMetaWebhook({
+      rawBody: signedNewer.rawBody,
+      signatureHeader: signedNewer.signature,
+      payload: newerPayload
+    });
+
+    const olderPayload = makeInbound('wamid.IN_OLD', olderSec, 'Mensagem antiga atrasada');
+    const signedOlder = signMetaBody(olderPayload, process.env.META_APP_SECRET!);
+    await communicationService.processMetaWebhook({
+      rawBody: signedOlder.rawBody,
+      signatureHeader: signedOlder.signature,
+      payload: olderPayload
+    });
+
+    const convs = await communicationService.listConversations(alphaAdmin, 10);
+    assert.equal(convs.length, 1);
+    const expectedNewerIso = new Date(newerSec * 1000).toISOString();
+    assert.equal(convs[0].last_inbound_at, expectedNewerIso);
+    assert.equal(convs[0].last_message_at, expectedNewerIso);
+
+    // 4) Outbound sent -> failed status updated & audited
+    const sentMsg = await communicationService.sendManualTextMessage(alphaAdmin, ch.id, {
+      toPhone: '11988882222',
+      body: 'Teste entrega com falha',
+      idempotencyKey: 'meta-delivery-fail-test-1'
+    });
+    assert.equal(sentMsg.message.external_message_id, 'wamid.OUT_FAIL_1');
+
+    const failStatusPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: '202222222222222',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '102222222222222' },
+                statuses: [
+                  {
+                    id: 'wamid.OUT_FAIL_1',
+                    status: 'failed',
+                    timestamp: String(nowSec + 5),
+                    recipient_id: '5511988882222',
+                    errors: [{ code: 131026, title: 'Message undeliverable' }]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    };
+    const signedFailStatus = signMetaBody(failStatusPayload, process.env.META_APP_SECRET!);
+    await communicationService.processMetaWebhook({
+      rawBody: signedFailStatus.rawBody,
+      signatureHeader: signedFailStatus.signature,
+      payload: failStatusPayload
+    });
+
+    const failedMsg = await commRepository.findMessageByExternalId(alphaAdmin.organizationId, 'wamid.OUT_FAIL_1');
+    assert.equal(failedMsg?.status, 'failed');
+    assert.equal(failedMsg?.error_code, 'META_131026');
+    const logsAfterFail = await communicationService.listAuditLogs(alphaAdmin, 50);
+    assert.ok(logsAfterFail.some((l) => l.action === 'comm.webhook.meta.delivery_failed'));
+
+    // 5) Retry recovery after transient persistence error marks event failed then processes cleanly on retry
+    const retryPayload = makeInbound('wamid.IN_RETRY', nowSec + 10, 'Mensagem com retry');
+    const signedRetry = signMetaBody(retryPayload, process.env.META_APP_SECRET!);
+    const origUpsertContact = commRepository.upsertContact;
+    let shouldFailOnce = true;
+    (commRepository as any).upsertContact = async (...args: any[]) => {
+      if (shouldFailOnce) {
+        shouldFailOnce = false;
+        throw new Error('Transient DB write failure');
+      }
+      return (origUpsertContact as any).apply(commRepository, args);
+    };
+    try {
+      await assert.rejects(() =>
+        communicationService.processMetaWebhook({
+          rawBody: signedRetry.rawBody,
+          signatureHeader: signedRetry.signature,
+          payload: retryPayload
+        })
+      );
+      const retrySuccess = await communicationService.processMetaWebhook({
+        rawBody: signedRetry.rawBody,
+        signatureHeader: signedRetry.signature,
+        payload: retryPayload
+      });
+      assert.equal(retrySuccess.processedCount, 1);
+      assert.equal(retrySuccess.duplicateCount, 0);
+
+      // Re-delivering again after processed is deduplicated
+      const retryDup = await communicationService.processMetaWebhook({
+        rawBody: signedRetry.rawBody,
+        signatureHeader: signedRetry.signature,
+        payload: retryPayload
+      });
+      assert.equal(retryDup.processedCount, 0);
+      assert.equal(retryDup.duplicateCount, 1);
+    } finally {
+      (commRepository as any).upsertContact = origUpsertContact;
+    }
+
+    // 6) Disabling official_module_enabled ignores subsequent webhooks cleanly
+    await communicationService.setOfficialModuleAccess(masterActor, alphaAdmin.organizationId, {
+      enabled: false,
+      status: 'suspended'
+    });
+    const suspendedPayload = makeInbound('wamid.IN_SUSPENDED', nowSec + 20, 'Org suspensa');
+    const signedSuspended = signMetaBody(suspendedPayload, process.env.META_APP_SECRET!);
+    const suspendedRes = await communicationService.processMetaWebhook({
+      rawBody: signedSuspended.rawBody,
+      signatureHeader: signedSuspended.signature,
+      payload: suspendedPayload
+    });
+    assert.equal(suspendedRes.processedCount, 0);
+    assert.equal(suspendedRes.ignoredCount, 1);
   });
 });

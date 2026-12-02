@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assertValidCommunicationOverview,
   canCreateOfficialMetaChannel,
   DEFAULT_QR_TTL_MS,
   extractCommApiError,
@@ -9,11 +10,13 @@ import {
   extractSafeQrDataUrl,
   extractWebhookNoticeFromResult,
   formatPhoneDisplay,
+  isValidCommunicationOverview,
   resolveChannelDisplayState,
   resolveProviderTabSummary,
   type CommChannelPublicView,
   type CommPermissions,
   type CommSettings,
+  type CommunicationOverview,
   type ProviderOverviewItem,
   type StorageBackendStatus
 } from '../src/lib/communicationHub.js';
@@ -391,5 +394,59 @@ describe('Communication Hub UI Helpers (Stage 2)', () => {
       metaEnabledProvider
     );
     assert.equal(suspended.state, 'suspended');
+  });
+
+  it('rejects malformed or HTML overview payloads before rendering CommunicationHub', () => {
+    const validOverview: CommunicationOverview = {
+      organizationId: 'org-1',
+      permissions: basePermissions,
+      settings: baseSettings,
+      encryptionKeyConfigured: true,
+      storage: readyStorage,
+      providers: [evoConfiguredProvider, metaDisabledProvider],
+      channels: [makeChannel()],
+      foundationNotice: 'OK'
+    };
+
+    assert.equal(isValidCommunicationOverview(validOverview), true);
+    assert.deepEqual(assertValidCommunicationOverview(validOverview), validOverview);
+
+    const invalidPayloads: unknown[] = [
+      null,
+      undefined,
+      '<!doctype html><html><body>SPA Fallback</body></html>',
+      {},
+      { organizationId: 'org-1', channels: [] }, // missing providers
+      {
+        organizationId: 'org-1',
+        permissions: basePermissions,
+        settings: baseSettings,
+        providers: [evoConfiguredProvider],
+        channels: [],
+        storage: { mode: 'supabase' } // missing storage.tables
+      }
+    ];
+
+    for (const payload of invalidPayloads) {
+      assert.equal(isValidCommunicationOverview(payload), false);
+      assert.throws(
+        () => assertValidCommunicationOverview(payload),
+        (err: unknown) => {
+          const parsed = extractCommApiError(err, 'Fallback');
+          assert.equal(parsed.code, 'COMM_INVALID_OVERVIEW_RESPONSE');
+          assert.equal(parsed.status, 502);
+          return true;
+        }
+      );
+    }
+
+    // resolveProviderTabSummary must also stay resilient if passed undefined arrays at runtime
+    const defensiveSummary = resolveProviderTabSummary({
+      provider: 'evolution',
+      providerInfo: null,
+      channels: undefined as unknown as CommChannelPublicView[],
+      storage: { mode: 'supabase', isProductionOrVercel: true, hasServiceRoleKey: true, tables: undefined as unknown as StorageBackendStatus['tables'] }
+    });
+    assert.equal(defensiveSummary.state, 'no_channel');
   });
 });

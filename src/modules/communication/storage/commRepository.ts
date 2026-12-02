@@ -1,4 +1,13 @@
-import { supabaseAdmin, hasServiceRoleKey } from '../../../db/supabaseAdmin.js';
+import {
+  supabaseAdmin,
+  isBackendSupabaseConfigured,
+  getBackendSupabaseStatus,
+  SupabaseConfigError
+} from '../../../db/supabaseAdmin.js';
+import {
+  isExplicitLocalDevMode,
+  isStrictStagingOrProductionRuntime
+} from '../../../config/envConfig.js';
 import {
   CommDomainError,
   type CommAuditLog,
@@ -38,6 +47,11 @@ function isTableMissing(error: any): boolean {
   );
 }
 
+function isSupabaseConfigMissing(error: any): boolean {
+  if (!error) return false;
+  return String(error.code || '') === 'SUPABASE_CONFIG_MISSING';
+}
+
 function isUniqueViolation(error: any): boolean {
   if (!error) return false;
   const code = String(error.code || '');
@@ -46,11 +60,7 @@ function isUniqueViolation(error: any): boolean {
 }
 
 function useForcedLocalDev(): boolean {
-  if (isProductionOrVercelRuntime()) return false;
-  return (
-    process.env.COMM_STORAGE_MODE === 'local_dev' ||
-    process.env.NODE_ENV === 'test'
-  );
+  return isExplicitLocalDevMode(process.env);
 }
 
 function handleSupabaseErrorOrDevFallback<T>(
@@ -58,18 +68,28 @@ function handleSupabaseErrorOrDevFallback<T>(
   error: any,
   devFallback: () => T
 ): T {
+  if (isSupabaseConfigMissing(error)) {
+    throw new CommDomainError(
+      503,
+      'SUPABASE_CONFIG_MISSING',
+      String(
+        error.message ||
+          'Configuração administrativa do Supabase ausente no backend (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).'
+      )
+    );
+  }
   if (isTableMissing(error)) {
-    if (isProductionOrVercelRuntime()) {
+    if (isStrictStagingOrProductionRuntime(process.env) || !useForcedLocalDev()) {
       throw new CommDomainError(
         503,
         'COMM_MIGRATION_REQUIRED',
-        `A tabela "${table}" ainda não existe no Supabase. Execute supabase_communication_migration.sql no SQL Editor antes de usar a Central de Comunicação em produção.`
+        `A tabela "${table}" ainda não existe no Supabase. Execute supabase_communication_migration.sql no SQL Editor antes de usar a Central de Comunicação.`
       );
     }
     if (!warnedDevFallback.has(table)) {
       warnedDevFallback.add(table);
       console.warn(
-        `[COMM_DEV_FALLBACK] Tabela "${table}" não encontrada no Supabase em ambiente local. Usando armazenamento de desenvolvimento local.`
+        `[COMM_DEV_FALLBACK] Tabela "${table}" não encontrada no Supabase em modo local explícito. Usando armazenamento de desenvolvimento local.`
       );
     }
     return devFallback();
@@ -86,36 +106,64 @@ export interface StorageBackendStatus {
 
 /**
  * Production storage layer for the Communication Hub.
- * - Production / Vercel: strictly Supabase (never relies on local/ephemeral SQLite).
- * - Local development / automated tests: Supabase when migrated, with local dev SQLite fallback only outside production/Vercel.
+ * - Staging / Production / Vercel: strictly Supabase (never uses local/ephemeral SQLite).
+ * - Local development: Supabase by default; local SQLite is active ONLY when COMM_STORAGE_MODE=local_dev
+ *   is explicitly enabled outside staging/production/Vercel.
  */
 export const commRepository = {
   async getStorageStatus(): Promise<StorageBackendStatus> {
-    const prod = isProductionOrVercelRuntime();
+    const strict = isProductionOrVercelRuntime();
+    const configured = isBackendSupabaseConfigured();
+
     if (useForcedLocalDev()) {
       return {
         mode: 'local_dev',
         isProductionOrVercel: false,
-        hasServiceRoleKey,
+        hasServiceRoleKey: configured,
         tables: COMM_TABLES.map((table) => ({ table, ready: true }))
+      };
+    }
+
+    if (!configured) {
+      const configErr = new SupabaseConfigError(getBackendSupabaseStatus());
+      return {
+        mode: 'supabase',
+        isProductionOrVercel: strict,
+        hasServiceRoleKey: false,
+        tables: COMM_TABLES.map((table) => ({
+          table,
+          ready: false,
+          error: `${configErr.code}: ${configErr.message}`
+        }))
       };
     }
 
     const tables: Array<{ table: string; ready: boolean; error?: string }> = [];
     for (const table of COMM_TABLES) {
       const { error } = await supabaseAdmin.from(table).select('*').limit(1);
+      let sanitizedError: string | undefined;
+      if (error) {
+        if (isSupabaseConfigMissing(error)) {
+          sanitizedError =
+            'SUPABASE_CONFIG_MISSING: Configuração administrativa do Supabase ausente no backend.';
+        } else if (isTableMissing(error)) {
+          sanitizedError =
+            'COMM_MIGRATION_REQUIRED: Tabela pendente de migração no Supabase.';
+        } else {
+          sanitizedError = `${String((error as any).code || 'DB_ERROR')}: Falha ao verificar disponibilidade da tabela.`;
+        }
+      }
       tables.push({
         table,
         ready: !error,
-        error: error ? `${error.code || 'ERR'}: ${error.message}` : undefined
+        error: sanitizedError
       });
     }
 
-    const allReady = tables.every((t) => t.ready);
     return {
-      mode: allReady || prod ? 'supabase' : 'local_dev',
-      isProductionOrVercel: prod,
-      hasServiceRoleKey,
+      mode: 'supabase',
+      isProductionOrVercel: strict,
+      hasServiceRoleKey: configured,
       tables
     };
   },
@@ -136,6 +184,23 @@ export const commRepository = {
       );
     }
     return (data as CommSettings) || null;
+  },
+
+  async listAllSettings(): Promise<CommSettings[]> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.listAllSettings();
+    }
+    const { data, error } = await supabaseAdmin
+      .from('comm_settings')
+      .select('*')
+      .order('updated_at', { ascending: false });
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_settings', error, () =>
+        commSqliteDevStore.listAllSettings()
+      );
+    }
+    return (data || []) as CommSettings[];
   },
 
   async upsertSettings(record: CommSettings): Promise<CommSettings> {

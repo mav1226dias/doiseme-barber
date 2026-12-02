@@ -1,20 +1,27 @@
 import crypto from 'crypto';
 import { CommDomainError } from '../types.js';
+import {
+  cleanEnvValue,
+  isStrictStagingOrProductionRuntime,
+  validateCommEncryptionKey
+} from '../../../config/envConfig.js';
 
 const ENCRYPTION_VERSION = 'v1';
-
-function isProductionRuntime(): boolean {
-  return (
-    process.env.NODE_ENV === 'production' ||
-    process.env.VERCEL === '1' ||
-    Boolean(process.env.VERCEL_ENV)
-  );
-}
 
 let devFallbackKey: Buffer | null = null;
 
 function resolveEncryptionKey(): Buffer {
-  const raw = String(process.env.COMM_ENCRYPTION_KEY || '').trim();
+  const validation = validateCommEncryptionKey(process.env);
+  if (!validation.valid) {
+    throw new CommDomainError(
+      503,
+      validation.code || 'COMM_ENCRYPTION_KEY_MISSING',
+      validation.message ||
+        'A variável de ambiente COMM_ENCRYPTION_KEY é obrigatória em staging/produção para proteger credenciais de canais.'
+    );
+  }
+
+  const raw = cleanEnvValue(process.env.COMM_ENCRYPTION_KEY);
   if (raw) {
     if (/^[0-9a-fA-F]{64}$/.test(raw)) {
       return Buffer.from(raw, 'hex');
@@ -22,11 +29,11 @@ function resolveEncryptionKey(): Buffer {
     return crypto.createHash('sha256').update(raw, 'utf8').digest();
   }
 
-  if (isProductionRuntime()) {
+  if (isStrictStagingOrProductionRuntime(process.env)) {
     throw new CommDomainError(
       503,
       'COMM_ENCRYPTION_KEY_MISSING',
-      'A variável de ambiente COMM_ENCRYPTION_KEY é obrigatória em produção para proteger credenciais de canais.'
+      'A variável de ambiente COMM_ENCRYPTION_KEY é obrigatória em staging/produção para proteger credenciais de canais.'
     );
   }
 
@@ -37,7 +44,8 @@ function resolveEncryptionKey(): Buffer {
 }
 
 export function isEncryptionKeyConfigured(): boolean {
-  return Boolean(String(process.env.COMM_ENCRYPTION_KEY || '').trim());
+  const validation = validateCommEncryptionKey(process.env);
+  return validation.valid && validation.configured;
 }
 
 export function encryptChannelSecret(plaintext: string): string {

@@ -59,6 +59,16 @@ interface ResolvedMetaCredentialsResult {
   userMessage?: string;
 }
 
+function getAllowedGlobalMetaTokenOrgIds(): Set<string> {
+  const raw = String(process.env.META_SYSTEM_USER_ALLOWED_ORG_IDS || '').trim();
+  if (!raw) return new Set();
+  const ids = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s !== '*');
+  return new Set(ids);
+}
+
 export function resolveMetaChannelCredentials(
   channel: CommChannelRecord
 ): ResolvedMetaCredentialsResult {
@@ -86,8 +96,11 @@ export function resolveMetaChannelCredentials(
     }
   }
 
+  // Multi-tenant isolation: global server token is NEVER used across arbitrary tenants.
+  // It is permitted ONLY when META_SYSTEM_USER_ALLOWED_ORG_IDS explicitly allowlists this organization.
   const envToken = String(process.env.META_SYSTEM_USER_ACCESS_TOKEN || '').trim();
-  if (envToken) {
+  const allowedOrgs = getAllowedGlobalMetaTokenOrgIds();
+  if (envToken && allowedOrgs.has(channel.organization_id)) {
     return {
       ok: true,
       credentials: {
@@ -101,7 +114,7 @@ export function resolveMetaChannelCredentials(
     ok: false,
     code: 'META_NOT_CONFIGURED',
     userMessage:
-      'Token de acesso da WhatsApp Cloud API não configurado para este canal. Informe o token no painel administrativo do canal ou configure META_SYSTEM_USER_ACCESS_TOKEN no servidor.'
+      'Token de acesso da WhatsApp Cloud API não configurado para este canal. Informe o System User Access Token dedicado deste canal no painel administrativo.'
   };
 }
 
@@ -115,7 +128,19 @@ export interface MetaGraphRequestResult {
   metaErrorSubcode?: number;
 }
 
-function classifyMetaGraphError(httpStatus: number, parsed: any): {
+function redactMetaSecret(text: string, accessToken?: string): string {
+  let clean = text;
+  if (accessToken && accessToken.length >= 8) {
+    clean = clean.split(accessToken).join('[REDACTED]');
+  }
+  return clean.replace(/EAA[A-Za-z0-9_-]{12,}/g, '[REDACTED]');
+}
+
+function classifyMetaGraphError(
+  httpStatus: number,
+  parsed: any,
+  accessToken?: string
+): {
   code: string;
   userMessage: string;
   metaErrorCode?: number;
@@ -126,7 +151,7 @@ function classifyMetaGraphError(httpStatus: number, parsed: any): {
   const metaSubcode = typeof errObj?.error_subcode === 'number' ? errObj.error_subcode : undefined;
   const safeTitle =
     typeof errObj?.error_user_title === 'string' && errObj.error_user_title.trim()
-      ? errObj.error_user_title.trim().slice(0, 120)
+      ? redactMetaSecret(errObj.error_user_title.trim().slice(0, 120), accessToken)
       : '';
 
   if (httpStatus === 401 || metaCode === 190) {
@@ -144,6 +169,26 @@ function classifyMetaGraphError(httpStatus: number, parsed: any): {
       code: 'META_PERMISSION_DENIED',
       userMessage:
         'O token configurado não possui permissões suficientes na Meta (verifique whatsapp_business_messaging e whatsapp_business_management).',
+      metaErrorCode: metaCode,
+      metaErrorSubcode: metaSubcode
+    };
+  }
+
+  if (metaCode === 368 || metaCode === 131031) {
+    return {
+      code: 'META_ACCOUNT_RESTRICTED',
+      userMessage:
+        'A conta ou número WhatsApp Business está temporariamente restrita ou bloqueada pela Meta. Verifique o WhatsApp Manager.',
+      metaErrorCode: metaCode,
+      metaErrorSubcode: metaSubcode
+    };
+  }
+
+  if (metaCode === 133010) {
+    return {
+      code: 'META_NUMBER_NOT_REGISTERED',
+      userMessage:
+        'Este número ainda não está registrado/ativo na WhatsApp Cloud API da Meta. Conclua o registro no WhatsApp Manager.',
       metaErrorCode: metaCode,
       metaErrorSubcode: metaSubcode
     };
@@ -211,6 +256,33 @@ async function metaGraphRequest(
   const version = resolveMetaGraphApiVersion();
   const cleanPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
   const url = `${META_GRAPH_API_HOST}/${version}${cleanPath}`;
+
+  let validatedUrl: URL;
+  try {
+    validatedUrl = new URL(url);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'META_INVALID_ENDPOINT',
+      userMessage: 'Endereço da Meta Graph API inválido bloqueado por segurança.'
+    };
+  }
+  if (
+    validatedUrl.protocol !== 'https:' ||
+    validatedUrl.origin !== META_GRAPH_API_HOST ||
+    validatedUrl.pathname.includes('..') ||
+    cleanPath.includes('..') ||
+    cleanPath.includes('@')
+  ) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'META_INVALID_ENDPOINT',
+      userMessage: 'Destino fora da Meta Graph API oficial bloqueado por segurança.'
+    };
+  }
+
   const fetchFn = fetchOverrideForTests || fetch;
   const timeoutMs = options.timeoutMs ?? 12_000;
 
@@ -226,7 +298,7 @@ async function metaGraphRequest(
       headers['Content-Type'] = 'application/json';
     }
 
-    const res = await fetchFn(url, {
+    const res = await fetchFn(validatedUrl.toString(), {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -259,7 +331,7 @@ async function metaGraphRequest(
     }
 
     if (!res.ok) {
-      const classified = classifyMetaGraphError(res.status, parsed);
+      const classified = classifyMetaGraphError(res.status, parsed, accessToken);
       return {
         ok: false,
         httpStatus: res.status,
@@ -355,7 +427,13 @@ export function verifyMetaWebhookChallenge(params: {
   const token = String(params.verifyToken || '').trim();
   const challenge = String(params.challenge || '').trim();
 
-  if (mode !== 'subscribe' || !token || !challenge || challenge.length > 256) {
+  if (
+    mode !== 'subscribe' ||
+    !token ||
+    !challenge ||
+    challenge.length > 256 ||
+    /[<>\r\n\x00-\x1f]/.test(challenge)
+  ) {
     return {
       ok: false,
       statusCode: 403,
@@ -630,8 +708,12 @@ export interface MetaApprovedTemplateSummary {
   language: string;
   category: string;
   status: string;
+  parameterFormat: 'POSITIONAL' | 'NAMED';
   bodyText: string;
   bodyParameterCount: number;
+  bodyParameterNames: string[];
+  requiresHeaderParameters: boolean;
+  requiresButtonParameters: boolean;
 }
 
 function countTemplatePlaceholders(bodyText: string): number {
@@ -641,10 +723,183 @@ function countTemplatePlaceholders(bodyText: string): number {
   return indices.size;
 }
 
+function extractNamedTemplatePlaceholders(bodyText: string): string[] {
+  const matches = bodyText.matchAll(/\{\{([a-z][a-z0-9_]*)\}\}/g);
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const m of matches) {
+    const name = m[1];
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+function templateRequiresHeaderParameters(components: any[]): boolean {
+  const header = components.find(
+    (c: any) => c && typeof c === 'object' && String(c.type || '').toUpperCase() === 'HEADER'
+  );
+  if (!header) return false;
+  const format = String(header.format || 'TEXT').toUpperCase();
+  if (format === 'IMAGE' || format === 'VIDEO' || format === 'DOCUMENT' || format === 'LOCATION') {
+    return true;
+  }
+  if (format === 'TEXT' && typeof header.text === 'string' && /\{\{[^}]+\}\}/.test(header.text)) {
+    return true;
+  }
+  return false;
+}
+
+function templateRequiresButtonParameters(components: any[]): boolean {
+  const buttonsComp = components.find(
+    (c: any) => c && typeof c === 'object' && String(c.type || '').toUpperCase() === 'BUTTONS'
+  );
+  if (!buttonsComp || !Array.isArray(buttonsComp.buttons)) return false;
+  return buttonsComp.buttons.some((btn: any) => {
+    if (!btn || typeof btn !== 'object') return false;
+    const btnType = String(btn.type || '').toUpperCase();
+    if (btnType === 'COPY_CODE') return true;
+    if (btnType === 'URL' && typeof btn.url === 'string' && /\{\{[^}]+\}\}/.test(btn.url)) {
+      return true;
+    }
+    return false;
+  });
+}
+
+const FORBIDDEN_TEMPLATE_PARAM_REGEX = /[\r\n\t]| {5,}/;
+
+/**
+ * Validates supplied body parameters against the real APPROVED Meta template definition
+ * (supporting both POSITIONAL and NAMED formats) and builds Meta Cloud API `components`.
+ */
+export function validateAndBuildMetaTemplateComponents(
+  template: MetaApprovedTemplateSummary,
+  rawBodyParams: string[]
+): {
+  ok: boolean;
+  components?: unknown[];
+  normalizedValues?: string[];
+  code?: string;
+  message?: string;
+} {
+  if (template.requiresHeaderParameters || template.requiresButtonParameters) {
+    return {
+      ok: false,
+      code: 'META_TEMPLATE_UNSUPPORTED_COMPONENTS',
+      message:
+        'Este template aprovado exige parâmetros dinâmicos de cabeçalho (HEADER) ou botão (BUTTONS), ainda não suportados no envio manual simplificado.'
+    };
+  }
+
+  for (const param of rawBodyParams) {
+    if (FORBIDDEN_TEMPLATE_PARAM_REGEX.test(param)) {
+      return {
+        ok: false,
+        code: 'INVALID_TEMPLATE_PARAMETERS',
+        message:
+          'Parâmetros de template da Meta não podem conter quebras de linha, tabulações ou mais de 4 espaços consecutivos.'
+      };
+    }
+  }
+
+  if (template.parameterFormat === 'NAMED') {
+    const requiredNames = template.bodyParameterNames;
+    if (requiredNames.length === 0) {
+      if (rawBodyParams.length > 0) {
+        return {
+          ok: false,
+          code: 'META_TEMPLATE_PARAMETERS_MISMATCH',
+          message: `O template "${template.name}" não aceita parâmetros no corpo, mas ${rawBodyParams.length} parâmetro(s) foram enviados.`
+        };
+      }
+      return { ok: true, components: undefined, normalizedValues: [] };
+    }
+
+    if (rawBodyParams.length !== requiredNames.length) {
+      return {
+        ok: false,
+        code: 'META_TEMPLATE_PARAMETERS_MISMATCH',
+        message: `O template "${template.name}" exige exatamente ${requiredNames.length} parâmetro(s) nomeado(s) (${requiredNames.join(', ')}), mas ${rawBodyParams.length} foram informados.`
+      };
+    }
+
+    const byName = new Map<string, string>();
+    const allKeyValue = rawBodyParams.every((item) => /^[a-z][a-z0-9_]*=.+/.test(item));
+    if (allKeyValue) {
+      for (const item of rawBodyParams) {
+        const eqIdx = item.indexOf('=');
+        const key = item.slice(0, eqIdx).trim();
+        const val = item.slice(eqIdx + 1).trim();
+        if (!val) {
+          return {
+            ok: false,
+            code: 'INVALID_TEMPLATE_PARAMETERS',
+            message: `Valor vazio para o parâmetro nomeado "${key}".`
+          };
+        }
+        byName.set(key, val);
+      }
+      const missing = requiredNames.filter((name) => !byName.has(name));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          code: 'META_TEMPLATE_PARAMETERS_MISMATCH',
+          message: `Parâmetros nomeados ausentes para o template "${template.name}": ${missing.join(', ')}.`
+        };
+      }
+    } else {
+      requiredNames.forEach((name, idx) => {
+        byName.set(name, rawBodyParams[idx]);
+      });
+    }
+
+    const parameters = requiredNames.map((name) => ({
+      type: 'text',
+      parameter_name: name,
+      text: byName.get(name)!
+    }));
+
+    return {
+      ok: true,
+      components: [{ type: 'body', parameters }],
+      normalizedValues: requiredNames.map((name) => `${name}=${byName.get(name)!}`)
+    };
+  }
+
+  // POSITIONAL template validation
+  if (rawBodyParams.length !== template.bodyParameterCount) {
+    return {
+      ok: false,
+      code: 'META_TEMPLATE_PARAMETERS_MISMATCH',
+      message: `O template "${template.name}" (${template.language}) exige exatamente ${template.bodyParameterCount} parâmetro(s) no corpo, mas ${rawBodyParams.length} foram informados.`
+    };
+  }
+
+  if (template.bodyParameterCount === 0) {
+    return { ok: true, components: undefined, normalizedValues: [] };
+  }
+
+  return {
+    ok: true,
+    components: [
+      {
+        type: 'body',
+        parameters: rawBodyParams.map((text) => ({ type: 'text', text }))
+      }
+    ],
+    normalizedValues: rawBodyParams
+  };
+}
+
 /**
  * Fetches APPROVED message templates from Meta Graph API for a configured WABA.
  */
-export async function fetchMetaApprovedTemplates(channel: CommChannelRecord): Promise<{
+export async function fetchMetaApprovedTemplates(
+  channel: CommChannelRecord,
+  options: { nameFilter?: string } = {}
+): Promise<{
   ok: boolean;
   code: string;
   userMessage: string;
@@ -670,9 +925,18 @@ export async function fetchMetaApprovedTemplates(channel: CommChannelRecord): Pr
     };
   }
 
+  const queryParams = new URLSearchParams({
+    fields: 'id,name,status,language,category,parameter_format,components',
+    status: 'APPROVED',
+    limit: '50'
+  });
+  if (options.nameFilter && isValidMetaTemplateName(options.nameFilter)) {
+    queryParams.set('name', options.nameFilter.trim());
+  }
+
   const res = await metaGraphRequest(
     credRes.credentials.accessToken,
-    `/${encodeURIComponent(channel.meta_waba_id!.trim())}/message_templates?fields=id,name,status,language,category,components&limit=50`,
+    `/${encodeURIComponent(channel.meta_waba_id!.trim())}/message_templates?${queryParams.toString()}`,
     { method: 'GET', timeoutMs: 12_000 }
   );
 
@@ -697,14 +961,26 @@ export async function fetchMetaApprovedTemplates(channel: CommChannelRecord): Pr
       (c: any) => c && typeof c === 'object' && String(c.type || '').toUpperCase() === 'BODY'
     );
     const bodyText = typeof bodyComp?.text === 'string' ? bodyComp.text.trim() : '';
+    const rawFormat = String(tpl.parameter_format || '').trim().toUpperCase();
+    const namedParams = extractNamedTemplatePlaceholders(bodyText);
+    const positionalCount = countTemplatePlaceholders(bodyText);
+    const parameterFormat: 'POSITIONAL' | 'NAMED' =
+      rawFormat === 'NAMED' || (rawFormat !== 'POSITIONAL' && namedParams.length > 0 && positionalCount === 0)
+        ? 'NAMED'
+        : 'POSITIONAL';
+
     approved.push({
       id: String(tpl.id || `${tpl.name}:${tpl.language}`),
       name: String(tpl.name || ''),
       language: String(tpl.language || 'pt_BR'),
       category: String(tpl.category || 'UTILITY').toUpperCase(),
       status,
+      parameterFormat,
       bodyText,
-      bodyParameterCount: countTemplatePlaceholders(bodyText)
+      bodyParameterCount: parameterFormat === 'NAMED' ? namedParams.length : positionalCount,
+      bodyParameterNames: parameterFormat === 'NAMED' ? namedParams : [],
+      requiresHeaderParameters: templateRequiresHeaderParameters(components),
+      requiresButtonParameters: templateRequiresButtonParameters(components)
     });
   }
 
@@ -719,8 +995,21 @@ export async function fetchMetaApprovedTemplates(channel: CommChannelRecord): Pr
   };
 }
 
+const META_RESTRICTED_STATUSES = new Set(['BANNED', 'RESTRICTED', 'DISABLED', 'FLAGGED']);
+const META_NOT_READY_STATUSES = new Set([
+  'PENDING',
+  'UNVERIFIED',
+  'DISCONNECTED',
+  'OFFLINE',
+  'EXPIRED',
+  'MIGRATED',
+  'DELETED'
+]);
+
 /**
  * Validates channel credentials and Phone Number ID directly against the official Meta Graph API.
+ * Strictly requires `id === phoneNumberId`, `status === 'CONNECTED'`, and verified code status
+ * before marking a channel as `connected`. Never confuses an HTTP 200 with a number ready to send.
  */
 async function validateMetaPhoneNumberConnection(
   channel: CommChannelRecord
@@ -755,9 +1044,11 @@ async function validateMetaPhoneNumberConnection(
 
   if (!phoneRes.ok) {
     const nextStatus: CommChannelStatus =
-      phoneRes.code === 'META_AUTH_FAILED' || phoneRes.code === 'META_PERMISSION_DENIED'
-        ? 'error'
-        : 'error';
+      phoneRes.code === 'META_ACCOUNT_RESTRICTED'
+        ? 'suspended'
+        : phoneRes.code === 'META_NUMBER_NOT_REGISTERED'
+          ? 'disconnected'
+          : 'error';
     return {
       ok: false,
       code: phoneRes.code || 'META_HTTP_ERROR',
@@ -770,9 +1061,17 @@ async function validateMetaPhoneNumberConnection(
     };
   }
 
-  const data = phoneRes.data || {};
+  const data = phoneRes.data && typeof phoneRes.data === 'object' ? phoneRes.data : {};
   const returnedId = typeof data.id === 'string' ? data.id.trim() : '';
-  if (returnedId && returnedId !== phoneNumberId) {
+  if (!returnedId) {
+    return {
+      ok: false,
+      code: 'META_INCOMPLETE_STATUS_RESPONSE',
+      userMessage: 'A Meta Graph API retornou resposta incompleta (sem identificador do número).',
+      status: 'error'
+    };
+  }
+  if (returnedId !== phoneNumberId) {
     return {
       ok: false,
       code: 'META_PHONE_ID_MISMATCH',
@@ -786,18 +1085,38 @@ async function validateMetaPhoneNumberConnection(
   const verifiedName = typeof data.verified_name === 'string' ? data.verified_name.trim() : null;
   const qualityRating = typeof data.quality_rating === 'string' ? data.quality_rating.trim() : null;
   const rawMetaStatus = typeof data.status === 'string' ? data.status.trim().toUpperCase() : null;
+  const codeVerificationStatus =
+    typeof data.code_verification_status === 'string'
+      ? data.code_verification_status.trim().toUpperCase()
+      : null;
 
   // Optional WABA verification when WABA ID is present
   let wabaVerified: boolean | null = null;
   let wabaNotice: string | undefined;
+  let wabaRestricted = false;
   if (isValidMetaNumericId(channel.meta_waba_id)) {
+    const expectedWabaId = channel.meta_waba_id!.trim();
     const wabaRes = await metaGraphRequest(
       credRes.credentials.accessToken,
-      `/${encodeURIComponent(channel.meta_waba_id!.trim())}?fields=id,name,account_review_status`,
+      `/${encodeURIComponent(expectedWabaId)}?fields=id,name,account_review_status`,
       { method: 'GET', timeoutMs: 8000 }
     );
     if (wabaRes.ok) {
-      wabaVerified = true;
+      const returnedWabaId = typeof wabaRes.data?.id === 'string' ? wabaRes.data.id.trim() : '';
+      const reviewStatus =
+        typeof wabaRes.data?.account_review_status === 'string'
+          ? wabaRes.data.account_review_status.trim().toUpperCase()
+          : null;
+      if (returnedWabaId !== expectedWabaId) {
+        wabaVerified = false;
+        wabaNotice = 'A resposta da Meta para o WABA ID não confirmou o identificador configurado.';
+      } else if (reviewStatus === 'REJECTED' || reviewStatus === 'DISABLED') {
+        wabaVerified = false;
+        wabaRestricted = true;
+        wabaNotice = `A conta WhatsApp Business (WABA) está com status "${reviewStatus}" na Meta.`;
+      } else {
+        wabaVerified = true;
+      }
     } else if (wabaRes.code === 'META_AUTH_FAILED') {
       return {
         ok: false,
@@ -812,28 +1131,65 @@ async function validateMetaPhoneNumberConnection(
     }
   }
 
-  const isSuspendedInMeta =
-    rawMetaStatus === 'BANNED' || rawMetaStatus === 'RESTRICTED' || rawMetaStatus === 'FLAGGED';
+  const baseDetails = {
+    graphApiVersion: resolveMetaGraphApiVersion(),
+    phoneNumberId,
+    connectedPhone,
+    displayPhoneNumber: displayPhone || null,
+    verifiedName,
+    qualityRating,
+    metaStatus: rawMetaStatus,
+    codeVerificationStatus,
+    wabaVerified,
+    ...(wabaNotice ? { wabaNotice } : {}),
+    webhookPath: '/api/comm/webhooks/meta'
+  };
+
+  if (wabaRestricted || (rawMetaStatus && META_RESTRICTED_STATUSES.has(rawMetaStatus))) {
+    return {
+      ok: false,
+      code: wabaRestricted ? 'META_ACCOUNT_RESTRICTED' : 'META_NUMBER_RESTRICTED',
+      userMessage: wabaRestricted
+        ? wabaNotice || 'A conta WhatsApp Business está restrita na Meta. Verifique o WhatsApp Manager.'
+        : `A Meta reportou restrição no número (${rawMetaStatus}). Verifique o WhatsApp Manager.`,
+      status: 'suspended',
+      details: baseDetails
+    };
+  }
+
+  if (
+    (rawMetaStatus && META_NOT_READY_STATUSES.has(rawMetaStatus)) ||
+    codeVerificationStatus === 'NOT_VERIFIED' ||
+    codeVerificationStatus === 'EXPIRED'
+  ) {
+    const stateLabel = rawMetaStatus || codeVerificationStatus || 'NOT_READY';
+    return {
+      ok: false,
+      code: 'META_NUMBER_NOT_READY',
+      userMessage: `O número foi localizado na Meta, mas ainda não está pronto para envio (status: ${stateLabel}). Conclua a verificação/registro no WhatsApp Manager.`,
+      status: 'disconnected',
+      details: baseDetails
+    };
+  }
+
+  if (rawMetaStatus !== 'CONNECTED') {
+    return {
+      ok: false,
+      code: 'META_INCOMPLETE_STATUS_RESPONSE',
+      userMessage: rawMetaStatus
+        ? `A Meta retornou estado de número não reconhecido (${rawMetaStatus}). O canal não foi marcado como conectado.`
+        : 'A Meta não retornou o campo de status operacional do número. O canal não foi marcado como conectado.',
+      status: 'error',
+      details: baseDetails
+    };
+  }
 
   return {
-    ok: !isSuspendedInMeta,
-    code: isSuspendedInMeta ? 'META_NUMBER_RESTRICTED' : 'META_CONNECTED',
-    userMessage: isSuspendedInMeta
-      ? `A Meta reportou restrição no número (${rawMetaStatus}). Verifique o WhatsApp Manager.`
-      : `Conexão validada na WhatsApp Cloud API oficial (${resolveMetaGraphApiVersion()})${verifiedName ? ` — ${verifiedName}` : ''}.`,
-    status: isSuspendedInMeta ? 'suspended' : 'connected',
-    details: {
-      graphApiVersion: resolveMetaGraphApiVersion(),
-      phoneNumberId,
-      connectedPhone,
-      displayPhoneNumber: displayPhone || null,
-      verifiedName,
-      qualityRating,
-      metaStatus: rawMetaStatus,
-      wabaVerified,
-      ...(wabaNotice ? { wabaNotice } : {}),
-      webhookPath: '/api/comm/webhooks/meta'
-    }
+    ok: true,
+    code: 'META_CONNECTED',
+    userMessage: `Conexão validada na WhatsApp Cloud API oficial (${resolveMetaGraphApiVersion()})${verifiedName ? ` — ${verifiedName}` : ''}.`,
+    status: 'connected',
+    details: baseDetails
   };
 }
 

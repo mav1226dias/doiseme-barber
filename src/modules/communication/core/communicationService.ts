@@ -55,6 +55,7 @@ import {
   isValidMetaNumericId,
   isValidMetaTemplateName,
   parseMetaWebhookPayload,
+  validateAndBuildMetaTemplateComponents,
   verifyMetaWebhookChallenge,
   verifyMetaWebhookSignature,
   type MetaApprovedTemplateSummary
@@ -70,6 +71,24 @@ function isWithinMeta24hWindow(lastInboundAt: string | null | undefined, nowMs =
   if (!Number.isFinite(parsedMs)) return false;
   const elapsedMs = nowMs - parsedMs;
   return elapsedMs >= -60_000 && elapsedMs < META_24H_WINDOW_MS;
+}
+
+function hasValidExplicitOptIn(contact: CommContact): boolean {
+  return (
+    contact.opt_in_status === 'opted_in' &&
+    Boolean(contact.consent_at && String(contact.consent_at).trim()) &&
+    Boolean(contact.consent_source && String(contact.consent_source).trim())
+  );
+}
+
+function maxIsoTimestamp(a: string | null | undefined, b: string | null | undefined): string | null {
+  if (!a) return b || null;
+  if (!b) return a;
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (!Number.isFinite(aMs)) return b;
+  if (!Number.isFinite(bMs)) return a;
+  return bMs >= aMs ? b : a;
 }
 
 const OUTBOUND_STATUS_RANK: Partial<Record<CommMessageStatus, number>> = {
@@ -557,6 +576,51 @@ export const communicationService = {
     return saved;
   },
 
+  async listOfficialModuleAccess(actor: AuthenticatedCommActor): Promise<{
+    organizations: Array<{
+      organization_id: string;
+      official_module_enabled: boolean;
+      official_module_status: CommOfficialModuleStatus;
+      official_module_updated_by: string | null;
+      official_module_updated_at: string | null;
+    }>;
+    encryptionKeyConfigured: boolean;
+    storage: StorageBackendStatus;
+  }> {
+    const permissions = resolveCommPermissions(actor.role);
+    assertPermission(
+      permissions,
+      'canManageOfficialModuleAccess',
+      'Apenas o administrador master da plataforma pode consultar a liberação do módulo oficial entre organizações.'
+    );
+
+    const storage = await commRepository.getStorageStatus();
+    const settingsTableReady = storage.tables.some(
+      (t) => t.table === 'comm_settings' && t.ready
+    );
+
+    if (!settingsTableReady) {
+      return {
+        organizations: [],
+        encryptionKeyConfigured: isEncryptionKeyConfigured(),
+        storage
+      };
+    }
+
+    const rows = await commRepository.listAllSettings();
+    return {
+      organizations: rows.map((row) => ({
+        organization_id: row.organization_id,
+        official_module_enabled: Boolean(row.official_module_enabled),
+        official_module_status: row.official_module_status,
+        official_module_updated_by: row.official_module_updated_by,
+        official_module_updated_at: row.official_module_updated_at
+      })),
+      encryptionKeyConfigured: isEncryptionKeyConfigured(),
+      storage
+    };
+  },
+
   async listChannels(actor: AuthenticatedCommActor): Promise<CommChannelPublicView[]> {
     const { permissions } = await this.getPermissionsForActor(actor);
     assertPermission(permissions, 'canViewOverview');
@@ -956,7 +1020,8 @@ export const communicationService = {
       meta_phone_number_id: nextPhoneNumberId,
       phone_e164: nextPhone,
       credentials_encrypted: nextEncryptedCredentials,
-      status: credentialsOrIdChanged && channel.status === 'error' ? 'disconnected' : channel.status,
+      // Any change to token, Phone Number ID, or WABA ID requires re-validation against Meta Graph API
+      status: credentialsOrIdChanged ? 'disconnected' : channel.status,
       last_error_code: credentialsOrIdChanged ? null : channel.last_error_code,
       last_error_message: credentialsOrIdChanged ? null : channel.last_error_message,
       updated_at: timestamp
@@ -2396,10 +2461,16 @@ export const communicationService = {
     });
     const message = updatedMessage || reservedMessage;
 
+    const latestConv =
+      (await commRepository.getConversationById(actor.organizationId, conversation.id)) || conversation;
     const updatedConv = await commRepository.upsertConversation({
-      ...conversation,
-      last_outbound_at: sendRes.ok ? sentAt : conversation.last_outbound_at,
-      last_message_at: sendRes.ok ? sentAt : conversation.last_message_at || sentAt,
+      ...latestConv,
+      last_outbound_at: sendRes.ok
+        ? maxIsoTimestamp(latestConv.last_outbound_at, sentAt)
+        : latestConv.last_outbound_at,
+      last_message_at: sendRes.ok
+        ? maxIsoTimestamp(latestConv.last_message_at, sentAt)
+        : latestConv.last_message_at || sentAt,
       updated_at: sentAt
     });
 
@@ -2498,11 +2569,13 @@ export const communicationService = {
       );
     }
 
-    const rawCategory = String(input.templateCategory || 'UTILITY').trim().toUpperCase();
-    const normalizedCategory =
-      rawCategory === 'MARKETING' || rawCategory === 'AUTHENTICATION' || rawCategory === 'UTILITY'
-        ? rawCategory
-        : 'UTILITY';
+    if (!isValidMetaNumericId(channel.meta_waba_id)) {
+      throw new CommDomainError(
+        400,
+        'META_WABA_ID_REQUIRED',
+        'Configure o WABA ID numérico da conta WhatsApp Business no canal antes de enviar templates aprovados.'
+      );
+    }
 
     const rawBodyParams = Array.isArray(input.bodyParameters) ? input.bodyParameters : [];
     if (rawBodyParams.length > 20) {
@@ -2525,15 +2598,62 @@ export const communicationService = {
       cleanBodyParams.push(text);
     }
 
-    const components =
-      cleanBodyParams.length > 0
-        ? [
-            {
-              type: 'body',
-              parameters: cleanBodyParams.map((text) => ({ type: 'text', text }))
-            }
-          ]
-        : undefined;
+    // Verify template name, language, APPROVED status, authoritative category, and parameters against Meta WABA
+    const templateLookup = await fetchMetaApprovedTemplates(channel, { nameFilter: templateName });
+    if (!templateLookup.ok) {
+      throw new CommDomainError(
+        502,
+        templateLookup.code || 'META_HTTP_ERROR',
+        templateLookup.userMessage || 'Não foi possível validar o template na Meta Graph API.'
+      );
+    }
+    const approvedTemplate = templateLookup.templates.find(
+      (t) =>
+        t.name === templateName &&
+        t.language === languageCode &&
+        String(t.status || '').toUpperCase() === 'APPROVED'
+    );
+    if (!approvedTemplate) {
+      const err = formatUserFriendlyCommError('META_TEMPLATE_NOT_APPROVED');
+      throw new CommDomainError(
+        400,
+        err.code,
+        `O template "${templateName}" no idioma "${languageCode}" não foi encontrado com status APPROVED nesta conta WABA.`
+      );
+    }
+
+    const authoritativeCategory = String(approvedTemplate.category || 'UTILITY').trim().toUpperCase();
+    const normalizedCategory =
+      authoritativeCategory === 'MARKETING' ||
+      authoritativeCategory === 'AUTHENTICATION' ||
+      authoritativeCategory === 'UTILITY'
+        ? authoritativeCategory
+        : 'UTILITY';
+
+    if (input.templateCategory && String(input.templateCategory).trim()) {
+      const requestedCategory = String(input.templateCategory).trim().toUpperCase();
+      if (requestedCategory !== normalizedCategory) {
+        const err = formatUserFriendlyCommError('META_TEMPLATE_CATEGORY_MISMATCH');
+        throw new CommDomainError(
+          400,
+          err.code,
+          `A categoria informada (${requestedCategory}) não corresponde à categoria real aprovada pela Meta (${normalizedCategory}) para o template "${templateName}".`
+        );
+      }
+    }
+
+    const validatedComponents = validateAndBuildMetaTemplateComponents(
+      approvedTemplate,
+      cleanBodyParams
+    );
+    if (!validatedComponents.ok) {
+      throw new CommDomainError(
+        400,
+        validatedComponents.code || 'INVALID_TEMPLATE_PARAMETERS',
+        validatedComponents.message || 'Parâmetros de template inválidos.'
+      );
+    }
+    const components = validatedComponents.components;
 
     const [existingContact, suppression] = await Promise.all([
       commRepository.getContactByPhone(actor.organizationId, toPhoneE164),
@@ -2636,9 +2756,11 @@ export const communicationService = {
       throw new CommDomainError(409, err.code, err.message);
     }
 
+    // Enforce explicit recorded opt-in consent for ALL template dispatches.
+    // A user-initiated inbound message opens the 24h free-form reply window (sendManualTextMessage),
+    // but NEVER implies consent (opt-in) to receive business-initiated template messages.
     const hasActive24hWindow = isWithinMeta24hWindow(conversation.last_inbound_at);
-    const requiresExplicitOptIn = normalizedCategory === 'MARKETING' || !hasActive24hWindow;
-    if (requiresExplicitOptIn && contact.opt_in_status !== 'opted_in') {
+    if (!hasValidExplicitOptIn(contact)) {
       const err = formatUserFriendlyCommError('CONTACT_CONSENT_REQUIRED');
       await commRepository.insertMessageIdempotent({
         id: crypto.randomUUID(),
@@ -2662,7 +2784,7 @@ export const communicationService = {
         metadata_json: {
           manual_send: true,
           template_language: languageCode,
-          reason: 'missing_opt_in_consent'
+          reason: 'missing_explicit_opt_in_consent'
         },
         created_at: timestamp,
         updated_at: timestamp
@@ -2824,10 +2946,16 @@ export const communicationService = {
     });
     const message = updatedMessage || reservedMessage;
 
+    const latestConv =
+      (await commRepository.getConversationById(actor.organizationId, conversation.id)) || conversation;
     const updatedConv = await commRepository.upsertConversation({
-      ...conversation,
-      last_outbound_at: sendRes.ok ? sentAt : conversation.last_outbound_at,
-      last_message_at: sendRes.ok ? sentAt : conversation.last_message_at || sentAt,
+      ...latestConv,
+      last_outbound_at: sendRes.ok
+        ? maxIsoTimestamp(latestConv.last_outbound_at, sentAt)
+        : latestConv.last_outbound_at,
+      last_message_at: sendRes.ok
+        ? maxIsoTimestamp(latestConv.last_message_at, sentAt)
+        : latestConv.last_message_at || sentAt,
       updated_at: sentAt
     });
 
@@ -3258,7 +3386,27 @@ export const communicationService = {
         continue;
       }
 
-      if (channel.meta_waba_id && item.wabaId && channel.meta_waba_id !== item.wabaId) {
+      const orgSettings = await commRepository.getSettings(channel.organization_id);
+      if (!orgSettings || !orgSettings.official_module_enabled) {
+        ignoredCount += 1;
+        continue;
+      }
+
+      if (channel.meta_waba_id && (!item.wabaId || channel.meta_waba_id !== item.wabaId)) {
+        await writeAudit({
+          organizationId: channel.organization_id,
+          actor: null,
+          action: 'comm.webhook.meta.waba_mismatch',
+          resourceType: 'comm_channel',
+          resourceId: channel.id,
+          status: 'denied',
+          details: {
+            expected_waba_id: channel.meta_waba_id,
+            received_waba_id: item.wabaId || null,
+            phone_number_id: item.phoneNumberId
+          },
+          ip: params.ip
+        });
         ignoredCount += 1;
         continue;
       }
@@ -3399,10 +3547,12 @@ export const communicationService = {
                 ? msgTime
                 : conversation.last_inbound_at;
 
+            const nextLastMessageAt = maxIsoTimestamp(conversation.last_message_at, msgTime) || msgTime;
+
             await commRepository.upsertConversation({
               ...conversation,
               last_inbound_at: nextLastInbound,
-              last_message_at: msgTime,
+              last_message_at: nextLastMessageAt,
               unread_count: conversation.unread_count + 1,
               updated_at: timestamp
             });
@@ -3447,6 +3597,24 @@ export const communicationService = {
                 },
                 updated_at: timestamp
               });
+
+              if (item.status === 'failed') {
+                await writeAudit({
+                  organizationId: channel.organization_id,
+                  actor: null,
+                  action: 'comm.webhook.meta.delivery_failed',
+                  resourceType: 'comm_message',
+                  resourceId: existingMessage.id,
+                  status: 'failed',
+                  details: {
+                    channel_id: channel.id,
+                    external_message_id: item.externalMessageId,
+                    error_code: item.errorCode || 'META_DELIVERY_FAILED',
+                    error_message: item.errorMessage || null
+                  },
+                  ip: params.ip
+                });
+              }
             }
           }
 

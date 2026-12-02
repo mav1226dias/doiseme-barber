@@ -10,7 +10,18 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import QRCode from 'qrcode';
 
-import { supabaseAdmin as supabase, hasServiceRoleKey } from './src/db/supabaseAdmin.js';
+import {
+  supabaseAdmin as supabase,
+  isBackendSupabaseConfigured,
+  getBackendSupabaseStatus
+} from './src/db/supabaseAdmin.js';
+import {
+  isMachineWebhookPath,
+  isPlaceholderValue,
+  isStrictStagingOrProductionRuntime,
+  sanitizeUrlForLog,
+  validateRuntimeConfiguration
+} from './src/config/envConfig.js';
 import { cloudNicheDb } from './src/db/cloudNicheDb.js';
 import { getSegment } from './src/lib/segments.js';
 import {
@@ -107,23 +118,33 @@ import {
   sendEvolutionTextMessage
 } from './src/services/evolutionService.js';
 
-const IS_PRODUCTION =
-  process.env.NODE_ENV === 'production' ||
-  process.env.VERCEL_ENV === 'production';
+const IS_PRODUCTION = isStrictStagingOrProductionRuntime();
 
 const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+
+const startupEnvReport = validateRuntimeConfiguration(process.env);
+if (!startupEnvReport.ok) {
+  const issueSummary = startupEnvReport.issues
+    .map((item) => `${item.variable} [${item.code}]`)
+    .join(', ');
+  const prefix = startupEnvReport.isStrictRuntime ? '[ENV_CONFIG_ERROR]' : '[ENV_CONFIG_WARN]';
+  const logger = startupEnvReport.isStrictRuntime ? console.error : console.warn;
+  logger(
+    `${prefix} Configuração de ambiente incompleta (${startupEnvReport.runtimeLabel}): ${issueSummary}`
+  );
+}
 
 function resolveJwtSecret(): { secret: string; configuredInEnv: boolean } {
   const rawSecret = process.env.JWT_SECRET?.trim() || '';
   const envSecret = rawSecret.replace(/^["'](.+)["']$/, '$1').trim();
-  const isPlaceholder = envSecret.toUpperCase().startsWith('CHANGE_ME');
-  if (envSecret && envSecret.length >= 16 && !isPlaceholder) {
+  const minLength = IS_PRODUCTION ? 32 : 16;
+  if (envSecret && envSecret.length >= minLength && !isPlaceholderValue(envSecret)) {
     return { secret: envSecret, configuredInEnv: true };
   }
 
   if (IS_PRODUCTION) {
     console.error(
-      '[SECURITY_CRITICAL] JWT_SECRET não definido ou curto demais (< 16 caracteres) em produção! Configure JWT_SECRET nas variáveis de ambiente imediatamente.'
+      '[SECURITY_CRITICAL] JWT_SECRET ausente, placeholder ou abaixo do padrão mínimo de segurança em staging/produção! Configure JWT_SECRET nas variáveis de ambiente imediatamente.'
     );
     // Ephemeral CSPRNG secret — never uses a static predictable string in source code
     return { secret: nodeCrypto.randomBytes(48).toString('hex'), configuredInEnv: false };
@@ -168,6 +189,20 @@ let startupSyncPromise: Promise<void> | null = null;
 export async function ensureStartupSync() {
   if (startupSyncPromise) return startupSyncPromise;
   startupSyncPromise = (async () => {
+    const supabaseStatus = getBackendSupabaseStatus(process.env);
+    if (!supabaseStatus.configured) {
+      const details = [
+        supabaseStatus.missing.length > 0 ? `ausentes: ${supabaseStatus.missing.join(', ')}` : '',
+        supabaseStatus.issues.length > 0 ? `inválidas: ${supabaseStatus.issues.join('; ')}` : ''
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      console.warn(
+        `[DB_INIT_CHECK] Sincronização inicial ignorada: Supabase administrativo não configurado (${details || 'configuração incompleta'}).`
+      );
+      return;
+    }
+
     try {
       const { data: test, error: testError } = await supabase
         .from('barbershops')
@@ -268,9 +303,9 @@ export async function ensureStartupSync() {
       if (e?.message?.includes('fetch failed') || e?.message?.includes('ENOTFOUND')) {
         console.error('\n[CRITICAL ERROR] 🚨 SUPABASE PROJECT PAUSED OR UNREACHABLE 🚨');
         console.error('The application cannot connect to Supabase (ENOTFOUND).');
-        console.error(`URL attempted: ${process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL}\n`);
+        console.error(`Host configurado: ${sanitizeUrlForLog(process.env.SUPABASE_URL)}\n`);
       } else {
-        console.error('[STARTUP_SYNC_FAILED]', e);
+        console.error('[STARTUP_SYNC_FAILED]', e?.code || e?.message || 'Erro na sincronização inicial');
       }
     }
   })();
@@ -550,13 +585,49 @@ async function startServer() {
     express.json({
       limit: '2mb',
       verify: (req: any, _res, buf) => {
-        if (typeof req.originalUrl === 'string' && req.originalUrl.startsWith('/api/comm/webhooks/meta')) {
-          req.rawBody = Buffer.from(buf);
+        const rawTarget =
+          typeof req.originalUrl === 'string' && req.originalUrl
+            ? req.originalUrl
+            : typeof req.url === 'string'
+              ? req.url
+              : '';
+        if (rawTarget) {
+          const pathname = rawTarget.split('?')[0];
+          if (pathname === '/api/comm/webhooks/meta' || pathname === '/api/comm/webhooks/meta/') {
+            if (buf.byteLength > 512 * 1024) {
+              const err: any = new Error('Payload do webhook Meta excede o limite máximo permitido.');
+              err.status = 413;
+              err.statusCode = 413;
+              err.type = 'entity.too.large';
+              throw err;
+            }
+            req.rawBody = Buffer.from(buf);
+          }
         }
       }
     })
   );
   app.use(express.urlencoded({ limit: '2mb', extended: true }));
+
+  // Handle body-parser errors on /api routes cleanly as JSON (prevents Express default HTML stack leakage)
+  app.use((err: any, req: any, res: any, next: any) => {
+    if (!err || typeof req.originalUrl !== 'string' || !req.originalUrl.startsWith('/api')) {
+      return next(err);
+    }
+    if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {
+      return res.status(413).json({
+        error: 'Payload excede o limite máximo permitido.',
+        code: 'COMM_WEBHOOK_PAYLOAD_TOO_LARGE'
+      });
+    }
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as any).status === 400 && 'body' in err)) {
+      return res.status(400).json({
+        error: 'JSON inválido no corpo da requisição.',
+        code: 'COMM_WEBHOOK_INVALID_PAYLOAD'
+      });
+    }
+    return next(err);
+  });
 
   app.use(
     '/uploads',
@@ -572,13 +643,15 @@ async function startServer() {
   // API Routes
   const api = express.Router();
 
-  // Global Rate Limiter for all /api routes
+  // Global Rate Limiter for browser/client /api routes (machine-to-machine webhooks use dedicated limiters)
+  // NOTE: Uses express-rate-limit default MemoryStore (per-instance, non-distributed in serverless/multi-instance).
   const globalApiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 300,
     standardHeaders: true,
     legacyHeaders: false,
     validate: false,
+    skip: (req) => isMachineWebhookPath(req.path),
     handler: (req, res) => {
       recordSecurityEvent(req, {
         eventType: 'RATE_LIMIT_GLOBAL',
@@ -590,13 +663,35 @@ async function startServer() {
   });
   api.use(globalApiLimiter);
 
+  const mercadoPagoWebhookLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 180,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: false,
+    handler: (req, res) => {
+      recordSecurityEvent(req, {
+        eventType: 'RATE_LIMIT_WEBHOOK_MP',
+        severity: 'medium',
+        details: 'Limite de requisições do webhook Mercado Pago excedido'
+      });
+      res.status(429).json({ error: 'Limite de eventos do webhook excedido.' });
+    }
+  });
+
   // CSRF Protection on state-changing API routes
   api.use((req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       return next();
     }
     // Machine-to-machine webhooks / cron use their own signature / secret validation
-    if (req.path === '/webhooks/mercadopago' || req.path.startsWith('/cron/')) {
+    if (
+      req.path === '/webhooks/mercadopago' ||
+      req.path === '/comm/webhooks/meta' ||
+      req.path === '/comm/webhooks/meta/' ||
+      req.path.startsWith('/comm/webhooks/evolution/') ||
+      req.path.startsWith('/cron/')
+    ) {
       return next();
     }
 
@@ -1397,8 +1492,22 @@ async function startServer() {
 
   api.get('/health', async (_req, res) => {
     try {
+      if (!isBackendSupabaseConfigured(process.env)) {
+        return res.status(503).json({
+          status: 'misconfigured',
+          database: 'not_configured',
+          code: 'SUPABASE_CONFIG_MISSING'
+        });
+      }
       const { error } = await supabase.from('barbershops').select('id').limit(1);
       if (error) {
+        if ((error as any).code === 'SUPABASE_CONFIG_MISSING') {
+          return res.status(503).json({
+            status: 'misconfigured',
+            database: 'not_configured',
+            code: 'SUPABASE_CONFIG_MISSING'
+          });
+        }
         return res.status(500).json({ status: 'error', database: 'failed' });
       }
       res.json({ status: 'ok', database: 'connected', timestamp: new Date().toISOString() });
@@ -7833,7 +7942,7 @@ async function startServer() {
         ...cloudStatus,
         security: {
           hasJwtSecret: hasJwtSecretEnv,
-          hasServiceRoleKey,
+          hasServiceRoleKey: isBackendSupabaseConfigured(process.env),
           nodeEnv: process.env.NODE_ENV || 'development'
         }
       });
@@ -8998,7 +9107,7 @@ async function startServer() {
   });
 
   // Mercado Pago Webhook (Public, verifies HMAC signature if configured + validates directly against MP API)
-  api.post('/webhooks/mercadopago', async (req, res) => {
+  api.post('/webhooks/mercadopago', mercadoPagoWebhookLimiter, async (req, res) => {
     try {
       const rawPaymentId =
         req.body?.data?.id ||
