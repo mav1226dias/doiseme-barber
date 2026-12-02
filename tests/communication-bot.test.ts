@@ -8,6 +8,7 @@ import {
   classifyBotIntent,
   getStartOfLocalDayIso,
   isWithinQuietHours,
+  setBotBookingProviderForTests,
   setBotOrganizationContextLoaderForTests,
   type BotOrganizationContext
 } from '../src/modules/communication/core/botEngine.js';
@@ -119,6 +120,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
     setEvolutionAdapterFetchForTests(null);
     setMetaCloudAdapterFetchForTests(null);
     setBotOrganizationContextLoaderForTests(null);
+    setBotBookingProviderForTests(null);
     commSqliteDevStore.resetForTests(':memory:');
   });
 
@@ -126,6 +128,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
     setEvolutionAdapterFetchForTests(null);
     setMetaCloudAdapterFetchForTests(null);
     setBotOrganizationContextLoaderForTests(null);
+    setBotBookingProviderForTests(null);
     for (const key of SAVED_ENV_KEYS) {
       if (savedEnv[key] === undefined) {
         delete process.env[key];
@@ -759,5 +762,316 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
         server.close((err) => (err ? reject(err) : resolve()))
       );
     }
+  });
+
+  it('7. runs 4-step interactive booking sequence (professionals -> services -> dates -> available times) and creates appointment automatically', async () => {
+    setBotOrganizationContextLoaderForTests(async (orgId) => ({
+      organizationId: orgId,
+      businessName: 'Clínica Aura Estética',
+      slug: 'clinica-aura',
+      segment: 'aesthetics',
+      address: 'Av. Paulista, 1000',
+      phone: '(11) 99999-0000',
+      mapsUrl: null,
+      bookingUrl: 'https://doisemepro.vercel.app/clinica-aura',
+      storeUrl: null,
+      digitalMenuUrl: null,
+      services: [
+        { id: 'svc-1', name: 'Limpeza de Pele', durationMinutes: 60, price: 180 },
+        { id: 'svc-2', name: 'Peeling Renovador', durationMinutes: 60, price: 280 }
+      ],
+      professionals: [
+        { id: 'prof-1', name: 'Dra. Marina Costa' },
+        { id: 'prof-2', name: 'Dra. Helena Dias' }
+      ],
+      openingHours: {
+        monday: { isClosed: true },
+        tuesday: {
+          isClosed: false,
+          open: '09:00',
+          close: '17:00',
+          hasLunchBreak: true,
+          lunchOpen: '12:00',
+          lunchClose: '13:00'
+        },
+        wednesday: {
+          isClosed: false,
+          open: '09:00',
+          close: '17:00',
+          hasLunchBreak: true,
+          lunchOpen: '12:00',
+          lunchClose: '13:00'
+        },
+        thursday: {
+          isClosed: false,
+          open: '09:00',
+          close: '17:00',
+          hasLunchBreak: true,
+          lunchOpen: '12:00',
+          lunchClose: '13:00'
+        },
+        friday: {
+          isClosed: false,
+          open: '09:00',
+          close: '17:00',
+          hasLunchBreak: true,
+          lunchOpen: '12:00',
+          lunchClose: '13:00'
+        },
+        saturday: { isClosed: true },
+        sunday: { isClosed: true }
+      }
+    }));
+
+    const createdBookings: Array<Record<string, unknown>> = [];
+    // Mark 09:00–10:30 occupied on every day for prof-1 so 09:00, 09:30, 10:00 are blocked (first free slot = 10:30)
+    // and lunch 12:00-13:00 blocks 11:30 & 12:00 & 12:30 for a 60-min service
+    setBotBookingProviderForTests({
+      async getOccupiedIntervals({ barberId }) {
+        if (barberId === 'prof-1') {
+          return [[9 * 60, 10 * 60 + 30]];
+        }
+        return [];
+      },
+      async createAppointment(params) {
+        createdBookings.push(params);
+        return {
+          ok: true,
+          appointmentId: 'appt-bot-created-1',
+          clientId: 'client-bot-1'
+        };
+      }
+    });
+
+    const webhookSecret = 'whsec_interactive_booking_1234567890';
+    const ch = await communicationService.createChannel(orgAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Booking Sequence',
+      external_instance_id: 'comm_booking_seq_01',
+      webhook_secret: webhookSecret
+    });
+    await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_booking_seq_01',
+        date_time: new Date().toISOString(),
+        data: { state: 'open' }
+      }
+    });
+
+    // Explicitly leave daily cap at the strict default of 3/day to prove booking flow doesn't get cut off mid-wizard!
+    await communicationService.updateSettings(orgAdmin, {
+      max_automated_messages_per_contact_per_day: 3,
+      quiet_hours_enabled: false
+    });
+
+    const replies: string[] = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        replies.push(String(parsed.text || ''));
+        return makeJsonResponse({ key: { id: `EVO_SEQ_${replies.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    let msgSeq = 0;
+    const sendMsg = async (text: string) => {
+      msgSeq += 1;
+      return communicationService.processEvolutionWebhook({
+        channelId: ch.id,
+        incomingSecret: webhookSecret,
+        payload: {
+          event: 'messages.upsert',
+          instance: 'comm_booking_seq_01',
+          date_time: new Date().toISOString(),
+          data: {
+            key: {
+              remoteJid: '5511955554444@s.whatsapp.net',
+              fromMe: false,
+              id: `BOOKING_MSG_${msgSeq}`
+            },
+            pushName: 'Fernanda Cliente',
+            message: { conversation: text }
+          }
+        }
+      });
+    };
+
+    // 1. Greeting -> Welcome menu
+    await sendMsg('Oi');
+    assert.equal(replies.length, 1);
+    assert.match(replies[0], /1.*Agendar horário/);
+
+    // 2. Option 1 -> MUST show Professionals FIRST with numbers
+    await sendMsg('1');
+    assert.equal(replies.length, 2);
+    assert.match(replies[1], /\*1\.\* Dra\. Marina Costa/);
+    assert.match(replies[1], /\*2\.\* Dra\. Helena Dias/);
+    assert.doesNotMatch(replies[1], /Limpeza de Pele/);
+
+    // 3. Pick Professional 1 -> MUST show Services with numbers
+    await sendMsg('1');
+    assert.equal(replies.length, 3);
+    assert.match(replies[2], /Profissional: \*Dra\. Marina Costa\*/);
+    assert.match(replies[2], /\*1\.\* Limpeza de Pele/);
+    assert.match(replies[2], /\*2\.\* Peeling Renovador/);
+
+    // 4. Pick Service 2 (Peeling Renovador, 60m) -> MUST show numbered Dates
+    await sendMsg('2');
+    assert.equal(replies.length, 4);
+    assert.match(replies[3], /Serviço: \*Peeling Renovador\*/);
+    assert.match(replies[3], /Escolha a \*data\*/);
+    assert.match(replies[3], /\*1\.\* /);
+
+    // 5. Pick Date 1 -> MUST show numbered Available Times on that day (10:30 first, lunch 11:30..12:30 excluded)
+    await sendMsg('1');
+    assert.equal(replies.length, 5);
+    assert.match(replies[4], /Escolha o \*horário disponível\*/);
+    assert.doesNotMatch(replies[4], /\* 09:00/);
+    assert.doesNotMatch(replies[4], / 12:00/);
+    assert.match(replies[4], /\*1\.\* 10:30/);
+
+    // Test going back with '0' returns to dates list, then re-pick '1' -> back to times
+    await sendMsg('0');
+    assert.equal(replies.length, 6);
+    assert.match(replies[5], /Escolha a \*data\*/);
+    await sendMsg('1');
+    assert.equal(replies.length, 7);
+    assert.match(replies[6], /\*1\.\* 10:30/);
+
+    // 6. Pick Time 1 (10:30) -> Creates appointment in system automatically & confirms!
+    await sendMsg('1');
+    assert.equal(replies.length, 8);
+    assert.match(replies[7], /Agendamento Confirmado/);
+    assert.match(replies[7], /Dra\. Marina Costa/);
+    assert.match(replies[7], /Peeling Renovador/);
+    assert.match(replies[7], /10:30 às 11:30/);
+
+    assert.equal(createdBookings.length, 1);
+    assert.equal(createdBookings[0].barberId, 'prof-1');
+    assert.equal(createdBookings[0].serviceId, 'svc-2');
+    assert.equal(createdBookings[0].startTime, '10:30');
+    assert.equal(createdBookings[0].endTime, '11:30');
+    assert.equal(createdBookings[0].clientName, 'Fernanda Cliente');
+    assert.equal(createdBookings[0].clientPhoneE164, '5511955554444');
+
+    const audits = await communicationService.listAuditLogs(orgAdmin);
+    const apptAudit = audits.find((a) => a.action === 'comm.bot.appointment_created');
+    assert.ok(apptAudit);
+    assert.equal(apptAudit.resource_id, 'appt-bot-created-1');
+  });
+
+  it('8. refreshes slots on booking conflict and collects client name when WhatsApp pushName is missing', async () => {
+    setBotOrganizationContextLoaderForTests(async (orgId) => ({
+      organizationId: orgId,
+      businessName: 'Barbearia Central',
+      slug: 'barbearia-central',
+      segment: 'barbershop',
+      address: 'Rua Flores, 50',
+      phone: '(11) 98888-0000',
+      mapsUrl: null,
+      bookingUrl: null,
+      storeUrl: null,
+      digitalMenuUrl: null,
+      services: [{ id: 'svc-corte', name: 'Corte', durationMinutes: 30, price: 50 }],
+      professionals: [{ id: 'prof-carlos', name: 'Carlos' }],
+      openingHours: {
+        monday: { isClosed: false, open: '10:00', close: '12:00' },
+        tuesday: { isClosed: false, open: '10:00', close: '12:00' },
+        wednesday: { isClosed: false, open: '10:00', close: '12:00' },
+        thursday: { isClosed: false, open: '10:00', close: '12:00' },
+        friday: { isClosed: false, open: '10:00', close: '12:00' },
+        saturday: { isClosed: false, open: '10:00', close: '12:00' },
+        sunday: { isClosed: false, open: '10:00', close: '12:00' }
+      }
+    }));
+
+    let failFirstCreateWithConflict = true;
+    const created: Array<Record<string, unknown>> = [];
+    setBotBookingProviderForTests({
+      async getOccupiedIntervals() {
+        return failFirstCreateWithConflict ? [] : [[10 * 60, 10 * 60 + 30]];
+      },
+      async createAppointment(params) {
+        if (failFirstCreateWithConflict) {
+          failFirstCreateWithConflict = false;
+          return { ok: false, errorCode: 'CONFLICT', errorMessage: 'Ocupado' };
+        }
+        created.push(params);
+        return { ok: true, appointmentId: 'appt-carlos-2', clientId: 'client-no-push' };
+      }
+    });
+
+    const webhookSecret = 'whsec_booking_conflict_1234567890';
+    const ch = await communicationService.createChannel(orgAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Conflict',
+      external_instance_id: 'comm_booking_conflict_01',
+      webhook_secret: webhookSecret
+    });
+    await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_booking_conflict_01',
+        date_time: new Date().toISOString(),
+        data: { state: 'open' }
+      }
+    });
+
+    const replies: string[] = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        replies.push(String(parsed.text || ''));
+        return makeJsonResponse({ key: { id: `EVO_CF_${replies.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    let seq = 0;
+    const sendNameless = async (text: string) => {
+      seq += 1;
+      return communicationService.processEvolutionWebhook({
+        channelId: ch.id,
+        incomingSecret: webhookSecret,
+        payload: {
+          event: 'messages.upsert',
+          instance: 'comm_booking_conflict_01',
+          date_time: new Date().toISOString(),
+          data: {
+            key: {
+              remoteJid: '5511977776666@s.whatsapp.net',
+              fromMe: false,
+              id: `CF_MSG_${seq}`
+            },
+            // Omit pushName completely to test enter_name fallback!
+            message: { conversation: text }
+          }
+        }
+      });
+    };
+
+    await sendNameless('Quero agendar'); // prof list
+    await sendNameless('1'); // pick Carlos -> svc list
+    await sendNameless('1'); // pick Corte -> dates list (10:00..11:30)
+    await sendNameless('1'); // pick first open date -> times (*1.* 10:00, *2.* 10:30 ...)
+    await sendNameless('1'); // pick time 1 (10:00) -> missing name, asks name!
+    assert.match(replies[replies.length - 1], /digite seu \*nome completo\*/i);
+
+    await sendNameless('Rafael Pereira'); // hits first CONFLICT -> refreshes times excluding 10:00!
+    assert.match(replies[replies.length - 1], /acabou de ser ocupado/i);
+    assert.match(replies[replies.length - 1], /\*1\.\* 10:30/);
+
+    await sendNameless('1'); // pick refreshed #1 (10:30) -> succeeds cleanly with saved name Rafael Pereira!
+    assert.match(replies[replies.length - 1], /Agendamento Confirmado/);
+    assert.match(replies[replies.length - 1], /10:30 às 11:00/);
+    assert.equal(created.length, 1);
+    assert.equal(created[0].clientName, 'Rafael Pereira');
+    assert.equal(created[0].startTime, '10:30');
   });
 });

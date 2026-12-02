@@ -18,9 +18,33 @@ import type {
   CommSuppression
 } from '../types.js';
 import { formatUserFriendlyCommError } from './providerCatalog.js';
+import {
+  computeAvailableSlotsForIntervals,
+  handleInteractiveBookingTurn,
+  readActiveBookingSession,
+  setBotBookingProviderForTests,
+  withUpdatedBookingSession,
+  type BotBookingProvider
+} from './botBookingFlow.js';
+
+export {
+  computeAvailableSlotsForIntervals,
+  setBotBookingProviderForTests,
+  type BotBookingProvider
+};
 
 const HH_MM_PARSE_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const META_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_BOT_OPENING_HOURS: Record<string, BotDaySchedule> = {
+  monday: { isClosed: true, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  tuesday: { isClosed: false, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  wednesday: { isClosed: false, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  thursday: { isClosed: false, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  friday: { isClosed: false, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  saturday: { isClosed: false, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' },
+  sunday: { isClosed: true, open: '09:00', close: '18:00', hasLunchBreak: false, lunchOpen: '12:00', lunchClose: '13:00' }
+};
 
 export interface BotDaySchedule {
   isClosed?: boolean;
@@ -42,12 +66,15 @@ export interface BotOrganizationContext {
   bookingUrl: string | null;
   storeUrl: string | null;
   digitalMenuUrl: string | null;
+  isBlocked?: boolean;
   services: Array<{
+    id?: string;
     name: string;
     durationMinutes: number;
     price: number;
   }>;
   professionals: Array<{
+    id?: string;
     name: string;
   }>;
   openingHours: Record<string, BotDaySchedule>;
@@ -339,18 +366,18 @@ export async function loadBotOrganizationContext(
       supabaseAdmin.from('barbershops').select('*').eq('id', organizationId).maybeSingle(),
       supabaseAdmin
         .from('services')
-        .select('name, duration_minutes, price, active')
+        .select('id, name, duration_minutes, price, active')
         .eq('barbershop_id', organizationId)
         .eq('active', true)
         .order('price', { ascending: true })
-        .limit(12),
+        .limit(25),
       supabaseAdmin
         .from('barbers')
-        .select('name, active')
+        .select('id, name, active')
         .eq('barbershop_id', organizationId)
         .eq('active', true)
         .order('name', { ascending: true })
-        .limit(12),
+        .limit(25),
       supabaseAdmin
         .from('shop_settings')
         .select('config')
@@ -374,16 +401,22 @@ export async function loadBotOrganizationContext(
 
     const openingHours: Record<string, BotDaySchedule> = {};
     for (const dayKey of ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']) {
+      const defaults = DEFAULT_BOT_OPENING_HOURS[dayKey];
       const entry = rawConfig[dayKey];
       if (entry && typeof entry === 'object') {
         openingHours[dayKey] = {
-          isClosed: Boolean(entry.isClosed),
-          open: typeof entry.open === 'string' ? entry.open : undefined,
-          close: typeof entry.close === 'string' ? entry.close : undefined,
-          hasLunchBreak: Boolean(entry.hasLunchBreak),
-          lunchOpen: typeof entry.lunchOpen === 'string' ? entry.lunchOpen : undefined,
-          lunchClose: typeof entry.lunchClose === 'string' ? entry.lunchClose : undefined
+          isClosed: entry.isClosed !== undefined ? Boolean(entry.isClosed) : defaults.isClosed,
+          open: typeof entry.open === 'string' && entry.open ? entry.open : defaults.open,
+          close: typeof entry.close === 'string' && entry.close ? entry.close : defaults.close,
+          hasLunchBreak:
+            entry.hasLunchBreak !== undefined ? Boolean(entry.hasLunchBreak) : defaults.hasLunchBreak,
+          lunchOpen:
+            typeof entry.lunchOpen === 'string' && entry.lunchOpen ? entry.lunchOpen : defaults.lunchOpen,
+          lunchClose:
+            typeof entry.lunchClose === 'string' && entry.lunchClose ? entry.lunchClose : defaults.lunchClose
         };
+      } else {
+        openingHours[dayKey] = { ...defaults };
       }
     }
 
@@ -391,8 +424,9 @@ export async function loadBotOrganizationContext(
       ? servicesRes.data
           .filter((s: any) => s && s.name)
           .map((s: any) => ({
+            id: s.id ? String(s.id) : undefined,
             name: String(s.name).trim(),
-            durationMinutes: Math.max(5, Number(s.duration_minutes || 30)),
+            durationMinutes: Math.max(15, Number(s.duration_minutes || 30)),
             price: Number(s.price || 0)
           }))
       : [];
@@ -400,7 +434,10 @@ export async function loadBotOrganizationContext(
     const professionals = Array.isArray(barbersRes.data)
       ? barbersRes.data
           .filter((b: any) => b && b.name)
-          .map((b: any) => ({ name: String(b.name).trim() }))
+          .map((b: any) => ({
+            id: b.id ? String(b.id) : undefined,
+            name: String(b.name).trim()
+          }))
       : [];
 
     return {
@@ -418,6 +455,7 @@ export async function loadBotOrganizationContext(
       bookingUrl,
       storeUrl,
       digitalMenuUrl,
+      isBlocked: Boolean(shop?.is_blocked),
       services,
       professionals,
       openingHours
@@ -908,7 +946,22 @@ export async function processInboundBotReply(params: {
       return { replied: false, skippedReason: reasonCode };
     }
 
-    const intent = classifyBotIntent(inboundMessage.body);
+    const rawIntent = classifyBotIntent(inboundMessage.body);
+    const activeBookingSession = readActiveBookingSession(contact, conversation.id, now);
+    const normalizedForHandoff = normalizeBotInputText(inboundMessage.body);
+    const explicitHumanPhrase = HUMAN_EXACT_OR_CONTAINS.some(
+      (kw) => normalizedForHandoff === kw || normalizedForHandoff.includes(kw)
+    );
+
+    const intent: BotIntent =
+      rawIntent === 'opt_out'
+        ? 'opt_out'
+        : activeBookingSession
+          ? explicitHumanPhrase
+            ? 'human_handoff'
+            : 'schedule'
+          : rawIntent;
+
     const existingSuppression = await commRepository.getSuppression(
       channel.organization_id,
       contact.phone_e164
@@ -938,6 +991,9 @@ export async function processInboundBotReply(params: {
         created_by_user_id: null,
         created_at: optOutTimestamp
       });
+      const clearedBookingMeta = activeBookingSession
+        ? withUpdatedBookingSession(contact, conversation.id, null)
+        : contact.metadata_json;
       contact = await commRepository.upsertContact({
         ...contact,
         opt_in_status: 'opted_out',
@@ -945,6 +1001,7 @@ export async function processInboundBotReply(params: {
         opt_out_reason: 'Solicitou descadastro via WhatsApp',
         suppressed: true,
         suppressed_at: optOutTimestamp,
+        metadata_json: clearedBookingMeta,
         updated_at: optOutTimestamp
       });
       await writeBotAudit({
@@ -965,7 +1022,8 @@ export async function processInboundBotReply(params: {
         return { replied: false, intent, skippedReason: 'CONVERSATION_CLOSED' };
       }
     } else {
-      // Standard automated reply path: check takeover, auto-resume, quiet hours & daily cap
+      // Standard automated reply path: check takeover, auto-resume, quiet hours & daily cap.
+      // Interactive booking turns receive enough room (min 25/day) so customers aren't cut off mid-selection.
       const startOfDayIso = getStartOfLocalDayIso(settings.timezone, now);
       const automatedMessagesToday = await commRepository.countAutomatedOutboundMessagesSince(
         channel.organization_id,
@@ -973,11 +1031,22 @@ export async function processInboundBotReply(params: {
         startOfDayIso
       );
 
+      const isInteractiveBookingTurn = Boolean(activeBookingSession) || intent === 'schedule';
+      const effectiveSettings: CommSettings = isInteractiveBookingTurn
+        ? {
+            ...settings,
+            max_automated_messages_per_contact_per_day: Math.max(
+              25,
+              Number(settings.max_automated_messages_per_contact_per_day || 3)
+            )
+          }
+        : settings;
+
       const eligibility = evaluateBotAutomationPolicy({
         conversation,
         contact,
         suppression: existingSuppression,
-        settings,
+        settings: effectiveSettings,
         now,
         automatedMessagesToday
       });
@@ -1031,9 +1100,16 @@ export async function processInboundBotReply(params: {
 
     const context = await loadBotOrganizationContext(channel.organization_id);
 
-    // If customer asked for human handoff, transition conversation to HUMAN_ACTIVE before replying
+    // If customer asked for human handoff, clear any pending booking wizard and pause bot
     if (intent === 'human_handoff') {
       const handoffAt = now.toISOString();
+      if (activeBookingSession) {
+        contact = await commRepository.upsertContact({
+          ...contact,
+          metadata_json: withUpdatedBookingSession(contact, conversation.id, null),
+          updated_at: handoffAt
+        });
+      }
       const pauseMinutes = Math.max(5, Number(settings.human_takeover_default_pause_minutes || 60));
       const pauseUntil = settings.auto_resume_bot_after_pause
         ? new Date(now.getTime() + pauseMinutes * 60_000).toISOString()
@@ -1063,13 +1139,61 @@ export async function processInboundBotReply(params: {
       });
     }
 
-    const replyBody = buildBotReplyText({
-      intent,
-      contact,
-      context,
-      timezone: settings.timezone,
-      now
-    }).slice(0, 4096);
+    let replyBody: string | null = null;
+    if (intent !== 'opt_out' && intent !== 'human_handoff' && (activeBookingSession || intent === 'schedule')) {
+      const bookingTurn = await handleInteractiveBookingTurn({
+        rawBody: inboundMessage.body,
+        startNew: !activeBookingSession && intent === 'schedule',
+        activeSession: activeBookingSession,
+        contact,
+        context,
+        timezone: settings.timezone,
+        now
+      });
+
+      if (bookingTurn.handled && bookingTurn.replyBody) {
+        const nextMeta = withUpdatedBookingSession(contact, conversation.id, bookingTurn.nextSession);
+        contact = await commRepository.upsertContact({
+          ...contact,
+          name: bookingTurn.updatedContactName || contact.name,
+          client_id: bookingTurn.updatedClientId || contact.client_id,
+          metadata_json: nextMeta,
+          updated_at: now.toISOString()
+        });
+
+        if (bookingTurn.createdAppointment) {
+          await writeBotAudit({
+            organizationId: channel.organization_id,
+            action: 'comm.bot.appointment_created',
+            resourceType: 'appointment',
+            resourceId: bookingTurn.createdAppointment.appointmentId || null,
+            status: 'success',
+            details: {
+              channel_id: channel.id,
+              conversation_id: conversation.id,
+              barber_id: bookingTurn.createdAppointment.barberId,
+              service_id: bookingTurn.createdAppointment.serviceId,
+              date: bookingTurn.createdAppointment.dateStr,
+              start_time: bookingTurn.createdAppointment.startTime,
+              end_time: bookingTurn.createdAppointment.endTime
+            },
+            ip: params.ip
+          });
+        }
+
+        replyBody = bookingTurn.replyBody.slice(0, 4096);
+      }
+    }
+
+    if (!replyBody) {
+      replyBody = buildBotReplyText({
+        intent,
+        contact,
+        context,
+        timezone: settings.timezone,
+        now
+      }).slice(0, 4096);
+    }
 
     const inboundDedupeAnchor =
       inboundMessage.external_message_id || inboundMessage.idempotency_key || inboundMessage.id;
