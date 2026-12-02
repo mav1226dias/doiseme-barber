@@ -127,17 +127,20 @@ export default function MetaOfficialConnectionTab({
     >
   >({});
 
+  const safeChannels = Array.isArray(channels) ? channels : [];
   const catalog = providerInfo?.catalog;
   const tabSummary = resolveProviderTabSummary({
     provider: 'meta_cloud',
     providerInfo,
-    channels,
+    channels: safeChannels,
     storage
   });
 
   const canRegisterOfficial = canCreateOfficialMetaChannel({ settings, permissions });
   const isCreating = busyActionKey === 'create:meta_cloud';
-  const missingRequirements = providerInfo?.missingRequirements || [];
+  const missingRequirements = Array.isArray(providerInfo?.missingRequirements)
+    ? providerInfo.missingRequirements
+    : [];
 
   const openEditConfig = (channel: CommChannelPublicView) => {
     setEditingChannelId(channel.id);
@@ -676,13 +679,13 @@ export default function MetaOfficialConnectionTab({
             Canais WhatsApp Oficial cadastrados
           </h3>
           <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5 tabular-nums">
-            {channels.length === 0
+            {safeChannels.length === 0
               ? 'Nenhum canal oficial da Meta cadastrado para esta empresa.'
-              : `${channels.length} ${channels.length === 1 ? 'canal oficial cadastrado' : 'canais oficiais cadastrados'}`}
+              : `${safeChannels.length} ${safeChannels.length === 1 ? 'canal oficial cadastrado' : 'canais oficiais cadastrados'}`}
           </p>
         </div>
 
-        {channels.length === 0 ? (
+        {safeChannels.length === 0 ? (
           <div className="rounded-xl border border-dashed border-gray-200 dark:border-zinc-800 p-8 text-center space-y-2">
             <ShieldCheck className="w-8 h-8 text-gray-400 dark:text-zinc-600 mx-auto" />
             <p className="text-sm font-semibold text-gray-800 dark:text-zinc-200">
@@ -696,7 +699,7 @@ export default function MetaOfficialConnectionTab({
           </div>
         ) : (
           <div className="divide-y divide-gray-100 dark:divide-zinc-800">
-            {channels.map((channel) => {
+            {safeChannels.map((channel) => {
               const displayState = resolveChannelDisplayState(channel, providerInfo);
               const isConnecting = busyActionKey === `connect:${channel.id}`;
               const isChecking = busyActionKey === `status:${channel.id}`;

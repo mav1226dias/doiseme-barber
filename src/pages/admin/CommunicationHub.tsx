@@ -42,6 +42,7 @@ import {
   type ConfigureMetaChannelPayload,
   type CreateChannelPayload,
   type EphemeralEvolutionConnectState,
+  type EvolutionChannelDiagnostics,
   type MetaApprovedTemplate,
   type SendManualTemplatePayload,
   type SendManualTextPayload
@@ -68,9 +69,21 @@ export default function CommunicationHub() {
   const [ephemeralConnectByChannel, setEphemeralConnectByChannel] = useState<
     Record<string, EphemeralEvolutionConnectState>
   >({});
+  const [diagnosticsByChannel, setDiagnosticsByChannel] = useState<
+    Record<string, EvolutionChannelDiagnostics>
+  >({});
 
   const clearEphemeralConnect = useCallback((channelId: string) => {
     setEphemeralConnectByChannel((prev) => {
+      if (!(channelId in prev)) return prev;
+      const next = { ...prev };
+      delete next[channelId];
+      return next;
+    });
+  }, []);
+
+  const clearDiagnostics = useCallback((channelId: string) => {
+    setDiagnosticsByChannel((prev) => {
       if (!(channelId in prev)) return prev;
       const next = { ...prev };
       delete next[channelId];
@@ -354,6 +367,75 @@ export default function CommunicationHub() {
     }
   };
 
+  const handleReconnectChannel = async (channelId: string) => {
+    setActionError(null);
+    setBusyActionKey(`reconnect:${channelId}`);
+    try {
+      const { result, channel } = await communicationApi.reconnectChannel(channelId);
+      replaceChannelInState(channel);
+
+      if (channel.status === 'connected') {
+        clearEphemeralConnect(channelId);
+        toast.success(result.userMessage || 'Canal reconectado com sucesso.');
+      } else if (result.ok) {
+        const qrDataUrl = extractSafeQrDataUrl(result);
+        const pairingCode = extractPairingCodeFromResult(result);
+        const webhookNotice = extractWebhookNoticeFromResult(result);
+        const webhookConfigured = Boolean(result.details?.webhookConfigured);
+        const qrTtlMs = extractQrTtlMsFromResult(result);
+        if (qrDataUrl || pairingCode || webhookNotice) {
+          setEphemeralConnectByChannel((prev) => ({
+            ...prev,
+            [channelId]: {
+              qrDataUrl,
+              pairingCode,
+              webhookConfigured,
+              webhookNotice,
+              receivedAt: new Date().toISOString(),
+              expiresAt: Date.now() + qrTtlMs
+            }
+          }));
+        } else {
+          clearEphemeralConnect(channelId);
+        }
+        toast.success(result.userMessage);
+      } else {
+        clearEphemeralConnect(channelId);
+        setActionError({ status: 400, code: result.code, message: result.userMessage });
+        toast.error(result.userMessage);
+      }
+    } catch (err) {
+      clearEphemeralConnect(channelId);
+      const parsed = extractCommApiError(err, 'Não foi possível reconectar o canal.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleDiagnoseChannel = async (channelId: string) => {
+    setActionError(null);
+    setBusyActionKey(`diagnose:${channelId}`);
+    try {
+      const diagnostics = await communicationApi.diagnoseChannel(channelId);
+      setDiagnosticsByChannel((prev) => ({ ...prev, [channelId]: diagnostics }));
+      if (diagnostics.overallStatus === 'healthy') {
+        toast.success('Diagnóstico concluído: canal Evolution API saudável.');
+      } else if (diagnostics.overallStatus === 'degraded') {
+        toast.info(diagnostics.recommendedAction || 'Diagnóstico concluído com alertas.');
+      } else {
+        toast.error(diagnostics.recommendedAction || 'Diagnóstico detectou falha no canal.');
+      }
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível executar o diagnóstico do canal.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
   const handleSendManualText = async (
     channelId: string,
     payload: SendManualTextPayload
@@ -483,6 +565,7 @@ export default function CommunicationHub() {
       } else {
         const res = await communicationApi.deleteChannel(channel.id);
         clearEphemeralConnect(channel.id);
+        clearDiagnostics(channel.id);
         setOverview((prev) =>
           prev
             ? {
@@ -982,10 +1065,14 @@ export default function CommunicationHub() {
                   storage={overview.storage}
                   busyActionKey={busyActionKey}
                   ephemeralConnectByChannel={ephemeralConnectByChannel}
+                  diagnosticsByChannel={diagnosticsByChannel}
                   onClearEphemeralConnect={clearEphemeralConnect}
+                  onClearDiagnostics={clearDiagnostics}
                   onCreateChannel={handleCreateChannel}
                   onAcceptRisk={handleAcceptEvolutionRisk}
                   onConnectChannel={handleConnectChannel}
+                  onReconnectChannel={handleReconnectChannel}
+                  onDiagnoseChannel={handleDiagnoseChannel}
                   onCheckStatus={handleCheckStatus}
                   onSendManualText={handleSendManualText}
                   onRequestDisconnect={(channel) =>

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Clock,
@@ -8,6 +9,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldAlert,
   Smartphone,
@@ -25,6 +27,7 @@ import {
   type CommPermissions,
   type CreateEvolutionChannelPayload,
   type EphemeralEvolutionConnectState,
+  type EvolutionChannelDiagnostics,
   type ProviderOverviewItem,
   type SendManualTextPayload,
   type StorageBackendStatus
@@ -38,10 +41,14 @@ interface EvolutionConnectionTabProps {
   storage: StorageBackendStatus;
   busyActionKey: string | null;
   ephemeralConnectByChannel: Record<string, EphemeralEvolutionConnectState>;
+  diagnosticsByChannel: Record<string, EvolutionChannelDiagnostics>;
   onClearEphemeralConnect: (channelId: string) => void;
+  onClearDiagnostics: (channelId: string) => void;
   onCreateChannel: (payload: CreateEvolutionChannelPayload) => Promise<boolean>;
   onAcceptRisk: (channelId: string) => Promise<void>;
   onConnectChannel: (channelId: string) => Promise<void>;
+  onReconnectChannel: (channelId: string) => Promise<void>;
+  onDiagnoseChannel: (channelId: string) => Promise<void>;
   onCheckStatus: (channelId: string) => Promise<void>;
   onSendManualText: (channelId: string, payload: SendManualTextPayload) => Promise<boolean>;
   onRequestDisconnect: (channel: CommChannelPublicView) => void;
@@ -56,10 +63,14 @@ export default function EvolutionConnectionTab({
   storage,
   busyActionKey,
   ephemeralConnectByChannel,
+  diagnosticsByChannel,
   onClearEphemeralConnect,
+  onClearDiagnostics,
   onCreateChannel,
   onAcceptRisk,
   onConnectChannel,
+  onReconnectChannel,
+  onDiagnoseChannel,
   onCheckStatus,
   onSendManualText,
   onRequestDisconnect,
@@ -96,11 +107,15 @@ export default function EvolutionConnectionTab({
     return `ui-manual:${channelId.slice(0, 16)}:${suffix}`;
   };
 
+  const safeChannels = Array.isArray(channels) ? channels : [];
+  const missingRequirements = Array.isArray(providerInfo?.missingRequirements)
+    ? providerInfo.missingRequirements
+    : [];
   const catalog = providerInfo?.catalog;
   const tabSummary = resolveProviderTabSummary({
     provider: 'evolution',
     providerInfo,
-    channels,
+    channels: safeChannels,
     storage
   });
 
@@ -262,9 +277,9 @@ export default function EvolutionConnectionTab({
                   ? 'Variáveis de ambiente da Evolution API v2 detectadas no servidor.'
                   : 'Configuração pendente no servidor para o adaptador da Evolution API v2.'}
               </p>
-              {providerInfo && providerInfo.missingRequirements.length > 0 && (
+              {missingRequirements.length > 0 && (
                 <p className="text-amber-700 dark:text-amber-400 font-mono">
-                  Variáveis pendentes no backend: {providerInfo.missingRequirements.join(', ')}
+                  Variáveis pendentes no backend: {missingRequirements.join(', ')}
                 </p>
               )}
               <p className="text-gray-500 dark:text-zinc-400">
@@ -379,14 +394,14 @@ export default function EvolutionConnectionTab({
               Canais Evolution API cadastrados
             </h3>
             <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5 tabular-nums">
-              {channels.length === 0
+              {safeChannels.length === 0
                 ? 'Nenhum canal Evolution cadastrado para esta empresa.'
-                : `${channels.length} ${channels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
+                : `${safeChannels.length} ${safeChannels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
             </p>
           </div>
         </div>
 
-        {channels.length === 0 ? (
+        {safeChannels.length === 0 ? (
           <div className="rounded-xl border border-dashed border-gray-200 dark:border-zinc-800 p-8 text-center space-y-2">
             <Smartphone className="w-8 h-8 text-gray-400 dark:text-zinc-600 mx-auto" />
             <p className="text-sm font-semibold text-gray-800 dark:text-zinc-200">
@@ -398,12 +413,14 @@ export default function EvolutionConnectionTab({
           </div>
         ) : (
           <div className="divide-y divide-gray-100 dark:divide-zinc-800">
-            {channels.map((channel) => {
+            {safeChannels.map((channel) => {
               const displayState = resolveChannelDisplayState(channel, providerInfo);
               const riskAccepted = Boolean(channel.risk_ack_accepted_at);
               const localChecked = Boolean(riskCheckedByChannel[channel.id]);
               const isAccepting = busyActionKey === `accept-risk:${channel.id}`;
               const isConnecting = busyActionKey === `connect:${channel.id}`;
+              const isReconnecting = busyActionKey === `reconnect:${channel.id}`;
+              const isDiagnosing = busyActionKey === `diagnose:${channel.id}`;
               const isChecking = busyActionKey === `status:${channel.id}`;
               const isDisconnecting = busyActionKey === `disconnect:${channel.id}`;
               const isDeleting = busyActionKey === `delete:${channel.id}`;
@@ -411,12 +428,15 @@ export default function EvolutionConnectionTab({
               const anyChannelBusy =
                 isAccepting ||
                 isConnecting ||
+                isReconnecting ||
+                isDiagnosing ||
                 isChecking ||
                 isDisconnecting ||
                 isDeleting ||
                 isSendingManual;
 
               const ephemeral = ephemeralConnectByChannel[channel.id];
+              const diagnostics = diagnosticsByChannel[channel.id];
               const showPairingPanel =
                 Boolean(ephemeral) &&
                 channel.status !== 'connected' &&
@@ -554,6 +574,41 @@ export default function EvolutionConnectionTab({
                           <RefreshCw className="w-3.5 h-3.5" />
                         )}
                         <span>Verificar estado</span>
+                      </button>
+
+                      {permissions.canManageChannels && (
+                        <button
+                          type="button"
+                          disabled={!riskAccepted || anyChannelBusy}
+                          onClick={() => onReconnectChannel(channel.id)}
+                          title={
+                            !riskAccepted
+                              ? 'Registre o aceite do aviso de risco antes de reconectar.'
+                              : 'Reiniciar sessão na Evolution API v2, gerar novo QR se necessário e re-sincronizar webhook'
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-gray-200 dark:border-zinc-700 text-gray-700 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                        >
+                          {isReconnecting ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isReconnecting ? 'Reconectando...' : 'Reconectar'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={anyChannelBusy}
+                        onClick={() => onDiagnoseChannel(channel.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-gray-200 dark:border-zinc-700 text-gray-700 dark:text-zinc-200 hover:bg-gray-50 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {isDiagnosing ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Activity className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isDiagnosing ? 'Diagnosticando...' : 'Diagnosticar'}</span>
                       </button>
 
                       {permissions.canManageChannels && (
@@ -815,6 +870,80 @@ export default function EvolutionConnectionTab({
                           {sendForm.error}
                         </p>
                       )}
+                    </div>
+                  )}
+
+                  {/* Diagnostics Checklist Panel */}
+                  {diagnostics && Array.isArray(diagnostics.checks) && (
+                    <div className="rounded-2xl border border-gray-200 dark:border-zinc-800 bg-gray-50/70 dark:bg-zinc-950/60 p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Activity className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37] shrink-0" />
+                            <h5 className="text-xs font-bold text-gray-900 dark:text-white">
+                              Diagnóstico da instância Evolution API v2
+                            </h5>
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                diagnostics.overallStatus === 'healthy'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : diagnostics.overallStatus === 'degraded'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                              }`}
+                            >
+                              {diagnostics.overallStatus === 'healthy'
+                                ? 'Saudável'
+                                : diagnostics.overallStatus === 'degraded'
+                                  ? 'Atenção'
+                                  : 'Falha detectada'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-500 dark:text-zinc-400 tabular-nums">
+                            Verificado em {formatDateTimePtBr(diagnostics.checkedAt)}
+                            {diagnostics.liveState ? ` · Estado remoto: ${diagnostics.liveState}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onClearDiagnostics(channel.id)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-gray-800 dark:text-zinc-400 dark:hover:text-zinc-200 whitespace-nowrap shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Fechar</span>
+                        </button>
+                      </div>
+
+                      {diagnostics.recommendedAction && (
+                        <p className="text-xs text-gray-700 dark:text-zinc-300 leading-relaxed">
+                          <strong>Próximo passo recomendado:</strong> {diagnostics.recommendedAction}
+                        </p>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {diagnostics.checks.map((item) => (
+                          <div
+                            key={item.key}
+                            className="rounded-xl border border-gray-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 flex items-start gap-2.5 text-xs"
+                          >
+                            {item.status === 'ok' ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                            ) : item.status === 'warning' ? (
+                              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                            )}
+                            <div className="space-y-0.5 min-w-0">
+                              <p className="font-semibold text-gray-900 dark:text-white">
+                                {item.label}
+                              </p>
+                              <p className="text-gray-600 dark:text-zinc-400 leading-relaxed">
+                                {item.message}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 

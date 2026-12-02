@@ -1091,4 +1091,192 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
       'QR refresh on an existing instance must NOT call POST /instance/create again'
     );
   });
+
+  it('12. enforces backend-only Evolution server configuration (blocks client apiUrl/apiKey overrides)', async () => {
+    await assert.rejects(
+      () =>
+        communicationService.createChannel(alphaAdmin, {
+          provider: 'evolution',
+          display_name: 'Tentativa Override URL',
+          credentials_json: {
+            apiUrl: 'https://attacker.example.com',
+            apiKey: 'stolen-key'
+          }
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof CommDomainError);
+        assert.equal(err.statusCode, 400);
+        assert.equal(err.code, 'EVOLUTION_BACKEND_ONLY_CONFIG');
+        return true;
+      }
+    );
+
+    // Express router blocks ANY client-supplied credentials_json on POST /comm/channels for evolution
+    const { createCommunicationRouter } = await import('../src/modules/communication/routes.js');
+    const router = createCommunicationRouter({
+      authenticateToken: (req: any, _res, next) => {
+        req.user = {
+          id: alphaAdmin.userId,
+          barbershopId: alphaAdmin.organizationId,
+          role: alphaAdmin.role,
+          email: alphaAdmin.email
+        };
+        next();
+      },
+      requireMaster: (_req, _res, next) => next()
+    });
+
+    const expressApp = (await import('express')).default();
+    expressApp.use( (await import('express')).default.json() );
+    expressApp.use('/api', router);
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as import('net').AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/comm/channels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'evolution',
+          display_name: 'Canal com credencial no client',
+          credentials_json: { token: 'client-supplied-secret' }
+        })
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, 'EVOLUTION_BACKEND_ONLY_CONFIG');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+  });
+
+  it('13. runs non-secret Evolution v2 diagnostics and explicit reconnect (restart + QR + webhook sync) with strict tenant isolation', async () => {
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Diagnostico',
+      external_instance_id: 'comm_diag_01'
+    });
+
+    // Cross-tenant access to diagnose/reconnect MUST return 404
+    await assert.rejects(
+      () => communicationService.diagnoseChannel(betaAdmin, ch.id),
+      (err: unknown) => {
+        assert.ok(err instanceof CommDomainError);
+        assert.equal(err.statusCode, 404);
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => communicationService.reconnectChannel(betaAdmin, ch.id),
+      (err: unknown) => {
+        assert.ok(err instanceof CommDomainError);
+        assert.equal(err.statusCode, 404);
+        return true;
+      }
+    );
+
+    // 1) Diagnose when EVOLUTION_API_URL / EVOLUTION_API_KEY are missing
+    const missingDiag = await communicationService.diagnoseChannel(alphaAdmin, ch.id);
+    assert.equal(missingDiag.diagnostics.overallStatus, 'error');
+    assert.equal(
+      missingDiag.diagnostics.checks.find((c) => c.key === 'backend_config')?.code,
+      'EVOLUTION_NOT_CONFIGURED'
+    );
+
+    // 2) Configure backend-only env vars and mock remote 401 auth failure
+    process.env.EVOLUTION_API_URL = 'https://evo.example.com';
+    process.env.EVOLUTION_API_KEY = 'super-secret-evo-key-987654';
+    process.env.COMM_WEBHOOK_PUBLIC_URL = 'https://saas.example.com';
+
+    setEvolutionAdapterFetchForTests(async () =>
+      makeJsonResponse({ error: 'Unauthorized super-secret-evo-key-987654' }, 401)
+    );
+    const authFailDiag = await communicationService.diagnoseChannel(alphaAdmin, ch.id);
+    assert.equal(authFailDiag.diagnostics.overallStatus, 'error');
+    assert.equal(
+      authFailDiag.diagnostics.checks.find((c) => c.key === 'remote_connection')?.code,
+      'EVOLUTION_AUTH_FAILED'
+    );
+    const serializedDiag = JSON.stringify(authFailDiag);
+    assert.equal(serializedDiag.includes('super-secret-evo-key-987654'), false);
+    assert.equal(serializedDiag.includes('evo.example.com'), false);
+
+    // 3) Reconnect blocked before risk acknowledgement
+    await assert.rejects(
+      () => communicationService.reconnectChannel(alphaAdmin, ch.id),
+      (err: unknown) => {
+        assert.ok(err instanceof CommDomainError);
+        assert.equal(err.code, 'EVOLUTION_RISK_ACK_REQUIRED');
+        return true;
+      }
+    );
+
+    await communicationService.acceptEvolutionRisk(alphaAdmin, ch.id, true);
+
+    // 4) Reconnect triggers PUT /instance/restart and falls back to /instance/connect QR + /webhook/set
+    const calls: string[] = [];
+    let stateQueryCount = 0;
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      const url = new URL(String(input));
+      const method = String(init?.method || 'GET').toUpperCase();
+      calls.push(`${method} ${url.pathname}`);
+
+      if (url.pathname === '/instance/connectionState/comm_diag_01') {
+        stateQueryCount += 1;
+        return makeJsonResponse({ instance: { state: 'close' } }, 200);
+      }
+      if (url.pathname === '/instance/restart/comm_diag_01') {
+        assert.equal(method, 'PUT');
+        return makeJsonResponse({ restarted: true }, 200);
+      }
+      if (url.pathname === '/instance/connect/comm_diag_01') {
+        return makeJsonResponse({ base64: VALID_QR_DATA_URL, pairingCode: 'RECN-4321' }, 200);
+      }
+      if (url.pathname === '/webhook/set/comm_diag_01') {
+        return makeJsonResponse({ enabled: true }, 200);
+      }
+      return makeJsonResponse({});
+    });
+
+    const reconnectQrOut = await communicationService.reconnectChannel(alphaAdmin, ch.id);
+    assert.equal(reconnectQrOut.result.ok, true);
+    assert.equal(reconnectQrOut.result.code, 'EVOLUTION_QR_READY');
+    assert.equal(reconnectQrOut.result.details?.restarted, true);
+    assert.equal(reconnectQrOut.result.details?.webhookConfigured, true);
+    assert.equal(reconnectQrOut.channel.status, 'connecting');
+    assert.ok(calls.includes('PUT /instance/restart/comm_diag_01'));
+    assert.ok(calls.includes('GET /instance/connect/comm_diag_01'));
+    assert.ok(calls.includes('POST /webhook/set/comm_diag_01'));
+    assert.ok(stateQueryCount >= 2);
+
+    // 5) Healthy diagnostic once COMM_ENCRYPTION_KEY is set, Evolution instance is open, and remote webhook matches channel
+    process.env.COMM_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    setEvolutionAdapterFetchForTests(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/instance/connectionState/comm_diag_01') {
+        return makeJsonResponse({ instance: { state: 'open' } }, 200);
+      }
+      if (url.pathname === '/webhook/find/comm_diag_01') {
+        return makeJsonResponse(
+          {
+            enabled: true,
+            url: `https://saas.example.com/api/comm/webhooks/evolution/${ch.id}`
+          },
+          200
+        );
+      }
+      return makeJsonResponse({});
+    });
+
+    const healthyDiag = await communicationService.diagnoseChannel(alphaAdmin, ch.id);
+    assert.equal(healthyDiag.diagnostics.overallStatus, 'healthy');
+    assert.equal(healthyDiag.diagnostics.liveState, 'open');
+    assert.equal(healthyDiag.diagnostics.webhookReady, true);
+    assert.ok(healthyDiag.diagnostics.checks.every((c) => c.status === 'ok'));
+  });
 });

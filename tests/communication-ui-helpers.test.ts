@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import api from '../src/lib/api.js';
 import {
   assertValidCommunicationOverview,
   canCreateOfficialMetaChannel,
+  communicationApi,
   DEFAULT_QR_TTL_MS,
   extractCommApiError,
   extractPairingCodeFromResult,
@@ -448,5 +450,171 @@ describe('Communication Hub UI Helpers (Stage 2)', () => {
       storage: { mode: 'supabase', isProductionOrVercel: true, hasServiceRoleKey: true, tables: undefined as unknown as StorageBackendStatus['tables'] }
     });
     assert.equal(defensiveSummary.state, 'no_channel');
+  });
+
+  it('rejects malformed or HTML 200 responses across communicationApi list, diagnostics, and reconnect calls instead of masking errors', async () => {
+    const prevAdapter = api.defaults.adapter;
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {}
+    };
+
+    try {
+      // Simulate HTML SPA fallback returned with HTTP 200 on list endpoints
+      api.defaults.adapter = async (config) => ({
+        data: '<!doctype html><html><body>Fallback</body></html>',
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      });
+
+      await assert.rejects(
+        () => communicationApi.listContacts(),
+        (err: unknown) => {
+          const parsed = extractCommApiError(err, 'Fallback');
+          assert.equal(parsed.code, 'COMM_INVALID_API_RESPONSE');
+          assert.equal(parsed.status, 502);
+          return true;
+        }
+      );
+
+      await assert.rejects(
+        () => communicationApi.listConversations(),
+        (err: unknown) => {
+          assert.equal(extractCommApiError(err, 'Fallback').code, 'COMM_INVALID_API_RESPONSE');
+          return true;
+        }
+      );
+
+      await assert.rejects(
+        () => communicationApi.listMessages('conv-1'),
+        (err: unknown) => {
+          assert.equal(extractCommApiError(err, 'Fallback').code, 'COMM_INVALID_API_RESPONSE');
+          return true;
+        }
+      );
+
+      await assert.rejects(
+        () => communicationApi.diagnoseChannel('ch-1'),
+        (err: unknown) => {
+          assert.equal(extractCommApiError(err, 'Fallback').code, 'COMM_INVALID_API_RESPONSE');
+          return true;
+        }
+      );
+
+      // Simulate valid reload after transient failure
+      let attempt = 0;
+      const validOverview: CommunicationOverview = {
+        organizationId: 'org-1',
+        permissions: basePermissions,
+        settings: baseSettings,
+        encryptionKeyConfigured: true,
+        storage: readyStorage,
+        providers: [evoConfiguredProvider],
+        channels: [makeChannel()],
+        foundationNotice: 'OK'
+      };
+      api.defaults.adapter = async (config) => {
+        attempt += 1;
+        if (attempt === 1) {
+          const response = {
+            data: { error: 'Migração pendente no Supabase.', code: 'COMM_MIGRATION_REQUIRED' },
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: {},
+            config
+          };
+          const err = new Error('Request failed with status code 503') as Error & {
+            isAxiosError: boolean;
+            response: typeof response;
+          };
+          err.isAxiosError = true;
+          err.response = response;
+          throw err;
+        }
+        return {
+          data: validOverview,
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config
+        };
+      };
+
+      await assert.rejects(
+        () => communicationApi.fetchOverview(),
+        (err: unknown) => {
+          const parsed = extractCommApiError(err, 'Fallback');
+          assert.equal(parsed.code, 'COMM_MIGRATION_REQUIRED');
+          assert.equal(parsed.status, 503);
+          return true;
+        }
+      );
+
+      const reloaded = await communicationApi.fetchOverview();
+      assert.equal(reloaded.organizationId, 'org-1');
+      assert.equal(reloaded.channels.length, 1);
+
+      // Valid diagnoseChannel and reconnectChannel contract responses
+      api.defaults.adapter = async (config) => {
+        if (config.url?.endsWith('/diagnose')) {
+          return {
+            data: {
+              diagnostics: {
+                channelId: 'ch-1',
+                provider: 'evolution',
+                checkedAt: '2026-12-02T10:00:00.000Z',
+                overallStatus: 'healthy',
+                instanceName: 'comm_org1_ch1',
+                channelStatus: 'connected',
+                liveState: 'open',
+                webhookReady: true,
+                checks: [
+                  {
+                    key: 'backend_config',
+                    label: 'Configuração',
+                    status: 'ok',
+                    message: 'OK'
+                  }
+                ],
+                recommendedAction: 'Tudo certo.'
+              }
+            },
+            status: 200,
+            statusText: 'OK',
+            headers: {},
+            config
+          };
+        }
+        return {
+          data: {
+            result: { ok: true, code: 'EVOLUTION_RECONNECTED', userMessage: 'Reconectado' },
+            channel: makeChannel({ status: 'connected' })
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config
+        };
+      };
+
+      const diag = await communicationApi.diagnoseChannel('ch-1');
+      assert.equal(diag.overallStatus, 'healthy');
+      assert.equal(diag.checks.length, 1);
+
+      const reconnected = await communicationApi.reconnectChannel('ch-1');
+      assert.equal(reconnected.result.ok, true);
+      assert.equal(reconnected.channel.status, 'connected');
+    } finally {
+      api.defaults.adapter = prevAdapter;
+      if (prevLocalStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+      }
+    }
   });
 });

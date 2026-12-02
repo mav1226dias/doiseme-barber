@@ -85,16 +85,19 @@ export default function CommContactsTab({ permissions }: CommContactsTabProps) {
     void loadAll(false);
   }, [loadAll]);
 
+  const safeContacts = useMemo(() => (Array.isArray(contacts) ? contacts : []), [contacts]);
+
   const filteredContacts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return contacts;
-    return contacts.filter(
+    if (!q) return safeContacts;
+    const qDigits = q.replace(/\D/g, '');
+    return safeContacts.filter(
       (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.phone_e164.includes(q.replace(/\D/g, '')) ||
+        (c.name || '').toLowerCase().includes(q) ||
+        (qDigits.length > 0 && (c.phone_e164 || '').includes(qDigits)) ||
         (c.email || '').toLowerCase().includes(q)
     );
-  }, [contacts, search]);
+  }, [safeContacts, search]);
 
   const handleCreateContact = async (e: React.FormEvent) => {
     e.preventDefault();

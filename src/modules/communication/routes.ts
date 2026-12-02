@@ -436,6 +436,17 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     try {
       const actor = getActorOrThrow(req, deps);
       const parsed = createChannelSchema.parse(req.body || {});
+      if (
+        parsed.provider === 'evolution' &&
+        parsed.credentials_json &&
+        Object.keys(parsed.credentials_json).length > 0
+      ) {
+        throw new CommDomainError(
+          400,
+          'EVOLUTION_BACKEND_ONLY_CONFIG',
+          'URL e API Key da Evolution API devem ser configuradas exclusivamente no backend.'
+        );
+      }
       const channel = await communicationService.createChannel(actor, parsed, getClientIp(req));
       res.status(201).json({ channel });
     } catch (err) {
@@ -463,6 +474,34 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     try {
       const actor = getActorOrThrow(req, deps);
       const output = await communicationService.initiateChannelConnection(
+        actor,
+        String(req.params.id || ''),
+        getClientIp(req)
+      );
+      res.json(output);
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.post('/comm/channels/:id/reconnect', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const output = await communicationService.reconnectChannel(
+        actor,
+        String(req.params.id || ''),
+        getClientIp(req)
+      );
+      res.json(output);
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.post('/comm/channels/:id/diagnose', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const output = await communicationService.diagnoseChannel(
         actor,
         String(req.params.id || ''),
         getClientIp(req)

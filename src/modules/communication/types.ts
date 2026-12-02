@@ -221,6 +221,27 @@ export interface ProviderActionResult {
   details?: Record<string, unknown>;
 }
 
+export interface EvolutionDiagnosticCheckItem {
+  key: string;
+  label: string;
+  status: 'ok' | 'warning' | 'error';
+  message: string;
+  code?: string;
+}
+
+export interface EvolutionChannelDiagnostics {
+  channelId: string;
+  provider: 'evolution';
+  checkedAt: string;
+  overallStatus: 'healthy' | 'degraded' | 'error';
+  instanceName: string | null;
+  channelStatus: CommChannelStatus;
+  liveState: string | null;
+  webhookReady: boolean;
+  checks: EvolutionDiagnosticCheckItem[];
+  recommendedAction: string | null;
+}
+
 /**
  * Shared adapter contract for Evolution API (unofficial) and Meta WhatsApp Cloud API (official).
  * Keeps the communication core completely decoupled from any specific WhatsApp provider.
@@ -233,6 +254,8 @@ export interface CommunicationProviderAdapter {
     missingRequirements: string[];
   }>;
   initiateConnection(channel: CommChannelRecord): Promise<ProviderActionResult>;
+  reconnect?(channel: CommChannelRecord): Promise<ProviderActionResult>;
+  diagnose?(channel: CommChannelRecord): Promise<EvolutionChannelDiagnostics>;
   checkConnectionStatus(channel: CommChannelRecord): Promise<ProviderActionResult>;
   disconnect(channel: CommChannelRecord): Promise<ProviderActionResult>;
   deleteInstance?(channel: CommChannelRecord): Promise<ProviderActionResult>;

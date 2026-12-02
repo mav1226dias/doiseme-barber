@@ -57,6 +57,7 @@ export default function CommConversationsTab({
   const [loadingList, setLoadingList] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const [pauseMinutes, setPauseMinutes] = useState<number>(
@@ -65,8 +66,16 @@ export default function CommConversationsTab({
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
 
-  const channelMap = useMemo(() => new Map(channels.map((ch) => [ch.id, ch])), [channels]);
-  const contactMap = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
+  const safeChannels = useMemo(() => (Array.isArray(channels) ? channels : []), [channels]);
+  const safeConversations = useMemo(
+    () => (Array.isArray(conversations) ? conversations : []),
+    [conversations]
+  );
+  const safeContacts = useMemo(() => (Array.isArray(contacts) ? contacts : []), [contacts]);
+  const safeMessages = useMemo(() => (Array.isArray(messages) ? messages : []), [messages]);
+
+  const channelMap = useMemo(() => new Map(safeChannels.map((ch) => [ch.id, ch])), [safeChannels]);
+  const contactMap = useMemo(() => new Map(safeContacts.map((c) => [c.id, c])), [safeContacts]);
 
   const loadConversations = useCallback(async () => {
     setLoadingList(true);
@@ -95,6 +104,7 @@ export default function CommConversationsTab({
 
   const loadConversationDetails = useCallback(async (conversationId: string) => {
     setLoadingMessages(true);
+    setMessagesError(null);
     try {
       const [msgs, elig] = await Promise.all([
         communicationApi.listMessages(conversationId, 150),
@@ -104,6 +114,9 @@ export default function CommConversationsTab({
       setEligibility(elig);
     } catch (err) {
       const parsed = extractCommApiError(err, 'Não foi possível carregar as mensagens da conversa.');
+      setMessages([]);
+      setEligibility(null);
+      setMessagesError(`${parsed.code}: ${parsed.message}`);
       toast.error(parsed.message);
     } finally {
       setLoadingMessages(false);
@@ -120,12 +133,13 @@ export default function CommConversationsTab({
     } else {
       setMessages([]);
       setEligibility(null);
+      setMessagesError(null);
     }
   }, [selectedConvId, loadConversationDetails]);
 
   const selectedConv = useMemo(
-    () => conversations.find((c) => c.id === selectedConvId) || null,
-    [conversations, selectedConvId]
+    () => safeConversations.find((c) => c.id === selectedConvId) || null,
+    [safeConversations, selectedConvId]
   );
   const selectedContact = selectedConv ? contactMap.get(selectedConv.contact_id) || null : null;
   const selectedChannel = selectedConv ? channelMap.get(selectedConv.channel_id) || null : null;
@@ -247,14 +261,14 @@ export default function CommConversationsTab({
         {/* Conversation List */}
         <section className="lg:col-span-4 bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl overflow-hidden flex flex-col max-h-[620px]">
           <div className="px-4 py-3 border-b border-gray-100 dark:border-zinc-800 text-xs font-bold text-gray-700 dark:text-zinc-300">
-            Conversas ({conversations.length})
+            Conversas ({safeConversations.length})
           </div>
           {loadingList ? (
             <div className="p-8 flex items-center justify-center gap-2 text-xs text-gray-500">
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>Carregando...</span>
             </div>
-          ) : conversations.length === 0 ? (
+          ) : safeConversations.length === 0 ? (
             <div className="p-6 text-xs text-gray-500 dark:text-zinc-400 text-center space-y-1.5">
               <MessageSquare className="w-5 h-5 mx-auto text-gray-400" />
               <p>Nenhuma conversa registrada ainda.</p>
@@ -264,7 +278,7 @@ export default function CommConversationsTab({
             </div>
           ) : (
             <div className="divide-y divide-gray-100 dark:divide-zinc-800 overflow-y-auto">
-              {conversations.map((conv) => {
+              {safeConversations.map((conv) => {
                 const contact = contactMap.get(conv.contact_id);
                 const channel = channelMap.get(conv.channel_id);
                 const active = conv.id === selectedConvId;
@@ -433,12 +447,27 @@ export default function CommConversationsTab({
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Carregando histórico...</span>
                   </div>
-                ) : messages.length === 0 ? (
+                ) : messagesError ? (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/20 p-4 text-xs text-red-800 dark:text-red-200 space-y-2.5"
+                  >
+                    <p>{messagesError}</p>
+                    <button
+                      type="button"
+                      onClick={() => void loadConversationDetails(selectedConv.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold bg-black text-white dark:bg-[#D4AF37] dark:text-black hover:opacity-90"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Tentar novamente</span>
+                    </button>
+                  </div>
+                ) : safeMessages.length === 0 ? (
                   <div className="py-12 text-center text-xs text-gray-500 dark:text-zinc-400">
                     Nenhuma mensagem registrada nesta conversa.
                   </div>
                 ) : (
-                  messages.map((msg) => {
+                  safeMessages.map((msg) => {
                     const isOutbound = msg.direction === 'outbound';
                     return (
                       <div

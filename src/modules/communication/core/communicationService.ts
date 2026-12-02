@@ -19,6 +19,7 @@ import {
   type CommSettings,
   type CommSourceProduct,
   type CommSuppression,
+  type EvolutionChannelDiagnostics,
   type ProviderActionResult
 } from '../types.js';
 import {
@@ -43,6 +44,7 @@ import {
 import { getProviderAdapter, listRegisteredProviders } from '../adapters/registry.js';
 import {
   buildHubInstanceName,
+  diagnoseEvolutionChannel,
   isLegacyInstanceName,
   isValidEvolutionInstanceName,
   parseEvolutionWebhookPayload,
@@ -785,6 +787,14 @@ export const communicationService = {
           encryptedCredentials = encryptChannelSecret(JSON.stringify({ accessToken: rawAccessToken }));
         }
       } else {
+        const forbiddenServerKeys = ['apiUrl', 'api_url', 'apiKey', 'api_key', 'url', 'key'];
+        if (forbiddenServerKeys.some((k) => k in (input.credentials_json || {}))) {
+          throw new CommDomainError(
+            400,
+            'EVOLUTION_BACKEND_ONLY_CONFIG',
+            'URL e API Key da Evolution API devem ser configuradas exclusivamente nas variáveis de ambiente do backend.'
+          );
+        }
         encryptedCredentials = encryptChannelSecret(JSON.stringify(input.credentials_json));
       }
     }
@@ -1257,6 +1267,165 @@ export const communicationService = {
     });
 
     return { result, channel: toPublicChannelView(updated) };
+  },
+
+  async diagnoseChannel(
+    actor: AuthenticatedCommActor,
+    channelId: string,
+    ip?: string | null
+  ): Promise<{ diagnostics: EvolutionChannelDiagnostics }> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(permissions, 'canViewOverview');
+
+    const channel = await commRepository.getChannelById(actor.organizationId, channelId);
+    if (!channel) {
+      throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado.');
+    }
+
+    if (channel.provider !== 'evolution') {
+      throw new CommDomainError(
+        400,
+        'DIAGNOSTICS_ONLY_FOR_EVOLUTION',
+        'O diagnóstico avançado de instância está disponível apenas para canais Evolution API.'
+      );
+    }
+
+    const diagnostics = await diagnoseEvolutionChannel(channel);
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.channel.diagnosed',
+      resourceType: 'comm_channel',
+      resourceId: channel.id,
+      status: diagnostics.overallStatus === 'error' ? 'failed' : 'success',
+      details: {
+        provider: channel.provider,
+        overallStatus: diagnostics.overallStatus,
+        liveState: diagnostics.liveState,
+        webhookReady: diagnostics.webhookReady
+      },
+      ip
+    });
+
+    return { diagnostics };
+  },
+
+  async reconnectChannel(
+    actor: AuthenticatedCommActor,
+    channelId: string,
+    ip?: string | null
+  ): Promise<{ result: ProviderActionResult; channel: CommChannelPublicView }> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(permissions, 'canManageChannels');
+
+    const channel = await commRepository.getChannelById(actor.organizationId, channelId);
+    if (!channel) {
+      throw new CommDomainError(404, 'CHANNEL_NOT_FOUND', 'Canal não encontrado.');
+    }
+
+    if (channel.provider !== 'evolution') {
+      return this.initiateChannelConnection(actor, channelId, ip);
+    }
+
+    if (!channel.risk_ack_accepted_at) {
+      const err = formatUserFriendlyCommError('EVOLUTION_RISK_ACK_REQUIRED');
+      throw new CommDomainError(400, err.code, err.message);
+    }
+
+    let workingChannel = channel;
+    if (!workingChannel.external_instance_id) {
+      workingChannel = {
+        ...workingChannel,
+        external_instance_id: buildHubInstanceName(actor.organizationId, workingChannel.id)
+      };
+    }
+
+    const adapter = getProviderAdapter('evolution');
+    const result = adapter.reconnect
+      ? await adapter.reconnect(workingChannel)
+      : await adapter.initiateConnection(workingChannel);
+    const timestamp = nowIso();
+
+    const discoveredPhone =
+      typeof result.details?.connectedPhone === 'string' && result.details.connectedPhone
+        ? normalizePhoneE164(result.details.connectedPhone)
+        : '';
+    const effectivePhone = discoveredPhone || workingChannel.phone_e164;
+
+    if (effectivePhone && effectivePhone !== workingChannel.phone_e164) {
+      await assertPhoneExclusivity({
+        organizationId: actor.organizationId,
+        provider: 'evolution',
+        phoneE164: effectivePhone,
+        excludeChannelId: workingChannel.id
+      });
+    }
+
+    let webhookSecretHash = workingChannel.webhook_secret_hash;
+    let webhookConfigured = false;
+    let webhookNotice: string | undefined;
+
+    if (result.ok && adapter.configureWebhook) {
+      const publicBase = resolvePublicWebhookBaseUrl();
+      if (publicBase) {
+        const rawWebhookSecret = crypto.randomBytes(32).toString('hex');
+        const webhookUrl = `${publicBase}/api/comm/webhooks/evolution/${encodeURIComponent(workingChannel.id)}`;
+        const whRes = await adapter.configureWebhook({
+          channel: workingChannel,
+          webhookUrl,
+          webhookSecret: rawWebhookSecret
+        });
+        if (whRes.ok) {
+          webhookSecretHash = hashWebhookSecret(rawWebhookSecret);
+          webhookConfigured = true;
+        } else {
+          webhookNotice = `Reconexão executada, mas a sincronização do webhook falhou: ${whRes.userMessage}`;
+        }
+      } else {
+        webhookNotice =
+          'URL pública HTTPS não configurada (COMM_WEBHOOK_PUBLIC_URL / APP_URL). Webhook automático aguardando URL HTTPS pública.';
+      }
+    }
+
+    const updated = await commRepository.upsertChannel({
+      ...workingChannel,
+      phone_e164: effectivePhone || null,
+      webhook_secret_hash: webhookSecretHash,
+      status: result.status || workingChannel.status,
+      last_error_code: result.ok ? null : result.code,
+      last_error_message: result.ok ? null : result.userMessage,
+      last_checked_at: timestamp,
+      updated_at: timestamp
+    });
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.channel.reconnect_requested',
+      resourceType: 'comm_channel',
+      resourceId: workingChannel.id,
+      status: result.ok ? 'success' : 'failed',
+      details: {
+        provider: 'evolution',
+        resultCode: result.code,
+        status: updated.status,
+        webhookConfigured
+      },
+      ip
+    });
+
+    return {
+      result: {
+        ...result,
+        details: {
+          ...(result.details || {}),
+          webhookConfigured,
+          ...(webhookNotice ? { webhookNotice } : {})
+        }
+      },
+      channel: toPublicChannelView(updated)
+    };
   },
 
   async disconnectChannel(

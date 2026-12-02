@@ -200,6 +200,27 @@ export interface EphemeralEvolutionConnectState {
   expiresAt: number;
 }
 
+export interface EvolutionDiagnosticCheckItem {
+  key: string;
+  label: string;
+  status: 'ok' | 'warning' | 'error';
+  message: string;
+  code?: string;
+}
+
+export interface EvolutionChannelDiagnostics {
+  channelId: string;
+  provider: 'evolution';
+  checkedAt: string;
+  overallStatus: 'healthy' | 'degraded' | 'error';
+  instanceName: string | null;
+  channelStatus: CommChannelStatus;
+  liveState: string | null;
+  webhookReady: boolean;
+  checks: EvolutionDiagnosticCheckItem[];
+  recommendedAction: string | null;
+}
+
 export interface SendManualTextPayload {
   to_phone: string;
   body: string;
@@ -485,40 +506,83 @@ export function extractCommApiError(err: unknown, fallbackMessage: string): Comm
   return { status: 0, code: 'COMM_UNKNOWN_ERROR', message: fallbackMessage };
 }
 
+function createInvalidResponseError(message: string, code = 'COMM_INVALID_API_RESPONSE'): Error & { code: string; status: number } {
+  const err = new Error(message) as Error & { code: string; status: number };
+  err.code = code;
+  err.status = 502;
+  return err;
+}
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function assertPlainObjectResponse(data: unknown, contextLabel: string): Record<string, unknown> {
+  if (!isPlainObject(data)) {
+    throw createInvalidResponseError(
+      `Resposta inesperada recebida do servidor ao ${contextLabel}. Atualize a página ou tente novamente.`
+    );
+  }
+  return data;
+}
+
+export function assertArrayField<T>(data: unknown, field: string, contextLabel: string): T[] {
+  const obj = assertPlainObjectResponse(data, contextLabel);
+  if (!Array.isArray(obj[field])) {
+    throw createInvalidResponseError(
+      `Formato inválido na lista retornada ao ${contextLabel}. Atualize a página ou tente novamente.`
+    );
+  }
+  return obj[field] as T[];
+}
+
+export function assertObjectField<T>(data: unknown, field: string, contextLabel: string): T {
+  const obj = assertPlainObjectResponse(data, contextLabel);
+  if (!isPlainObject(obj[field])) {
+    throw createInvalidResponseError(
+      `Dados incompletos retornados pelo servidor ao ${contextLabel}. Tente novamente.`
+    );
+  }
+  return obj[field] as T;
+}
+
 /**
  * Type guard validating that an API response actually matches CommunicationOverview
  * (preventing runtime crashes if a proxy, stale server, or HTML fallback returns HTTP 200).
  */
 export function isValidCommunicationOverview(data: unknown): data is CommunicationOverview {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+  if (!isPlainObject(data)) {
     return false;
   }
-  const candidate = data as Record<string, unknown>;
-  if (typeof candidate.organizationId !== 'string') return false;
-  if (!Array.isArray(candidate.providers)) return false;
-  if (!Array.isArray(candidate.channels)) return false;
-  if (!candidate.permissions || typeof candidate.permissions !== 'object' || Array.isArray(candidate.permissions)) {
+  if (typeof data.organizationId !== 'string' || !data.organizationId.trim()) return false;
+  if (typeof data.encryptionKeyConfigured !== 'boolean') return false;
+  if (!Array.isArray(data.providers)) return false;
+  if (!data.providers.every((item) => isPlainObject(item) && typeof item.provider === 'string')) {
     return false;
   }
-  if (!candidate.settings || typeof candidate.settings !== 'object' || Array.isArray(candidate.settings)) {
+  if (!Array.isArray(data.channels)) return false;
+  if (!data.channels.every((ch) => isPlainObject(ch) && typeof ch.id === 'string' && typeof ch.provider === 'string')) {
     return false;
   }
-  if (!candidate.storage || typeof candidate.storage !== 'object' || Array.isArray(candidate.storage)) {
+  if (!isPlainObject(data.permissions)) {
     return false;
   }
-  const storage = candidate.storage as Record<string, unknown>;
-  if (!Array.isArray(storage.tables)) return false;
+  if (!isPlainObject(data.settings)) {
+    return false;
+  }
+  if (!isPlainObject(data.storage)) {
+    return false;
+  }
+  if (!Array.isArray(data.storage.tables)) return false;
   return true;
 }
 
 export function assertValidCommunicationOverview(data: unknown): CommunicationOverview {
   if (!isValidCommunicationOverview(data)) {
-    const err = new Error(
-      'Resposta inesperada recebida do servidor ao carregar a Central de Comunicação. Atualize a página ou tente novamente.'
-    ) as Error & { code: string; status: number };
-    err.code = 'COMM_INVALID_OVERVIEW_RESPONSE';
-    err.status = 502;
-    throw err;
+    throw createInvalidResponseError(
+      'Resposta inesperada recebida do servidor ao carregar a Central de Comunicação. Atualize a página ou tente novamente.',
+      'COMM_INVALID_OVERVIEW_RESPONSE'
+    );
   }
   return data;
 }
@@ -723,145 +787,210 @@ export const communicationApi = {
 
   async fetchShopName(): Promise<string> {
     const { data } = await api.get<{ name?: string }>('/admin/shop-info');
-    return typeof data?.name === 'string' ? data.name.trim() : '';
+    return isPlainObject(data) && typeof data.name === 'string' ? data.name.trim() : '';
   },
 
   async createChannel(payload: CreateChannelPayload): Promise<CommChannelPublicView> {
-    const { data } = await api.post<{ channel: CommChannelPublicView }>('/comm/channels', payload);
-    return data.channel;
+    const { data } = await api.post<unknown>('/comm/channels', payload);
+    return assertObjectField<CommChannelPublicView>(data, 'channel', 'cadastrar canal');
   },
 
   async acceptEvolutionRisk(channelId: string): Promise<CommChannelPublicView> {
-    const { data } = await api.post<{ channel: CommChannelPublicView }>(
+    const { data } = await api.post<unknown>(
       `/comm/channels/${encodeURIComponent(channelId)}/accept-risk`,
       { accepted: true }
     );
-    return data.channel;
+    return assertObjectField<CommChannelPublicView>(data, 'channel', 'registrar aceite de risco');
   },
 
   async initiateConnection(
     channelId: string
   ): Promise<{ result: ProviderActionResult; channel: CommChannelPublicView }> {
-    const { data } = await api.post<{
-      result: ProviderActionResult;
-      channel: CommChannelPublicView;
-    }>(`/comm/channels/${encodeURIComponent(channelId)}/connect`, {});
-    return data;
+    const { data } = await api.post<unknown>(
+      `/comm/channels/${encodeURIComponent(channelId)}/connect`,
+      {}
+    );
+    return {
+      result: assertObjectField<ProviderActionResult>(data, 'result', 'iniciar conexão'),
+      channel: assertObjectField<CommChannelPublicView>(data, 'channel', 'iniciar conexão')
+    };
+  },
+
+  async reconnectChannel(
+    channelId: string
+  ): Promise<{ result: ProviderActionResult; channel: CommChannelPublicView }> {
+    const { data } = await api.post<unknown>(
+      `/comm/channels/${encodeURIComponent(channelId)}/reconnect`,
+      {}
+    );
+    return {
+      result: assertObjectField<ProviderActionResult>(data, 'result', 'reconectar canal'),
+      channel: assertObjectField<CommChannelPublicView>(data, 'channel', 'reconectar canal')
+    };
+  },
+
+  async diagnoseChannel(channelId: string): Promise<EvolutionChannelDiagnostics> {
+    const { data } = await api.post<unknown>(
+      `/comm/channels/${encodeURIComponent(channelId)}/diagnose`,
+      {}
+    );
+    const diagnostics = assertObjectField<EvolutionChannelDiagnostics>(
+      data,
+      'diagnostics',
+      'diagnosticar canal'
+    );
+    if (!Array.isArray(diagnostics.checks)) {
+      throw createInvalidResponseError(
+        'Diagnóstico retornado em formato inválido pelo servidor. Tente novamente.'
+      );
+    }
+    return diagnostics;
   },
 
   async checkStatus(
     channelId: string
   ): Promise<{ result: ProviderActionResult; channel: CommChannelPublicView }> {
-    const { data } = await api.get<{
-      result: ProviderActionResult;
-      channel: CommChannelPublicView;
-    }>(`/comm/channels/${encodeURIComponent(channelId)}/status`);
-    return data;
+    const { data } = await api.get<unknown>(
+      `/comm/channels/${encodeURIComponent(channelId)}/status`
+    );
+    return {
+      result: assertObjectField<ProviderActionResult>(data, 'result', 'consultar status'),
+      channel: assertObjectField<CommChannelPublicView>(data, 'channel', 'consultar status')
+    };
   },
 
   async disconnectChannel(
     channelId: string
   ): Promise<{ result: ProviderActionResult; channel: CommChannelPublicView }> {
-    const { data } = await api.post<{
-      result: ProviderActionResult;
-      channel: CommChannelPublicView;
-    }>(`/comm/channels/${encodeURIComponent(channelId)}/disconnect`, {});
-    return data;
+    const { data } = await api.post<unknown>(
+      `/comm/channels/${encodeURIComponent(channelId)}/disconnect`,
+      {}
+    );
+    return {
+      result: assertObjectField<ProviderActionResult>(data, 'result', 'desconectar canal'),
+      channel: assertObjectField<CommChannelPublicView>(data, 'channel', 'desconectar canal')
+    };
   },
 
   async deleteChannel(
     channelId: string
   ): Promise<{ deleted: boolean; remoteResult?: ProviderActionResult }> {
-    const { data } = await api.delete<{ deleted: boolean; remoteResult?: ProviderActionResult }>(
-      `/comm/channels/${encodeURIComponent(channelId)}`
-    );
-    return data;
+    const { data } = await api.delete<unknown>(`/comm/channels/${encodeURIComponent(channelId)}`);
+    const obj = assertPlainObjectResponse(data, 'remover canal');
+    if (typeof obj.deleted !== 'boolean') {
+      throw createInvalidResponseError('Resposta inesperada ao remover canal.');
+    }
+    return {
+      deleted: obj.deleted,
+      ...(isPlainObject(obj.remoteResult)
+        ? { remoteResult: obj.remoteResult as unknown as ProviderActionResult }
+        : {})
+    };
   },
 
   async sendManualText(
     channelId: string,
     payload: SendManualTextPayload
   ): Promise<SendManualTextResponse> {
-    const { data } = await api.post<SendManualTextResponse>(
+    const { data } = await api.post<unknown>(
       `/comm/channels/${encodeURIComponent(channelId)}/send-text`,
       payload
     );
-    return data;
+    assertObjectField<ProviderActionResult>(data, 'result', 'enviar mensagem');
+    assertObjectField(data, 'message', 'enviar mensagem');
+    assertObjectField(data, 'conversation', 'enviar mensagem');
+    return data as SendManualTextResponse;
   },
 
   async configureMetaChannel(
     channelId: string,
     payload: ConfigureMetaChannelPayload
   ): Promise<CommChannelPublicView> {
-    const { data } = await api.patch<{ channel: CommChannelPublicView }>(
+    const { data } = await api.patch<unknown>(
       `/comm/channels/${encodeURIComponent(channelId)}/meta-config`,
       payload
     );
-    return data.channel;
+    return assertObjectField<CommChannelPublicView>(data, 'channel', 'configurar canal oficial');
   },
 
   async listMetaTemplates(channelId: string): Promise<ListMetaTemplatesResponse> {
-    const { data } = await api.get<ListMetaTemplatesResponse>(
+    const { data } = await api.get<unknown>(
       `/comm/channels/${encodeURIComponent(channelId)}/templates`
     );
-    return data;
+    const obj = assertPlainObjectResponse(data, 'listar templates');
+    if (typeof obj.ok !== 'boolean' || !Array.isArray(obj.templates)) {
+      throw createInvalidResponseError('Resposta inválida ao listar templates aprovados.');
+    }
+    return data as ListMetaTemplatesResponse;
   },
 
   async sendManualTemplate(
     channelId: string,
     payload: SendManualTemplatePayload
   ): Promise<SendManualTextResponse> {
-    const { data } = await api.post<SendManualTextResponse>(
+    const { data } = await api.post<unknown>(
       `/comm/channels/${encodeURIComponent(channelId)}/send-template`,
       payload
     );
-    return data;
+    assertObjectField<ProviderActionResult>(data, 'result', 'enviar template');
+    assertObjectField(data, 'message', 'enviar template');
+    assertObjectField(data, 'conversation', 'enviar template');
+    return data as SendManualTextResponse;
   },
 
   async updateSettings(payload: UpdateCommSettingsPayload): Promise<CommSettings> {
-    const { data } = await api.put<{ settings: CommSettings }>('/comm/settings', payload);
-    return data.settings;
+    const { data } = await api.put<unknown>('/comm/settings', payload);
+    return assertObjectField<CommSettings>(data, 'settings', 'salvar configurações');
   },
 
   async listContacts(limit = 150): Promise<CommContact[]> {
-    const { data } = await api.get<{ contacts: CommContact[] }>('/comm/contacts', {
+    const { data } = await api.get<unknown>('/comm/contacts', {
       params: { limit }
     });
-    return Array.isArray(data?.contacts) ? data.contacts : [];
+    return assertArrayField<CommContact>(data, 'contacts', 'listar contatos');
   },
 
   async upsertContact(payload: UpsertCommContactPayload): Promise<CommContact> {
-    const { data } = await api.post<{ contact: CommContact }>('/comm/contacts', payload);
-    return data.contact;
+    const { data } = await api.post<unknown>('/comm/contacts', payload);
+    return assertObjectField<CommContact>(data, 'contact', 'salvar contato');
   },
 
   async recordConsent(
     contactId: string,
     payload: { consent_source: string; remove_suppression?: boolean }
   ): Promise<CommContact> {
-    const { data } = await api.post<{ contact: CommContact }>(
+    const { data } = await api.post<unknown>(
       `/comm/contacts/${encodeURIComponent(contactId)}/consent`,
       payload
     );
-    return data.contact;
+    return assertObjectField<CommContact>(data, 'contact', 'registrar consentimento');
   },
 
   async recordContactOptOut(
     contactId: string,
     payload: { reason?: string; source?: string }
   ): Promise<{ contact: CommContact | null; suppression: CommSuppression }> {
-    const { data } = await api.post<{ contact: CommContact | null; suppression: CommSuppression }>(
+    const { data } = await api.post<unknown>(
       `/comm/contacts/${encodeURIComponent(contactId)}/opt-out`,
       payload
     );
-    return data;
+    const obj = assertPlainObjectResponse(data, 'registrar opt-out');
+    const suppression = assertObjectField<CommSuppression>(
+      obj,
+      'suppression',
+      'registrar opt-out'
+    );
+    return {
+      contact: isPlainObject(obj.contact) ? (obj.contact as unknown as CommContact) : null,
+      suppression
+    };
   },
 
   async listSuppressions(limit = 200): Promise<CommSuppression[]> {
-    const { data } = await api.get<{ suppressions: CommSuppression[] }>('/comm/suppressions', {
+    const { data } = await api.get<unknown>('/comm/suppressions', {
       params: { limit }
     });
-    return Array.isArray(data?.suppressions) ? data.suppressions : [];
+    return assertArrayField<CommSuppression>(data, 'suppressions', 'listar supressões');
   },
 
   async addSuppression(payload: {
@@ -869,105 +998,120 @@ export const communicationApi = {
     reason?: string;
     source?: string;
   }): Promise<{ contact: CommContact | null; suppression: CommSuppression }> {
-    const { data } = await api.post<{ contact: CommContact | null; suppression: CommSuppression }>(
-      '/comm/suppressions',
-      payload
+    const { data } = await api.post<unknown>('/comm/suppressions', payload);
+    const obj = assertPlainObjectResponse(data, 'adicionar supressão');
+    const suppression = assertObjectField<CommSuppression>(
+      obj,
+      'suppression',
+      'adicionar supressão'
     );
-    return data;
+    return {
+      contact: isPlainObject(obj.contact) ? (obj.contact as unknown as CommContact) : null,
+      suppression
+    };
   },
 
   async removeSuppression(phone: string): Promise<boolean> {
-    const { data } = await api.delete<{ removed: boolean }>(
+    const { data } = await api.delete<unknown>(
       `/comm/suppressions/${encodeURIComponent(phone)}`
     );
-    return Boolean(data?.removed);
+    const obj = assertPlainObjectResponse(data, 'remover supressão');
+    if (typeof obj.removed !== 'boolean') {
+      throw createInvalidResponseError('Resposta inválida ao remover supressão.');
+    }
+    return obj.removed;
   },
 
   async listConversations(limit = 100): Promise<CommConversation[]> {
-    const { data } = await api.get<{ conversations: CommConversation[] }>('/comm/conversations', {
+    const { data } = await api.get<unknown>('/comm/conversations', {
       params: { limit }
     });
-    return Array.isArray(data?.conversations) ? data.conversations : [];
+    return assertArrayField<CommConversation>(data, 'conversations', 'listar conversas');
   },
 
   async listMessages(conversationId: string, limit = 150): Promise<CommMessage[]> {
-    const { data } = await api.get<{ messages: CommMessage[] }>(
+    const { data } = await api.get<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/messages`,
       { params: { limit } }
     );
-    return Array.isArray(data?.messages) ? data.messages : [];
+    return assertArrayField<CommMessage>(data, 'messages', 'listar mensagens');
   },
 
   async takeOverConversation(
     conversationId: string,
     payload: { pause_minutes?: number; reason?: string }
   ): Promise<CommConversation> {
-    const { data } = await api.post<{ conversation: CommConversation }>(
+    const { data } = await api.post<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/takeover`,
       payload
     );
-    return data.conversation;
+    return assertObjectField<CommConversation>(data, 'conversation', 'assumir conversa');
   },
 
   async releaseConversation(conversationId: string): Promise<CommConversation> {
-    const { data } = await api.post<{ conversation: CommConversation }>(
+    const { data } = await api.post<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/release`,
       {}
     );
-    return data.conversation;
+    return assertObjectField<CommConversation>(data, 'conversation', 'devolver conversa ao bot');
   },
 
   async closeConversation(conversationId: string): Promise<CommConversation> {
-    const { data } = await api.post<{ conversation: CommConversation }>(
+    const { data } = await api.post<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/close`,
       {}
     );
-    return data.conversation;
+    return assertObjectField<CommConversation>(data, 'conversation', 'encerrar conversa');
   },
 
   async checkAutomationEligibility(conversationId: string): Promise<AutomationEligibility> {
-    const { data } = await api.get<AutomationEligibility>(
+    const { data } = await api.get<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/automation-eligibility`
     );
-    return data;
+    const obj = assertPlainObjectResponse(data, 'verificar elegibilidade de automação');
+    if (typeof obj.allowed !== 'boolean') {
+      throw createInvalidResponseError('Resposta inválida ao verificar elegibilidade de automação.');
+    }
+    return data as AutomationEligibility;
   },
 
   async listEvents(limit = 80): Promise<CommEvent[]> {
-    const { data } = await api.get<{ events: CommEvent[] }>('/comm/events', {
+    const { data } = await api.get<unknown>('/comm/events', {
       params: { limit }
     });
-    return Array.isArray(data?.events) ? data.events : [];
+    return assertArrayField<CommEvent>(data, 'events', 'listar eventos');
   },
 
   async listAuditLogs(limit = 80): Promise<CommAuditLog[]> {
-    const { data } = await api.get<{ logs: CommAuditLog[] }>('/comm/audit-logs', {
+    const { data } = await api.get<unknown>('/comm/audit-logs', {
       params: { limit }
     });
-    return Array.isArray(data?.logs) ? data.logs : [];
+    return assertArrayField<CommAuditLog>(data, 'logs', 'listar auditoria');
   },
 
   async setOfficialModuleAccess(
     organizationId: string,
     payload: { enabled: boolean; status?: CommOfficialModuleStatus }
   ): Promise<CommSettings> {
-    const { data } = await api.patch<{ settings: CommSettings }>(
+    const { data } = await api.patch<unknown>(
       `/admin/master/comm/organizations/${encodeURIComponent(organizationId)}/official-access`,
       payload
     );
-    return data.settings;
+    return assertObjectField<CommSettings>(data, 'settings', 'atualizar acesso do módulo oficial');
   },
 
   async listMasterOfficialAccess(): Promise<MasterOfficialAccessOverview> {
-    const { data } = await api.get<MasterOfficialAccessOverview>(
-      '/admin/master/comm/official-access'
-    );
-    return data;
+    const { data } = await api.get<unknown>('/admin/master/comm/official-access');
+    assertArrayField(data, 'organizations', 'listar acesso oficial');
+    return data as MasterOfficialAccessOverview;
   },
 
   async getMasterCommMigrationSql(): Promise<{ files: string[]; sql: string }> {
-    const { data } = await api.get<{ files: string[]; sql: string }>(
-      '/admin/master/comm/migration-sql'
-    );
-    return data;
+    const { data } = await api.get<unknown>('/admin/master/comm/migration-sql');
+    const obj = assertPlainObjectResponse(data, 'carregar SQL de migração');
+    if (!Array.isArray(obj.files) || typeof obj.sql !== 'string') {
+      throw createInvalidResponseError('Resposta inválida ao carregar script SQL.');
+    }
+    return data as { files: string[]; sql: string };
   }
 };

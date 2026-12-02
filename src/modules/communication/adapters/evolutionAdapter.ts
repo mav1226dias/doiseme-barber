@@ -3,9 +3,11 @@ import type {
   CommChannelRecord,
   CommChannelStatus,
   CommunicationProviderAdapter,
+  EvolutionChannelDiagnostics,
+  EvolutionDiagnosticCheckItem,
   ProviderActionResult
 } from '../types.js';
-import { decryptChannelSecret } from '../core/crypto.js';
+import { decryptChannelSecret, isEncryptionKeyConfigured } from '../core/crypto.js';
 import { formatUserFriendlyCommError, normalizePhoneE164 } from '../core/providerCatalog.js';
 
 export interface EvolutionResolvedCredentials {
@@ -932,6 +934,209 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     };
   },
 
+  async reconnect(channel: CommChannelRecord): Promise<ProviderActionResult> {
+    if (!channel.risk_ack_accepted_at) {
+      const err = formatUserFriendlyCommError('EVOLUTION_RISK_ACK_REQUIRED');
+      return { ok: false, code: err.code, userMessage: err.message, status: 'disconnected' };
+    }
+
+    const credResult = resolveChannelEvolutionCredentials(channel);
+    if (!credResult.ok) {
+      return {
+        ok: false,
+        code: credResult.code,
+        userMessage: credResult.userMessage,
+        status: 'error'
+      };
+    }
+
+    const instanceName =
+      channel.external_instance_id?.trim() || buildHubInstanceName(channel.organization_id, channel.id);
+    if (!isValidEvolutionInstanceName(instanceName) || isLegacyInstanceName(instanceName)) {
+      return {
+        ok: false,
+        code: 'INVALID_INSTANCE_NAME',
+        userMessage: 'Nome de instância inválido ou reservado para o módulo legado.',
+        status: 'error'
+      };
+    }
+
+    const { credentials } = credResult;
+    const stateRes = await evolutionRequest(
+      credentials,
+      `/instance/connectionState/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 7000 }
+    );
+
+    if (
+      !stateRes.ok &&
+      (stateRes.code === 'EVOLUTION_AUTH_FAILED' ||
+        stateRes.code === 'EVOLUTION_TIMEOUT' ||
+        stateRes.code === 'EVOLUTION_NETWORK_ERROR' ||
+        stateRes.code === 'EVOLUTION_REDIRECT_BLOCKED' ||
+        stateRes.code === 'EVOLUTION_INVALID_RESPONSE')
+    ) {
+      return {
+        ok: false,
+        code: stateRes.code,
+        userMessage: stateRes.userMessage,
+        status: 'error'
+      };
+    }
+
+    if (!stateRes.ok) {
+      // Instance does not exist on the Evolution server yet; delegate to clean creation + QR flow
+      return this.initiateConnection({
+        ...channel,
+        external_instance_id: instanceName
+      });
+    }
+
+    const currentMapped = mapEvolutionRawState(
+      stateRes.data?.instance?.state ?? stateRes.data?.state
+    );
+    if (currentMapped === 'connected') {
+      const listRes = await evolutionRequest(
+        credentials,
+        `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
+        { method: 'GET', timeoutMs: 5000 }
+      );
+      const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
+      return {
+        ok: true,
+        code: 'EVOLUTION_CONNECTED',
+        userMessage: 'Instância Evolution API já está conectada e operacional.',
+        status: 'connected',
+        details: {
+          instanceName,
+          restarted: false,
+          ...(connectedPhone ? { connectedPhone } : {})
+        }
+      };
+    }
+
+    // Attempt official Evolution API v2 instance restart to recover stuck/dropped sessions
+    const restartRes = await evolutionRequest(
+      credentials,
+      `/instance/restart/${encodeURIComponent(instanceName)}`,
+      { method: 'PUT', timeoutMs: 10000 }
+    );
+
+    if (
+      !restartRes.ok &&
+      (restartRes.code === 'EVOLUTION_AUTH_FAILED' ||
+        restartRes.code === 'EVOLUTION_TIMEOUT' ||
+        restartRes.code === 'EVOLUTION_NETWORK_ERROR' ||
+        restartRes.code === 'EVOLUTION_REDIRECT_BLOCKED')
+    ) {
+      return {
+        ok: false,
+        code: restartRes.code,
+        userMessage: restartRes.userMessage,
+        status: 'error'
+      };
+    }
+
+    // Check if restart restored an active session immediately
+    const postRestartState = await evolutionRequest(
+      credentials,
+      `/instance/connectionState/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 7000 }
+    );
+    if (postRestartState.ok) {
+      const postMapped = mapEvolutionRawState(
+        postRestartState.data?.instance?.state ?? postRestartState.data?.state
+      );
+      if (postMapped === 'connected') {
+        const listRes = await evolutionRequest(
+          credentials,
+          `/instance/fetchInstances?instanceName=${encodeURIComponent(instanceName)}`,
+          { method: 'GET', timeoutMs: 5000 }
+        );
+        const connectedPhone = listRes.ok ? extractPhoneFromInstancePayload(listRes.data) : null;
+        return {
+          ok: true,
+          code: 'EVOLUTION_RECONNECTED',
+          userMessage: 'Sessão da instância Evolution API reiniciada e reconectada com sucesso.',
+          status: 'connected',
+          details: {
+            instanceName,
+            restarted: restartRes.ok,
+            ...(connectedPhone ? { connectedPhone } : {})
+          }
+        };
+      }
+    }
+
+    // Request fresh QR Code / pairing code so the operator can re-pair cleanly
+    const query = channel.phone_e164 ? `?number=${encodeURIComponent(channel.phone_e164)}` : '';
+    const connectRes = await evolutionRequest(
+      credentials,
+      `/instance/connect/${encodeURIComponent(instanceName)}${query}`,
+      { method: 'GET', timeoutMs: 12000 }
+    );
+
+    if (!connectRes.ok) {
+      return {
+        ok: false,
+        code: connectRes.code,
+        userMessage: connectRes.userMessage,
+        status: 'error'
+      };
+    }
+
+    const qrBase64 = extractValidQrDataUrl(connectRes.data);
+    const pairingCode = extractPairingCode(connectRes.data);
+    const connectMapped = mapEvolutionRawState(
+      connectRes.data?.instance?.state ?? connectRes.data?.state
+    );
+    if (connectMapped === 'connected') {
+      return {
+        ok: true,
+        code: 'EVOLUTION_RECONNECTED',
+        userMessage: 'Instância Evolution API reconectada com sucesso.',
+        status: 'connected',
+        details: {
+          instanceName,
+          restarted: restartRes.ok
+        }
+      };
+    }
+
+    if (!qrBase64 && !pairingCode) {
+      return {
+        ok: false,
+        code: 'EVOLUTION_QR_UNAVAILABLE',
+        userMessage:
+          'Instância reiniciada, mas a Evolution API não retornou novo QR Code no momento. Aguarde alguns segundos e tente novamente.',
+        status: 'disconnected',
+        details: {
+          instanceName,
+          restarted: restartRes.ok
+        }
+      };
+    }
+
+    return {
+      ok: true,
+      code: 'EVOLUTION_QR_READY',
+      userMessage:
+        'Reconexão iniciada e novo QR Code obtido da Evolution API. Escaneie no WhatsApp do número secundário.',
+      status: 'connecting',
+      details: {
+        instanceName,
+        restarted: restartRes.ok,
+        qrTtlSeconds: 55,
+        ...(qrBase64 ? { qrBase64 } : {}),
+        ...(pairingCode ? { pairingCode } : {})
+      }
+    };
+  },
+
+  async diagnose(channel: CommChannelRecord): Promise<EvolutionChannelDiagnostics> {
+    return diagnoseEvolutionChannel(channel);
+  },
+
   async configureWebhook(params): Promise<ProviderActionResult> {
     const credResult = resolveChannelEvolutionCredentials(params.channel);
     if (!credResult.ok) {
@@ -1251,3 +1456,272 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     };
   }
 };
+
+/**
+ * Runs non-destructive backend diagnostics for an Evolution API v2 channel.
+ * Never returns server URLs, API Keys, encryption keys, or webhook secrets.
+ */
+export async function diagnoseEvolutionChannel(
+  channel: CommChannelRecord
+): Promise<EvolutionChannelDiagnostics> {
+  const checkedAt = new Date().toISOString();
+  const checks: EvolutionDiagnosticCheckItem[] = [];
+  const instanceName = channel.external_instance_id?.trim() || null;
+
+  // 1. Backend-only Evolution credentials check
+  const credResult = resolveChannelEvolutionCredentials(channel);
+  if (credResult.ok) {
+    checks.push({
+      key: 'backend_config',
+      label: 'Configuração da Evolution API no backend',
+      status: 'ok',
+      code: 'EVOLUTION_CONFIG_OK',
+      message: 'URL e API Key da Evolution API v2 estão configuradas e validadas no servidor.'
+    });
+  } else {
+    checks.push({
+      key: 'backend_config',
+      label: 'Configuração da Evolution API no backend',
+      status: 'error',
+      code: credResult.code || 'EVOLUTION_NOT_CONFIGURED',
+      message:
+        credResult.userMessage ||
+        'Configure EVOLUTION_API_URL e EVOLUTION_API_KEY nas variáveis de ambiente do backend.'
+    });
+  }
+
+  // 2. Encryption key readiness
+  if (isEncryptionKeyConfigured()) {
+    checks.push({
+      key: 'encryption_key',
+      label: 'Chave de criptografia da Central',
+      status: 'ok',
+      code: 'COMM_ENCRYPTION_KEY_OK',
+      message: 'COMM_ENCRYPTION_KEY configurada no servidor.'
+    });
+  } else {
+    checks.push({
+      key: 'encryption_key',
+      label: 'Chave de criptografia da Central',
+      status: 'warning',
+      code: 'COMM_ENCRYPTION_KEY_MISSING',
+      message:
+        'COMM_ENCRYPTION_KEY não configurada (recomendada em staging e obrigatória em produção).'
+    });
+  }
+
+  // 3. Risk acknowledgment gate
+  if (channel.risk_ack_accepted_at) {
+    checks.push({
+      key: 'risk_ack',
+      label: 'Aceite de risco (conexão não oficial)',
+      status: 'ok',
+      code: 'EVOLUTION_RISK_ACK_OK',
+      message: 'Termo de risco aceito e registrado no backend.'
+    });
+  } else {
+    checks.push({
+      key: 'risk_ack',
+      label: 'Aceite de risco (conexão não oficial)',
+      status: 'warning',
+      code: 'EVOLUTION_RISK_ACK_REQUIRED',
+      message: 'Aceite de risco pendente. Confirme o termo antes de iniciar ou reconectar a instância.'
+    });
+  }
+
+  // 4. Isolated instance identifier check
+  if (!instanceName) {
+    checks.push({
+      key: 'instance_name',
+      label: 'Identificador isolado da instância',
+      status: 'warning',
+      code: 'EVOLUTION_INSTANCE_NOT_INITIALIZED',
+      message: 'Instância ainda não atribuída; será gerada automaticamente com prefixo comm_ ao conectar.'
+    });
+  } else if (isLegacyInstanceName(instanceName) || !isValidEvolutionInstanceName(instanceName)) {
+    checks.push({
+      key: 'instance_name',
+      label: 'Identificador isolado da instância',
+      status: 'error',
+      code: 'INVALID_INSTANCE_NAME',
+      message: 'Nome de instância inválido ou reservado ao módulo legado (doiseme_*).'
+    });
+  } else {
+    checks.push({
+      key: 'instance_name',
+      label: 'Identificador isolado da instância',
+      status: 'ok',
+      code: 'EVOLUTION_INSTANCE_VALID',
+      message: `Instância isolada válida (${instanceName}).`
+    });
+  }
+
+  // 5. Remote Evolution API reachability & instance connection state
+  let liveState: string | null = null;
+  let instanceExistsRemotely = false;
+
+  if (credResult.ok && instanceName && !isLegacyInstanceName(instanceName) && isValidEvolutionInstanceName(instanceName)) {
+    const stateRes = await evolutionRequest(
+      credResult.credentials,
+      `/instance/connectionState/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 7000 }
+    );
+
+    if (stateRes.ok) {
+      instanceExistsRemotely = true;
+      const rawState = String(
+        stateRes.data?.instance?.state ?? stateRes.data?.state ?? 'unknown'
+      ).trim();
+      liveState = rawState || 'unknown';
+      const mapped = mapEvolutionRawState(rawState);
+
+      if (mapped === 'connected') {
+        checks.push({
+          key: 'remote_connection',
+          label: 'Conectividade e sessão na Evolution API v2',
+          status: 'ok',
+          code: 'EVOLUTION_CONNECTED',
+          message: `Servidor acessível, autenticação válida e instância conectada (estado remoto: ${liveState}).`
+        });
+      } else if (mapped === 'connecting') {
+        checks.push({
+          key: 'remote_connection',
+          label: 'Conectividade e sessão na Evolution API v2',
+          status: 'warning',
+          code: 'EVOLUTION_CONNECTING',
+          message: `Servidor acessível e autenticação válida; instância aguardando leitura do QR Code (estado remoto: ${liveState}).`
+        });
+      } else {
+        checks.push({
+          key: 'remote_connection',
+          label: 'Conectividade e sessão na Evolution API v2',
+          status: 'warning',
+          code: 'EVOLUTION_DISCONNECTED',
+          message: `Servidor acessível, porém a sessão WhatsApp está desconectada (estado remoto: ${liveState}). Use "Reconectar" ou "Iniciar conexão".`
+        });
+      }
+    } else if (stateRes.code === 'EVOLUTION_INSTANCE_NOT_FOUND') {
+      checks.push({
+        key: 'remote_connection',
+        label: 'Conectividade e sessão na Evolution API v2',
+        status: 'warning',
+        code: 'EVOLUTION_INSTANCE_NOT_FOUND',
+        message:
+          'Servidor Evolution API acessível e autenticado, mas a instância ainda não existe remotamente. Clique em "Iniciar conexão" ou "Reconectar".'
+      });
+    } else {
+      checks.push({
+        key: 'remote_connection',
+        label: 'Conectividade e sessão na Evolution API v2',
+        status: 'error',
+        code: stateRes.code || 'EVOLUTION_HTTP_ERROR',
+        message: stateRes.userMessage || 'Falha ao consultar a Evolution API v2.'
+      });
+    }
+  } else {
+    checks.push({
+      key: 'remote_connection',
+      label: 'Conectividade e sessão na Evolution API v2',
+      status: 'error',
+      code: 'EVOLUTION_REMOTE_CHECK_SKIPPED',
+      message: 'Não foi possível testar a Evolution API porque há pendência na configuração ou no identificador da instância.'
+    });
+  }
+
+  // 6. Webhook readiness (HTTPS public URL + local secret hash + remote webhook verification when available)
+  const publicWebhookBase = resolvePublicWebhookBaseUrl();
+  const hasSecretHash = Boolean(channel.webhook_secret_hash);
+  let webhookReady = Boolean(publicWebhookBase && hasSecretHash);
+
+  if (!publicWebhookBase) {
+    checks.push({
+      key: 'webhook',
+      label: 'Webhook HTTPS de eventos e mensagens',
+      status: 'warning',
+      code: 'COMM_WEBHOOK_PUBLIC_URL_MISSING',
+      message:
+        'Defina COMM_WEBHOOK_PUBLIC_URL ou APP_URL com HTTPS público no backend para receber mensagens e atualizações de conexão.'
+    });
+  } else if (!hasSecretHash) {
+    checks.push({
+      key: 'webhook',
+      label: 'Webhook HTTPS de eventos e mensagens',
+      status: 'warning',
+      code: 'COMM_WEBHOOK_SECRET_NOT_SYNCED',
+      message:
+        'URL pública HTTPS pronta, mas o webhook deste canal ainda não foi sincronizado. Clique em "Iniciar conexão" ou "Reconectar".'
+    });
+  } else if (credResult.ok && instanceName && instanceExistsRemotely) {
+    const whFind = await evolutionRequest(
+      credResult.credentials,
+      `/webhook/find/${encodeURIComponent(instanceName)}`,
+      { method: 'GET', timeoutMs: 6000 }
+    );
+    const whData = whFind.ok ? (whFind.data?.webhook || whFind.data) : null;
+    const remoteEnabled = Boolean(whData?.enabled);
+    const remoteUrl = typeof whData?.url === 'string' ? whData.url : '';
+    const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
+
+    if (whFind.ok && remoteEnabled && remoteUrl.includes(expectedPath)) {
+      webhookReady = true;
+      checks.push({
+        key: 'webhook',
+        label: 'Webhook HTTPS de eventos e mensagens',
+        status: 'ok',
+        code: 'EVOLUTION_WEBHOOK_CONFIGURED',
+        message: 'Webhook autenticado ativo e apontando para o endpoint deste canal na Evolution API.'
+      });
+    } else if (whFind.ok) {
+      webhookReady = false;
+      checks.push({
+        key: 'webhook',
+        label: 'Webhook HTTPS de eventos e mensagens',
+        status: 'warning',
+        code: 'EVOLUTION_WEBHOOK_DESYNCED',
+        message:
+          'Webhook remoto desativado ou apontando para outro destino. Clique em "Reconectar" para re-sincronizar automaticamente.'
+      });
+    } else {
+      checks.push({
+        key: 'webhook',
+        label: 'Webhook HTTPS de eventos e mensagens',
+        status: 'ok',
+        code: 'COMM_WEBHOOK_LOCAL_READY',
+        message: 'URL HTTPS pública e segredo local do webhook configurados no backend.'
+      });
+    }
+  } else {
+    checks.push({
+      key: 'webhook',
+      label: 'Webhook HTTPS de eventos e mensagens',
+      status: 'ok',
+      code: 'COMM_WEBHOOK_LOCAL_READY',
+      message: 'URL HTTPS pública e segredo local do webhook configurados no backend.'
+    });
+  }
+
+  const hasError = checks.some((c) => c.status === 'error');
+  const hasWarning = checks.some((c) => c.status === 'warning');
+  const overallStatus: EvolutionChannelDiagnostics['overallStatus'] = hasError
+    ? 'error'
+    : hasWarning
+      ? 'degraded'
+      : 'healthy';
+
+  const firstIssue =
+    checks.find((c) => c.status === 'error') || checks.find((c) => c.status === 'warning') || null;
+
+  return {
+    channelId: channel.id,
+    provider: 'evolution',
+    checkedAt,
+    overallStatus,
+    instanceName,
+    channelStatus: channel.status,
+    liveState,
+    webhookReady,
+    checks,
+    recommendedAction: firstIssue ? firstIssue.message : 'Canal pronto para envio e recebimento via Evolution API v2.'
+  };
+}
+
