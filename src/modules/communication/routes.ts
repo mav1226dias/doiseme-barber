@@ -232,8 +232,9 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
   const MAX_WEBHOOK_PAYLOAD_BYTES = 512 * 1024;
 
   // Public incoming Evolution API v2 webhook — fail-closed via per-channel x-comm-webhook-secret + instance check
+  // Supports optional /:eventSlug suffix when Evolution API has webhookByEvents=true (e.g. /messages-upsert)
   router.post(
-    '/comm/webhooks/evolution/:channelId',
+    ['/comm/webhooks/evolution/:channelId', '/comm/webhooks/evolution/:channelId/:eventSlug'],
     webhookGlobalIpRateLimiter,
     webhookPerChannelRateLimiter,
     async (req, res) => {
@@ -264,7 +265,10 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
           );
         }
 
-        const headerSecret = req.headers['x-comm-webhook-secret'];
+        const rawHeaderSecret = req.headers['x-comm-webhook-secret'];
+        const headerSecret = Array.isArray(rawHeaderSecret)
+          ? rawHeaderSecret[0]
+          : rawHeaderSecret;
         const authHeader = req.headers.authorization;
         let incomingSecret = typeof headerSecret === 'string' ? headerSecret.trim() : '';
         if (!incomingSecret && typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {

@@ -269,6 +269,7 @@ export interface CommunicationProviderAdapter {
     toPhoneE164: string;
     body: string;
     idempotencyKey: string;
+    remoteJid?: string | null;
   }): Promise<ProviderActionResult>;
   sendTemplate(params: {
     channel: CommChannelRecord;

@@ -45,6 +45,7 @@ import { getProviderAdapter, listRegisteredProviders } from '../adapters/registr
 import {
   buildHubInstanceName,
   diagnoseEvolutionChannel,
+  inspectEvolutionWebhook,
   isLegacyInstanceName,
   isValidEvolutionInstanceName,
   parseEvolutionWebhookPayload,
@@ -63,6 +64,11 @@ import {
   type MetaApprovedTemplateSummary
 } from '../adapters/metaCloudAdapter.js';
 import { commRepository, type StorageBackendStatus } from '../storage/commRepository.js';
+import {
+  evaluateBotAutomationPolicy,
+  getStartOfLocalDayIso,
+  processInboundBotReply
+} from './botEngine.js';
 
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const META_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -148,7 +154,8 @@ export interface AutomationEligibilityResult {
 
 /**
  * Pure domain policy determining whether an automated message is permitted for a conversation.
- * Prevents automations from talking over active human agents or contacting opted-out/suppressed users.
+ * Prevents automations from talking over active human agents, contacting opted-out/suppressed users,
+ * violating quiet hours, or exceeding daily automated message limits.
  */
 export function evaluateAutomationEligibility(params: {
   conversation: CommConversation;
@@ -156,52 +163,10 @@ export function evaluateAutomationEligibility(params: {
   suppression: CommSuppression | null;
   settings: CommSettings;
   now?: Date;
+  automatedMessagesToday?: number;
+  bypassQuietHoursAndDailyCap?: boolean;
 }): AutomationEligibilityResult {
-  const { conversation, contact, suppression, settings } = params;
-  const nowMs = (params.now || new Date()).getTime();
-
-  if (suppression || contact.suppressed || contact.opt_in_status === 'opted_out') {
-    const err = formatUserFriendlyCommError('CONTACT_OPTED_OUT');
-    return {
-      allowed: false,
-      reasonCode: err.code,
-      reasonMessage: err.message
-    };
-  }
-
-  if (conversation.control_state === 'CLOSED') {
-    return {
-      allowed: false,
-      reasonCode: 'CONVERSATION_CLOSED',
-      reasonMessage: 'Automação bloqueada: a conversa está encerrada.'
-    };
-  }
-
-  if (conversation.control_state === 'HUMAN_ACTIVE') {
-    const pauseUntilMs = conversation.human_paused_until
-      ? Date.parse(conversation.human_paused_until)
-      : NaN;
-
-    const pauseExpiredAndAutoResume =
-      settings.auto_resume_bot_after_pause &&
-      Number.isFinite(pauseUntilMs) &&
-      pauseUntilMs <= nowMs;
-
-    if (!pauseExpiredAndAutoResume) {
-      const err = formatUserFriendlyCommError('HUMAN_TAKEOVER_ACTIVE');
-      return {
-        allowed: false,
-        reasonCode: err.code,
-        reasonMessage: err.message
-      };
-    }
-  }
-
-  return {
-    allowed: true,
-    reasonCode: null,
-    reasonMessage: null
-  };
+  return evaluateBotAutomationPolicy(params);
 }
 
 async function writeAudit(params: {
@@ -1241,9 +1206,41 @@ export const communicationService = {
       });
     }
 
+    let webhookSecretHash = channel.webhook_secret_hash;
+    let webhookSynced = false;
+    if (
+      channel.provider === 'evolution' &&
+      result.ok &&
+      (result.status === 'connected' || result.status === 'connecting') &&
+      adapter.configureWebhook
+    ) {
+      const publicBase = resolvePublicWebhookBaseUrl();
+      if (publicBase) {
+        const whInspection = await inspectEvolutionWebhook(channel);
+        if (whInspection.needsSync) {
+          const rawWebhookSecret = crypto.randomBytes(32).toString('hex');
+          const webhookUrl = `${publicBase}/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
+          const whRes = await adapter.configureWebhook({
+            channel: {
+              ...channel,
+              phone_e164: effectivePhone || null,
+              status: result.status || channel.status
+            },
+            webhookUrl,
+            webhookSecret: rawWebhookSecret
+          });
+          if (whRes.ok) {
+            webhookSecretHash = hashWebhookSecret(rawWebhookSecret);
+            webhookSynced = true;
+          }
+        }
+      }
+    }
+
     const updated = await commRepository.upsertChannel({
       ...channel,
       phone_e164: effectivePhone || null,
+      webhook_secret_hash: webhookSecretHash,
       status: result.status || channel.status,
       last_error_code: result.ok ? null : result.code,
       last_error_message: result.ok ? null : result.userMessage,
@@ -1261,12 +1258,23 @@ export const communicationService = {
       details: {
         provider: channel.provider,
         resultCode: result.code,
-        status: updated.status
+        status: updated.status,
+        ...(webhookSynced ? { webhookSynced: true } : {})
       },
       ip
     });
 
-    return { result, channel: toPublicChannelView(updated) };
+    const responseResult: ProviderActionResult = webhookSynced
+      ? {
+          ...result,
+          details: {
+            ...(result.details || {}),
+            webhookConfigured: true
+          }
+        }
+      : result;
+
+    return { result: responseResult, channel: toPublicChannelView(updated) };
   },
 
   async diagnoseChannel(
@@ -1890,12 +1898,21 @@ export const communicationService = {
     let eligibility: AutomationEligibilityResult | undefined;
 
     if (input.direction === 'outbound' && actorType === 'automation') {
-      const suppression = await commRepository.getSuppression(actor.organizationId, contact.phone_e164);
+      const startOfDayIso = getStartOfLocalDayIso(settings.timezone);
+      const [suppression, automatedMessagesToday] = await Promise.all([
+        commRepository.getSuppression(actor.organizationId, contact.phone_e164),
+        commRepository.countAutomatedOutboundMessagesSince(
+          actor.organizationId,
+          contact.id,
+          startOfDayIso
+        )
+      ]);
       eligibility = evaluateAutomationEligibility({
         conversation,
         contact,
         suppression,
-        settings
+        settings,
+        automatedMessagesToday
       });
       if (!eligibility.allowed) {
         status = 'blocked';
@@ -2144,13 +2161,22 @@ export const communicationService = {
     if (!contact) {
       throw new CommDomainError(404, 'CONTACT_NOT_FOUND', 'Contato da conversa não encontrado.');
     }
-    const suppression = await commRepository.getSuppression(actor.organizationId, contact.phone_e164);
+    const startOfDayIso = getStartOfLocalDayIso(settings.timezone);
+    const [suppression, automatedMessagesToday] = await Promise.all([
+      commRepository.getSuppression(actor.organizationId, contact.phone_e164),
+      commRepository.countAutomatedOutboundMessagesSince(
+        actor.organizationId,
+        contact.id,
+        startOfDayIso
+      )
+    ]);
 
     return evaluateAutomationEligibility({
       conversation,
       contact,
       suppression,
-      settings
+      settings,
+      automatedMessagesToday
     });
   },
 
@@ -3165,6 +3191,7 @@ export const communicationService = {
     accepted: boolean;
     duplicate: boolean;
     ignored?: boolean;
+    botReplied?: boolean;
     eventId?: string;
     eventType?: string;
   }> {
@@ -3394,35 +3421,36 @@ export const communicationService = {
             ? parsed.occurredAt!
             : timestamp;
         const direction = parsed.fromMe ? 'outbound' : 'inbound';
-        const { created: msgCreated } = await commRepository.insertMessageIdempotent({
-          id: crypto.randomUUID(),
-          organization_id: channel.organization_id,
-          conversation_id: conversation.id,
-          channel_id: channel.id,
-          contact_id: contact.id,
-          provider: 'evolution',
-          external_message_id: parsed.externalMessageId,
-          direction,
-          message_type: parsed.messageType,
-          body: parsed.body,
-          template_name: null,
-          template_category: null,
-          status: direction === 'inbound' ? 'received' : 'sent',
-          error_code: null,
-          error_message: null,
-          actor_type: direction === 'inbound' ? 'contact' : 'human',
-          actor_user_id: null,
-          idempotency_key: `evo:${channel.id}:msg:${parsed.externalMessageId}`,
-          metadata_json: {
-            remote_jid: parsed.remoteJid,
-            source: 'evolution_webhook'
-          },
-          created_at: msgTime,
-          updated_at: timestamp
-        });
+        const { created: msgCreated, message: persistedInboundMsg } =
+          await commRepository.insertMessageIdempotent({
+            id: crypto.randomUUID(),
+            organization_id: channel.organization_id,
+            conversation_id: conversation.id,
+            channel_id: channel.id,
+            contact_id: contact.id,
+            provider: 'evolution',
+            external_message_id: parsed.externalMessageId,
+            direction,
+            message_type: parsed.messageType,
+            body: parsed.body,
+            template_name: null,
+            template_category: null,
+            status: direction === 'inbound' ? 'received' : 'sent',
+            error_code: null,
+            error_message: null,
+            actor_type: direction === 'inbound' ? 'contact' : 'human',
+            actor_user_id: null,
+            idempotency_key: `evo:${channel.id}:msg:${parsed.externalMessageId}`,
+            metadata_json: {
+              remote_jid: parsed.remoteJid,
+              source: 'evolution_webhook'
+            },
+            created_at: msgTime,
+            updated_at: timestamp
+          });
 
         if (msgCreated) {
-          await commRepository.upsertConversation({
+          conversation = await commRepository.upsertConversation({
             ...conversation,
             last_inbound_at:
               direction === 'inbound' ? msgTime : conversation.last_inbound_at,
@@ -3442,9 +3470,50 @@ export const communicationService = {
           processed_at: nowIso(),
           updated_at: nowIso()
         });
+
+        let effectiveChannel = channel;
+        if (msgCreated && direction === 'inbound' && channel.status !== 'connected') {
+          effectiveChannel = await commRepository.upsertChannel({
+            ...channel,
+            status: 'connected',
+            last_error_code: null,
+            last_error_message: null,
+            last_checked_at: timestamp,
+            updated_at: timestamp
+          });
+          await writeAudit({
+            organizationId: channel.organization_id,
+            actor: null,
+            action: 'comm.webhook.evolution.auto_connected',
+            resourceType: 'comm_channel',
+            resourceId: channel.id,
+            details: {
+              previousStatus: channel.status,
+              newStatus: 'connected',
+              reason: 'inbound_message_received'
+            },
+            ip: params.ip
+          });
+        }
+
+        let botReplied = false;
+        if (msgCreated && direction === 'inbound') {
+          const orgSettings = await commRepository.getSettings(channel.organization_id);
+          const botOutcome = await processInboundBotReply({
+            channel: effectiveChannel,
+            contact,
+            conversation,
+            inboundMessage: persistedInboundMsg,
+            settings: orgSettings,
+            ip: params.ip
+          });
+          botReplied = botOutcome.replied;
+        }
+
         return {
           accepted: true,
           duplicate: false,
+          botReplied,
           eventId: event.id,
           eventType: parsed.eventType
         };
@@ -3679,32 +3748,33 @@ export const communicationService = {
               ? item.occurredAt!
               : timestamp;
 
-          const { created: msgCreated } = await commRepository.insertMessageIdempotent({
-            id: crypto.randomUUID(),
-            organization_id: channel.organization_id,
-            conversation_id: conversation.id,
-            channel_id: channel.id,
-            contact_id: contact.id,
-            provider: 'meta_cloud',
-            external_message_id: item.externalMessageId,
-            direction: 'inbound',
-            message_type: item.messageType,
-            body: item.body,
-            template_name: null,
-            template_category: null,
-            status: 'received',
-            error_code: null,
-            error_message: null,
-            actor_type: 'contact',
-            actor_user_id: null,
-            idempotency_key: item.eventKey,
-            metadata_json: {
-              source: 'meta_webhook',
-              phone_number_id: item.phoneNumberId
-            },
-            created_at: msgTime,
-            updated_at: timestamp
-          });
+          const { created: msgCreated, message: persistedInboundMsg } =
+            await commRepository.insertMessageIdempotent({
+              id: crypto.randomUUID(),
+              organization_id: channel.organization_id,
+              conversation_id: conversation.id,
+              channel_id: channel.id,
+              contact_id: contact.id,
+              provider: 'meta_cloud',
+              external_message_id: item.externalMessageId,
+              direction: 'inbound',
+              message_type: item.messageType,
+              body: item.body,
+              template_name: null,
+              template_category: null,
+              status: 'received',
+              error_code: null,
+              error_message: null,
+              actor_type: 'contact',
+              actor_user_id: null,
+              idempotency_key: item.eventKey,
+              metadata_json: {
+                source: 'meta_webhook',
+                phone_number_id: item.phoneNumberId
+              },
+              created_at: msgTime,
+              updated_at: timestamp
+            });
 
           if (msgCreated) {
             const existingInboundMs = conversation.last_inbound_at
@@ -3718,7 +3788,7 @@ export const communicationService = {
 
             const nextLastMessageAt = maxIsoTimestamp(conversation.last_message_at, msgTime) || msgTime;
 
-            await commRepository.upsertConversation({
+            conversation = await commRepository.upsertConversation({
               ...conversation,
               last_inbound_at: nextLastInbound,
               last_message_at: nextLastMessageAt,
@@ -3732,6 +3802,18 @@ export const communicationService = {
             processed_at: nowIso(),
             updated_at: nowIso()
           });
+
+          if (msgCreated) {
+            await processInboundBotReply({
+              channel,
+              contact,
+              conversation,
+              inboundMessage: persistedInboundMsg,
+              settings: orgSettings,
+              ip: params.ip
+            });
+          }
+
           processedCount += 1;
         } else if (item.kind === 'status') {
           const existingMessage = await commRepository.findMessageByExternalId(

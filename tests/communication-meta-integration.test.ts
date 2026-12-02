@@ -440,12 +440,14 @@ describe('Communication Hub — Stage 4 Official Meta WhatsApp Cloud API Integra
     });
 
     // Connect channel so we can also test manual text send after inbound webhook
-    setMetaCloudAdapterFetchForTests(async (input) => {
+    setMetaCloudAdapterFetchForTests(async (input, init) => {
       const url = String(input);
       if (url.includes('/108888888888888/messages')) {
+        const parsedBody = JSON.parse(String(init?.body || '{}'));
+        const isManualConfirm = String(parsedBody?.text?.body || '').includes('Confirmado para hoje');
         return makeJsonResponse({
           messaging_product: 'whatsapp',
-          messages: [{ id: 'wamid.OUTBOUND_001' }]
+          messages: [{ id: isManualConfirm ? 'wamid.OUTBOUND_001' : 'wamid.BOT_AUTO_001' }]
         });
       }
       return makeJsonResponse({
@@ -1196,6 +1198,8 @@ describe('Communication Hub — Stage 4 Official Meta WhatsApp Cloud API Integra
       signatureHeader: signedInbound.signature,
       payload: inbound
     });
+    // Reset counter after inbound bot auto-reply so template validation checks count only template dispatches
+    sendCalls = 0;
 
     // Even inside active 24h window, template MUST NOT infer consent from inbound message
     await assert.rejects(
@@ -1484,7 +1488,10 @@ describe('Communication Hub — Stage 4 Official Meta WhatsApp Cloud API Integra
     assert.equal(convs.length, 1);
     const expectedNewerIso = new Date(newerSec * 1000).toISOString();
     assert.equal(convs[0].last_inbound_at, expectedNewerIso);
-    assert.equal(convs[0].last_message_at, expectedNewerIso);
+    assert.ok(
+      Date.parse(convs[0].last_message_at || '') >= Date.parse(expectedNewerIso),
+      'Older delayed inbound message must not regress last_message_at'
+    );
 
     // 4) Outbound sent -> failed status updated & audited
     const sentMsg = await communicationService.sendManualTextMessage(alphaAdmin, ch.id, {

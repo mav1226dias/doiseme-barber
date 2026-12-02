@@ -838,6 +838,40 @@ export const commRepository = {
     return (data as CommMessage) || null;
   },
 
+  async countAutomatedOutboundMessagesSince(
+    organizationId: string,
+    contactId: string,
+    sinceIso: string
+  ): Promise<number> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.countAutomatedOutboundMessagesSince(
+        organizationId,
+        contactId,
+        sinceIso
+      );
+    }
+    const { count, error } = await supabaseAdmin
+      .from('comm_messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('organization_id', organizationId)
+      .eq('contact_id', contactId)
+      .eq('direction', 'outbound')
+      .eq('actor_type', 'automation')
+      .in('status', ['queued', 'sent', 'delivered', 'read'])
+      .gte('created_at', sinceIso);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.countAutomatedOutboundMessagesSince(
+          organizationId,
+          contactId,
+          sinceIso
+        )
+      );
+    }
+    return Number(count || 0);
+  },
+
   async recordEventIdempotent(record: CommEvent): Promise<{ created: boolean; event: CommEvent }> {
     if (useForcedLocalDev()) {
       return commSqliteDevStore.recordEventIdempotent(record);

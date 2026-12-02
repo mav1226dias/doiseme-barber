@@ -1053,6 +1053,26 @@ export const commSqliteDevStore = {
     return next;
   },
 
+  countAutomatedOutboundMessagesSince(
+    organizationId: string,
+    contactId: string,
+    sinceIso: string
+  ): number {
+    const db = getLocalDevDb();
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM comm_messages
+         WHERE organization_id = ?
+           AND contact_id = ?
+           AND direction = 'outbound'
+           AND actor_type = 'automation'
+           AND status IN ('queued', 'sent', 'delivered', 'read')
+           AND created_at >= ?`
+      )
+      .get(organizationId, contactId, sinceIso) as { total?: number } | undefined;
+    return Number(row?.total || 0);
+  },
+
   recordEventIdempotent(record: CommEvent): { created: boolean; event: CommEvent } {
     const db = getLocalDevDb();
     const existing = db

@@ -207,15 +207,21 @@ export function resolvePublicWebhookBaseUrl(): string | null {
   const candidates = [
     process.env.COMM_WEBHOOK_PUBLIC_URL,
     process.env.APP_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
     process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : ''
   ];
   for (const raw of candidates) {
     const trimmed = String(raw || '').trim();
     if (!trimmed) continue;
     const validated = validateEvolutionBaseUrl(trimmed);
-    if (!validated.ok) continue;
+    if (!validated.ok || !validated.normalizedUrl) continue;
     if (validated.normalizedUrl.startsWith('https://')) {
-      return validated.normalizedUrl;
+      const originOnly = validated.normalizedUrl
+        .replace(/\/api(?:\/.*)?$/i, '')
+        .replace(/\/+$/, '');
+      return originOnly || validated.normalizedUrl;
     }
   }
   return null;
@@ -562,7 +568,29 @@ export type ParsedEvolutionWebhookEvent =
       eventKey: string;
     };
 
-function extractTextFromEvolutionMessage(msgObj: any): { body: string; messageType: string } {
+function unwrapEvolutionMessageContainer(rawObj: any, depth = 0): any {
+  if (!rawObj || typeof rawObj !== 'object' || depth > 6) {
+    return rawObj;
+  }
+  const nestedWrappers = [
+    rawObj.ephemeralMessage?.message,
+    rawObj.viewOnceMessage?.message,
+    rawObj.viewOnceMessageV2?.message,
+    rawObj.viewOnceMessageV2Extension?.message,
+    rawObj.documentWithCaptionMessage?.message,
+    rawObj.editedMessage?.message,
+    rawObj.deviceSentMessage?.message
+  ];
+  for (const inner of nestedWrappers) {
+    if (inner && typeof inner === 'object') {
+      return unwrapEvolutionMessageContainer(inner, depth + 1);
+    }
+  }
+  return rawObj;
+}
+
+function extractTextFromEvolutionMessage(rawMsgObj: any): { body: string; messageType: string } {
+  const msgObj = unwrapEvolutionMessageContainer(rawMsgObj);
   if (!msgObj || typeof msgObj !== 'object') {
     return { body: '', messageType: 'unknown' };
   }
@@ -571,6 +599,36 @@ function extractTextFromEvolutionMessage(msgObj: any): { body: string; messageTy
   }
   if (typeof msgObj.extendedTextMessage?.text === 'string' && msgObj.extendedTextMessage.text.trim()) {
     return { body: msgObj.extendedTextMessage.text.trim(), messageType: 'text' };
+  }
+  if (msgObj.buttonsResponseMessage && typeof msgObj.buttonsResponseMessage === 'object') {
+    const chosen =
+      msgObj.buttonsResponseMessage.selectedDisplayText ||
+      msgObj.buttonsResponseMessage.selectedButtonId ||
+      '';
+    if (typeof chosen === 'string' && chosen.trim()) {
+      return { body: chosen.trim(), messageType: 'interactive' };
+    }
+  }
+  if (msgObj.listResponseMessage && typeof msgObj.listResponseMessage === 'object') {
+    const chosen =
+      msgObj.listResponseMessage.title ||
+      msgObj.listResponseMessage.singleSelectReply?.selectedRowId ||
+      '';
+    if (typeof chosen === 'string' && chosen.trim()) {
+      return { body: chosen.trim(), messageType: 'interactive' };
+    }
+  }
+  if (msgObj.templateButtonReplyMessage && typeof msgObj.templateButtonReplyMessage === 'object') {
+    const chosen =
+      msgObj.templateButtonReplyMessage.selectedDisplayText ||
+      msgObj.templateButtonReplyMessage.selectedId ||
+      '';
+    if (typeof chosen === 'string' && chosen.trim()) {
+      return { body: chosen.trim(), messageType: 'interactive' };
+    }
+  }
+  if (typeof msgObj.interactiveResponseMessage?.body?.text === 'string' && msgObj.interactiveResponseMessage.body.text.trim()) {
+    return { body: msgObj.interactiveResponseMessage.body.text.trim(), messageType: 'interactive' };
   }
   if (msgObj.imageMessage) {
     return {
@@ -589,7 +647,7 @@ function extractTextFromEvolutionMessage(msgObj: any): { body: string; messageTy
   }
   if (msgObj.documentMessage) {
     return {
-      body: String(msgObj.documentMessage.fileName || '[Documento recebido]').trim(),
+      body: String(msgObj.documentMessage.caption || msgObj.documentMessage.fileName || '[Documento recebido]').trim(),
       messageType: 'document'
     };
   }
@@ -627,14 +685,21 @@ export function parseEvolutionWebhookPayload(
   payload: Record<string, unknown>
 ): ParsedEvolutionWebhookEvent {
   const eventNorm = normalizeWebhookEventName(payload.event);
+  const rawInstanceObj =
+    payload.instance && typeof payload.instance === 'object' && !Array.isArray(payload.instance)
+      ? (payload.instance as Record<string, unknown>)
+      : null;
   const instanceName =
     typeof payload.instance === 'string' && payload.instance.trim()
       ? payload.instance.trim()
-      : null;
-  const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<
-    string,
-    any
-  >;
+      : typeof rawInstanceObj?.instanceName === 'string' && rawInstanceObj.instanceName.trim()
+        ? rawInstanceObj.instanceName.trim()
+        : typeof payload.instanceName === 'string' && payload.instanceName.trim()
+          ? payload.instanceName.trim()
+          : null;
+  const data = (payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+    ? payload.data
+    : {}) as Record<string, any>;
 
   if (eventNorm === 'connection.update') {
     const rawState = String(data.state || data.status || '').trim().toLowerCase();
@@ -664,23 +729,65 @@ export function parseEvolutionWebhookPayload(
   }
 
   if (eventNorm === 'messages.upsert') {
-    const key = (data.key && typeof data.key === 'object' ? data.key : {}) as Record<string, any>;
-    const remoteJid = String(key.remoteJid || '').trim();
-    const fromMe = Boolean(key.fromMe);
-    const isGroupOrBroadcast =
-      remoteJid.endsWith('@g.us') ||
-      remoteJid === 'status@broadcast' ||
-      remoteJid.endsWith('@broadcast');
+    let msgRecord: Record<string, any> = data;
+    if (Array.isArray(payload.data)) {
+      msgRecord = (payload.data[0] && typeof payload.data[0] === 'object' ? payload.data[0] : {}) as Record<
+        string,
+        any
+      >;
+    } else if (Array.isArray(data.messages)) {
+      msgRecord = (data.messages[0] && typeof data.messages[0] === 'object'
+        ? data.messages[0]
+        : {}) as Record<string, any>;
+    }
 
-    const { body, messageType } = extractTextFromEvolutionMessage(data.message);
-    const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, data.messageTimestamp);
-    const phoneDigits = remoteJid.split('@')[0];
-    const phoneE164 = isGroupOrBroadcast ? '' : normalizePhoneE164(phoneDigits);
+    const key = (msgRecord.key && typeof msgRecord.key === 'object' ? msgRecord.key : {}) as Record<
+      string,
+      any
+    >;
+    const rawRemoteJid = String(key.remoteJid || msgRecord.remoteJid || '').trim();
+    const fromMe = key.fromMe === true || key.fromMe === 'true';
+    const isGroupOrBroadcast =
+      rawRemoteJid.endsWith('@g.us') ||
+      rawRemoteJid === 'status@broadcast' ||
+      rawRemoteJid.endsWith('@broadcast') ||
+      rawRemoteJid.endsWith('@newsletter');
+
+    const { body, messageType } = extractTextFromEvolutionMessage(msgRecord.message);
+    const occurredAt = parseIsoOrUnixTimestamp(payload.date_time, msgRecord.messageTimestamp);
+
+    // Resolve actual phone JID cleanly even when Evolution v2.2/v2.3 emits @lid alongside remoteJidAlt/senderPn
+    const jidCandidates = [
+      rawRemoteJid.endsWith('@s.whatsapp.net') || rawRemoteJid.endsWith('@c.us') ? rawRemoteJid : '',
+      typeof key.remoteJidAlt === 'string' ? key.remoteJidAlt.trim() : '',
+      typeof key.senderPn === 'string' ? key.senderPn.trim() : '',
+      typeof msgRecord.senderPn === 'string' ? msgRecord.senderPn.trim() : '',
+      typeof key.participant === 'string' && !key.participant.endsWith('@lid') ? key.participant.trim() : '',
+      typeof key.participantAlt === 'string' ? key.participantAlt.trim() : '',
+      rawRemoteJid
+    ].filter(Boolean);
+
+    let phoneE164 = '';
+    let resolvedReplyJid = rawRemoteJid;
+    if (!isGroupOrBroadcast) {
+      for (const candidate of jidCandidates) {
+        const cleanDigits = candidate.split('@')[0].split(':')[0];
+        const normalized = normalizePhoneE164(cleanDigits);
+        if (normalized) {
+          phoneE164 = normalized;
+          if (candidate.endsWith('@s.whatsapp.net') || candidate.endsWith('@c.us')) {
+            resolvedReplyJid = candidate;
+          }
+          break;
+        }
+      }
+    }
+
     const rawMsgId = typeof key.id === 'string' && key.id.trim() ? key.id.trim() : '';
 
     const fallbackId = crypto
       .createHash('sha256')
-      .update(`${channelId}:${remoteJid}:${fromMe}:${occurredAt || ''}:${body}`)
+      .update(`${channelId}:${resolvedReplyJid || rawRemoteJid}:${fromMe}:${occurredAt || ''}:${body}`)
       .digest('hex')
       .slice(0, 24);
     const externalMessageId = rawMsgId || `gen_${fallbackId}`;
@@ -690,11 +797,11 @@ export function parseEvolutionWebhookPayload(
       eventType: 'messages.upsert',
       instanceName,
       externalMessageId,
-      remoteJid,
+      remoteJid: resolvedReplyJid || rawRemoteJid,
       phoneE164,
       fromMe,
       isGroupOrBroadcast,
-      pushName: String(data.pushName || '').trim().slice(0, 120),
+      pushName: String(msgRecord.pushName || '').trim().slice(0, 120),
       messageType,
       body: body.slice(0, 4096),
       occurredAt,
@@ -1406,7 +1513,9 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     }
 
     const normalized = normalizePhoneE164(params.toPhoneE164);
-    if (!normalized) {
+    const rawRemoteJid = typeof params.remoteJid === 'string' ? params.remoteJid.trim() : '';
+    const safeLidJid = /^\d{8,20}@lid$/.test(rawRemoteJid) ? rawRemoteJid : null;
+    if (!normalized && !safeLidJid) {
       return {
         ok: false,
         code: 'INVALID_PHONE',
@@ -1414,13 +1523,18 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       };
     }
 
+    const targetNumber =
+      safeLidJid && (!normalized || safeLidJid.startsWith(`${normalized}@`))
+        ? safeLidJid
+        : normalized;
+
     const res = await evolutionRequest(
       credResult.credentials,
       `/message/sendText/${encodeURIComponent(instanceName)}`,
       {
         method: 'POST',
         body: {
-          number: normalized,
+          number: targetNumber,
           text: params.body
         },
         timeoutMs: 12000
@@ -1457,6 +1571,105 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
     };
   }
 };
+
+export interface EvolutionWebhookInspectionResult {
+  checked: boolean;
+  configured: boolean;
+  needsSync: boolean;
+  hasDoubleApiBug?: boolean;
+  reason?: string;
+}
+
+/**
+ * Inspects whether an Evolution channel's remote webhook is missing, disabled,
+ * pointing to another endpoint, or affected by a duplicate `/api/api/` path.
+ */
+export async function inspectEvolutionWebhook(
+  channel: CommChannelRecord
+): Promise<EvolutionWebhookInspectionResult> {
+  const publicWebhookBase = resolvePublicWebhookBaseUrl();
+  if (!publicWebhookBase) {
+    return {
+      checked: false,
+      configured: false,
+      needsSync: false,
+      reason: 'COMM_WEBHOOK_PUBLIC_URL_MISSING'
+    };
+  }
+
+  if (!channel.webhook_secret_hash) {
+    return {
+      checked: false,
+      configured: false,
+      needsSync: true,
+      reason: 'COMM_WEBHOOK_SECRET_NOT_SYNCED'
+    };
+  }
+
+  const credResult = resolveChannelEvolutionCredentials(channel);
+  const instanceName = channel.external_instance_id?.trim() || '';
+  if (
+    !credResult.ok ||
+    !instanceName ||
+    isLegacyInstanceName(instanceName) ||
+    !isValidEvolutionInstanceName(instanceName)
+  ) {
+    return {
+      checked: false,
+      configured: true,
+      needsSync: false
+    };
+  }
+
+  const whFind = await evolutionRequest(
+    credResult.credentials,
+    `/webhook/find/${encodeURIComponent(instanceName)}`,
+    { method: 'GET', timeoutMs: 6000 }
+  );
+
+  if (!whFind.ok) {
+    return {
+      checked: false,
+      configured: true,
+      needsSync: false
+    };
+  }
+
+  const rawData = whFind.data;
+  const whData = Array.isArray(rawData)
+    ? rawData[0] || null
+    : rawData?.webhook || rawData;
+
+  if (!whData || typeof whData !== 'object' || (!('enabled' in whData) && !('url' in whData))) {
+    return {
+      checked: false,
+      configured: true,
+      needsSync: false
+    };
+  }
+
+  const remoteEnabled = Boolean(whData.enabled);
+  const remoteUrl = typeof whData.url === 'string' ? whData.url.trim() : '';
+  const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
+  const hasDoubleApiBug = remoteUrl.includes('/api/api/');
+  const matchesExpectedPath = remoteUrl.includes(expectedPath) && !hasDoubleApiBug;
+
+  if (remoteEnabled && matchesExpectedPath) {
+    return {
+      checked: true,
+      configured: true,
+      needsSync: false
+    };
+  }
+
+  return {
+    checked: true,
+    configured: false,
+    needsSync: true,
+    hasDoubleApiBug,
+    reason: hasDoubleApiBug ? 'DOUBLE_API_PREFIX' : 'EVOLUTION_WEBHOOK_DESYNCED'
+  };
+}
 
 /**
  * Runs non-destructive backend diagnostics for an Evolution API v2 channel.
@@ -1660,10 +1873,12 @@ export async function diagnoseEvolutionChannel(
     );
     const whData = whFind.ok ? (whFind.data?.webhook || whFind.data) : null;
     const remoteEnabled = Boolean(whData?.enabled);
-    const remoteUrl = typeof whData?.url === 'string' ? whData.url : '';
+    const remoteUrl = typeof whData?.url === 'string' ? whData.url.trim() : '';
     const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
+    const hasDoubleApiBug = remoteUrl.includes('/api/api/');
+    const matchesExpectedPath = remoteUrl.includes(expectedPath) && !hasDoubleApiBug;
 
-    if (whFind.ok && remoteEnabled && remoteUrl.includes(expectedPath)) {
+    if (whFind.ok && remoteEnabled && matchesExpectedPath) {
       webhookReady = true;
       checks.push({
         key: 'webhook',
@@ -1679,8 +1894,9 @@ export async function diagnoseEvolutionChannel(
         label: 'Webhook HTTPS de eventos e mensagens',
         status: 'warning',
         code: 'EVOLUTION_WEBHOOK_DESYNCED',
-        message:
-          'Webhook remoto desativado ou apontando para outro destino. Clique em "Reconectar" para re-sincronizar automaticamente.'
+        message: hasDoubleApiBug
+          ? 'Webhook remoto contém caminho duplicado (/api/api/). Ajuste COMM_WEBHOOK_PUBLIC_URL (sem /api no final) e clique em "Verificar estado" ou "Reconectar".'
+          : 'Webhook remoto desativado ou apontando para outro destino. Clique em "Verificar estado" ou "Reconectar" para re-sincronizar automaticamente.'
       });
     } else {
       checks.push({
