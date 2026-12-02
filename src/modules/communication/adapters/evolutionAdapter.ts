@@ -80,28 +80,62 @@ export function isValidEvolutionInstanceName(instanceName: string | null | undef
   return INSTANCE_NAME_REGEX.test(clean);
 }
 
+function isPrivateIpv4(a: number, b: number): boolean {
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true; // Cloud metadata / link-local 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // Carrier-grade NAT 100.64.0.0/10
+  return false;
+}
+
 function isPrivateOrLoopbackHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
+    host.endsWith('.localhost') ||
     host === '127.0.0.1' ||
     host === '0.0.0.0' ||
     host === '::1' ||
+    host === '::' ||
     host.endsWith('.local') ||
     host.endsWith('.internal')
   ) {
     return true;
   }
-  // IPv4 private / link-local / cloud metadata ranges
+
+  // IPv4 private / link-local / CGNAT / cloud metadata ranges
   const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4Match) {
-    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true; // Cloud metadata 169.254.169.254
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    return isPrivateIpv4(octets[0], octets[1]);
   }
+
+  // IPv6 private / ULA (fc00::/7), link-local (fe80::/10), and IPv4-mapped (::ffff:...)
+  if (host.includes(':')) {
+    if (host.startsWith('fc') || host.startsWith('fd')) return true;
+    if (/^fe[89ab]/i.test(host)) return true;
+    if (host.startsWith('::ffff:')) {
+      const mapped = host.slice('::ffff:'.length);
+      const dotted = mapped.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+      if (dotted) {
+        return isPrivateIpv4(Number(dotted[1]), Number(dotted[2]));
+      }
+      // Hex form e.g. ::ffff:7f00:1 or ::ffff:a9fe:a9fe
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2) {
+        const hi = parseInt(hexParts[0], 16);
+        if (Number.isFinite(hi)) {
+          const a = (hi >> 8) & 0xff;
+          const b = hi & 0xff;
+          if (isPrivateIpv4(a, b)) return true;
+        }
+      }
+    }
+  }
+
   return false;
 }
 
@@ -309,6 +343,7 @@ async function evolutionRequest(
     const url = `${credentials.apiUrl}${pathPart}`;
     const res = await getFetchImpl()(url, {
       method: options.method,
+      redirect: 'manual',
       signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
@@ -316,6 +351,18 @@ async function evolutionRequest(
       },
       ...(options.body ? { body: JSON.stringify(options.body) } : {})
     });
+
+    // Block HTTP redirects to prevent SSRF bypasses or apikey header leakage to unintended hosts
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        status: res.status,
+        code: 'EVOLUTION_REDIRECT_BLOCKED',
+        userMessage:
+          'A URL da Evolution API retornou um redirecionamento HTTP, que foi bloqueado por segurança. Configure a URL final direta da VPS.',
+        data: null
+      };
+    }
 
     const rawText = await res.text();
     let data: any = null;
@@ -783,38 +830,46 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       };
     }
 
-    // 2. Create instance (Evolution API v2 — WHATSAPP-BAILEYS) if not yet present
-    const createPayload: Record<string, unknown> = {
-      instanceName,
-      integration: 'WHATSAPP-BAILEYS',
-      qrcode: true
-    };
-    if (channel.phone_e164) {
-      createPayload.number = channel.phone_e164;
-    }
+    // 2. Create instance (Evolution API v2 — WHATSAPP-BAILEYS) ONLY if not yet present
+    // Prevents redundant /instance/create calls and noisy session errors when refreshing QR
+    let qrBase64: string | null = null;
+    let pairingCode: string | null = null;
 
-    const createRes = await evolutionRequest(credentials, '/instance/create', {
-      method: 'POST',
-      body: createPayload,
-      timeoutMs: 12000
-    });
-
-    if (
-      !createRes.ok &&
-      (createRes.code === 'EVOLUTION_AUTH_FAILED' ||
-        createRes.code === 'EVOLUTION_TIMEOUT' ||
-        createRes.code === 'EVOLUTION_NETWORK_ERROR')
-    ) {
-      return {
-        ok: false,
-        code: createRes.code,
-        userMessage: createRes.userMessage,
-        status: 'error'
+    const instanceAlreadyExists = currentStateRes.ok;
+    if (!instanceAlreadyExists) {
+      const createPayload: Record<string, unknown> = {
+        instanceName,
+        integration: 'WHATSAPP-BAILEYS',
+        qrcode: true
       };
-    }
+      if (channel.phone_e164) {
+        createPayload.number = channel.phone_e164;
+      }
 
-    let qrBase64 = createRes.ok ? extractValidQrDataUrl(createRes.data) : null;
-    let pairingCode = createRes.ok ? extractPairingCode(createRes.data) : null;
+      const createRes = await evolutionRequest(credentials, '/instance/create', {
+        method: 'POST',
+        body: createPayload,
+        timeoutMs: 12000
+      });
+
+      if (
+        !createRes.ok &&
+        (createRes.code === 'EVOLUTION_AUTH_FAILED' ||
+          createRes.code === 'EVOLUTION_TIMEOUT' ||
+          createRes.code === 'EVOLUTION_NETWORK_ERROR' ||
+          createRes.code === 'EVOLUTION_REDIRECT_BLOCKED')
+      ) {
+        return {
+          ok: false,
+          code: createRes.code,
+          userMessage: createRes.userMessage,
+          status: 'error'
+        };
+      }
+
+      qrBase64 = createRes.ok ? extractValidQrDataUrl(createRes.data) : null;
+      pairingCode = createRes.ok ? extractPairingCode(createRes.data) : null;
+    }
 
     // 3. Request /instance/connect/{instanceName} to obtain real QR Code / pairing code
     if (!qrBase64 && !pairingCode) {
@@ -870,6 +925,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       status: 'connecting',
       details: {
         instanceName,
+        qrTtlSeconds: 55,
         ...(qrBase64 ? { qrBase64 } : {}),
         ...(pairingCode ? { pairingCode } : {})
       }
@@ -894,7 +950,8 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
       };
     }
 
-    const res = await evolutionRequest(
+    // Evolution API v2.1/v2.2 standard wrapped format
+    let res = await evolutionRequest(
       credResult.credentials,
       `/webhook/set/${encodeURIComponent(instanceName)}`,
       {
@@ -903,8 +960,8 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
           webhook: {
             enabled: true,
             url: params.webhookUrl,
-            webhook_by_events: false,
-            webhook_base64: false,
+            webhookByEvents: false,
+            webhookBase64: false,
             headers: {
               'x-comm-webhook-secret': params.webhookSecret
             },
@@ -914,6 +971,28 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
         timeoutMs: 10000
       }
     );
+
+    // Compatibility fallback for Evolution v2.0 builds that expect top-level snake_case body
+    if (!res.ok && res.status === 400) {
+      res = await evolutionRequest(
+        credResult.credentials,
+        `/webhook/set/${encodeURIComponent(instanceName)}`,
+        {
+          method: 'POST',
+          body: {
+            enabled: true,
+            url: params.webhookUrl,
+            webhook_by_events: false,
+            webhook_base64: false,
+            headers: {
+              'x-comm-webhook-secret': params.webhookSecret
+            },
+            events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT', 'QRCODE_UPDATED']
+          },
+          timeoutMs: 10000
+        }
+      );
+    }
 
     if (!res.ok) {
       return {

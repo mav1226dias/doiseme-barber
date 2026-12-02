@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -71,8 +71,30 @@ export default function EvolutionConnectionTab({
   const [riskCheckedByChannel, setRiskCheckedByChannel] = useState<Record<string, boolean>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [sendFormByChannel, setSendFormByChannel] = useState<
-    Record<string, { toPhone: string; body: string; error: string | null }>
+    Record<string, { toPhone: string; body: string; idempotencyKey: string; error: string | null }>
   >({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const hasActiveQrPanel = Object.values(ephemeralConnectByChannel).some(
+    (entry) => Boolean(entry.qrDataUrl || entry.pairingCode)
+  );
+
+  useEffect(() => {
+    if (!hasActiveQrPanel) return;
+    setNowMs(Date.now());
+    const interval = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [hasActiveQrPanel]);
+
+  const generateDraftIdempotencyKey = (channelId: string) => {
+    const suffix =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    return `ui-manual:${channelId.slice(0, 16)}:${suffix}`;
+  };
 
   const catalog = providerInfo?.catalog;
   const tabSummary = resolveProviderTabSummary({
@@ -108,19 +130,41 @@ export default function EvolutionConnectionTab({
   };
 
   const getSendFormState = (channelId: string) =>
-    sendFormByChannel[channelId] || { toPhone: '', body: '', error: null };
+    sendFormByChannel[channelId] || {
+      toPhone: '',
+      body: '',
+      idempotencyKey: '',
+      error: null
+    };
 
   const updateSendFormState = (
     channelId: string,
-    patch: Partial<{ toPhone: string; body: string; error: string | null }>
+    patch: Partial<{ toPhone: string; body: string; idempotencyKey: string; error: string | null }>
   ) => {
-    setSendFormByChannel((prev) => ({
-      ...prev,
-      [channelId]: {
-        ...(prev[channelId] || { toPhone: '', body: '', error: null }),
-        ...patch
-      }
-    }));
+    setSendFormByChannel((prev) => {
+      const existing = prev[channelId] || {
+        toPhone: '',
+        body: '',
+        idempotencyKey: generateDraftIdempotencyKey(channelId),
+        error: null
+      };
+      const contentChanged =
+        (patch.toPhone !== undefined && patch.toPhone !== existing.toPhone) ||
+        (patch.body !== undefined && patch.body !== existing.body);
+      return {
+        ...prev,
+        [channelId]: {
+          ...existing,
+          ...patch,
+          idempotencyKey:
+            patch.idempotencyKey !== undefined
+              ? patch.idempotencyKey
+              : contentChanged || !existing.idempotencyKey
+                ? generateDraftIdempotencyKey(channelId)
+                : existing.idempotencyKey
+        }
+      };
+    });
   };
 
   const handleManualSendSubmit = async (e: React.FormEvent, channelId: string) => {
@@ -142,13 +186,19 @@ export default function EvolutionConnectionTab({
       return;
     }
 
-    updateSendFormState(channelId, { error: null });
+    const stableKey = current.idempotencyKey || generateDraftIdempotencyKey(channelId);
+    updateSendFormState(channelId, { idempotencyKey: stableKey, error: null });
     const ok = await onSendManualText(channelId, {
       to_phone: toPhone,
-      body
+      body,
+      idempotency_key: stableKey
     });
     if (ok) {
-      updateSendFormState(channelId, { body: '', error: null });
+      updateSendFormState(channelId, {
+        body: '',
+        idempotencyKey: generateDraftIdempotencyKey(channelId),
+        error: null
+      });
     }
   };
 
@@ -584,75 +634,108 @@ export default function EvolutionConnectionTab({
                     </div>
                   )}
 
-                  {/* Ephemeral Real QR Code / Pairing Code Panel (In-Memory Only) */}
-                  {showPairingPanel && ephemeral && (
-                    <div className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-5 space-y-4">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="space-y-0.5">
-                          <h5 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                            <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                            <span>Pareamento real — Evolution API v2</span>
-                          </h5>
-                          <p className="text-xs text-gray-600 dark:text-zinc-400">
-                            QR Code retornado pela instância real em memória (não armazenado em banco). Expira automaticamente em poucos instantes.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onClearEphemeralConnect(channel.id)}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-gray-800 dark:text-zinc-400 dark:hover:text-zinc-200 whitespace-nowrap shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          <span>Ocultar</span>
-                        </button>
-                      </div>
+                  {/* Ephemeral Real QR Code / Pairing Code Panel (In-Memory Only, with Expiry Guard) */}
+                  {showPairingPanel && ephemeral && (() => {
+                    const remainingSeconds = Math.max(
+                      0,
+                      Math.ceil((ephemeral.expiresAt - nowMs) / 1000)
+                    );
+                    const isQrExpired =
+                      Boolean(ephemeral.qrDataUrl || ephemeral.pairingCode) &&
+                      remainingSeconds <= 0;
 
-                      <div className="flex flex-col sm:flex-row items-start gap-5">
-                        {ephemeral.qrDataUrl && (
-                          <div className="bg-white p-3 rounded-xl border border-gray-200 shadow-sm shrink-0">
-                            <img
-                              src={ephemeral.qrDataUrl}
-                              alt="QR Code real retornado pela Evolution API para pareamento do WhatsApp"
-                              className="w-52 h-52 object-contain"
-                            />
+                    return (
+                      <div className="rounded-2xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-5 space-y-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <h5 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                              <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                              <span>Pareamento real — Evolution API v2</span>
+                            </h5>
+                            <p className="text-xs text-gray-600 dark:text-zinc-400 tabular-nums">
+                              {isQrExpired
+                                ? 'QR Code expirado localmente. Solicite um novo QR Code antes de escanear.'
+                                : `QR Code retornado pela instância real em memória (não armazenado em banco). Expira em aproximadamente ${remainingSeconds}s.`}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onClearEphemeralConnect(channel.id)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-gray-500 hover:text-gray-800 dark:text-zinc-400 dark:hover:text-zinc-200 whitespace-nowrap shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Ocultar</span>
+                          </button>
+                        </div>
+
+                        {isQrExpired ? (
+                          <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-amber-950 dark:text-amber-200">
+                            <div className="flex items-start gap-2.5">
+                              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                              <p className="leading-relaxed">
+                                <strong>QR Code expirado</strong> — o código anterior foi ocultado para evitar tentativa de leitura inválida. Clique em{' '}
+                                <strong>Atualizar QR</strong> para gerar um novo código na Evolution API.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!permissions.canManageChannels || anyChannelBusy}
+                              onClick={() => onConnectChannel(channel.id)}
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-amber-700 text-white hover:bg-amber-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Atualizar QR</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row items-start gap-5">
+                            {ephemeral.qrDataUrl && (
+                              <div className="bg-white p-3 rounded-xl border border-gray-200 shadow-sm shrink-0">
+                                <img
+                                  src={ephemeral.qrDataUrl}
+                                  alt="QR Code real retornado pela Evolution API para pareamento do WhatsApp"
+                                  className="w-52 h-52 object-contain"
+                                />
+                              </div>
+                            )}
+
+                            <div className="space-y-3 text-xs text-gray-700 dark:text-zinc-300 flex-1 min-w-0">
+                              {ephemeral.pairingCode && (
+                                <div className="rounded-xl bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 p-3 space-y-1">
+                                  <p className="text-[11px] font-semibold text-gray-500 dark:text-zinc-400">
+                                    Código de pareamento (alternativa ao QR)
+                                  </p>
+                                  <p className="text-lg font-mono font-bold tracking-widest text-gray-900 dark:text-white">
+                                    {ephemeral.pairingCode}
+                                  </p>
+                                </div>
+                              )}
+
+                              <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
+                                <li>
+                                  Abra o <strong>WhatsApp</strong> no celular do <strong>número secundário</strong>.
+                                </li>
+                                <li>
+                                  Acesse <strong>Dispositivos conectados</strong> e toque em{' '}
+                                  <strong>Conectar dispositivo</strong>.
+                                </li>
+                                <li>
+                                  Escaneie o QR Code ao lado. A tela verifica o estado automaticamente enquanto o canal estiver conectando; se o QR expirar, clique em <strong>Atualizar QR</strong>.
+                                </li>
+                              </ol>
+
+                              {ephemeral.webhookNotice && (
+                                <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 p-3 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                                  <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                                  <p className="leading-relaxed">{ephemeral.webhookNotice}</p>
+                                </div>
+                              )}
+                            </div>
                           </div>
                         )}
-
-                        <div className="space-y-3 text-xs text-gray-700 dark:text-zinc-300 flex-1 min-w-0">
-                          {ephemeral.pairingCode && (
-                            <div className="rounded-xl bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 p-3 space-y-1">
-                              <p className="text-[11px] font-semibold text-gray-500 dark:text-zinc-400">
-                                Código de pareamento (alternativa ao QR)
-                              </p>
-                              <p className="text-lg font-mono font-bold tracking-widest text-gray-900 dark:text-white">
-                                {ephemeral.pairingCode}
-                              </p>
-                            </div>
-                          )}
-
-                          <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
-                            <li>
-                              Abra o <strong>WhatsApp</strong> no celular do <strong>número secundário</strong>.
-                            </li>
-                            <li>
-                              Acesse <strong>Dispositivos conectados</strong> e toque em{' '}
-                              <strong>Conectar dispositivo</strong>.
-                            </li>
-                            <li>
-                              Escaneie o QR Code ao lado. A tela verifica o estado automaticamente enquanto o canal estiver conectando; se o QR expirar, clique em <strong>Atualizar QR</strong>.
-                            </li>
-                          </ol>
-
-                          {ephemeral.webhookNotice && (
-                            <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 p-3 text-amber-900 dark:text-amber-200 flex items-start gap-2">
-                              <Info className="w-4 h-4 shrink-0 mt-0.5" />
-                              <p className="leading-relaxed">{ephemeral.webhookNotice}</p>
-                            </div>
-                          )}
-                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Safe Manual Single-Recipient Text Message Form (ONLY when connected) */}
                   {channel.status === 'connected' && permissions.canManageChannels && (

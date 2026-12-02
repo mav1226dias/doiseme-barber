@@ -1936,69 +1936,140 @@ export const communicationService = {
       throw new CommDomainError(409, err.code, err.message);
     }
 
-    if (input.idempotencyKey && String(input.idempotencyKey).trim()) {
-      const existingMessage = await commRepository.findMessageByIdempotencyKey(
-        actor.organizationId,
-        idempotencyKey
+    const reservedAt = nowIso();
+    const { created: reservationCreated, message: reservedMessage } =
+      await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: actor.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: channel.provider,
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: 'text',
+        body,
+        template_name: null,
+        template_category: null,
+        status: 'queued',
+        error_code: null,
+        error_message: null,
+        actor_type: 'human',
+        actor_user_id: actor.userId,
+        idempotency_key: idempotencyKey,
+        metadata_json: { manual_send: true, dispatch_state: 'in_flight' },
+        created_at: reservedAt,
+        updated_at: reservedAt
+      });
+
+    if (!reservationCreated) {
+      const existingDispatchState = String(
+        (reservedMessage.metadata_json as Record<string, unknown> | null)?.dispatch_state || ''
       );
-      if (existingMessage) {
+      if (reservedMessage.status === 'queued' || existingDispatchState === 'in_flight') {
         return {
           result: {
-            ok: existingMessage.status === 'sent' || existingMessage.status === 'delivered',
-            code: 'MESSAGE_ALREADY_SENT_IDEMPOTENT',
-            userMessage: 'Mensagem já processada anteriormente para esta chave de idempotência.',
+            ok: false,
+            code: 'MESSAGE_DISPATCH_IN_PROGRESS',
+            userMessage:
+              'Esta mensagem já está em processamento para esta chave de idempotência. Aguarde a conclusão para evitar envio duplicado.',
             details: {
-              externalMessageId: existingMessage.external_message_id
+              messageId: reservedMessage.id,
+              status: reservedMessage.status
             }
           },
-          message: existingMessage,
+          message: reservedMessage,
           conversation
         };
       }
+      if (
+        existingDispatchState === 'timeout_uncertain' ||
+        reservedMessage.error_code === 'EVOLUTION_TIMEOUT'
+      ) {
+        return {
+          result: {
+            ok: false,
+            code: 'MESSAGE_TIMEOUT_UNCERTAIN',
+            userMessage:
+              'O envio anterior sofreu timeout na Evolution API e a entrega no WhatsApp é incerta. Não reenviamos automaticamente para evitar duplicidade.',
+            details: {
+              messageId: reservedMessage.id,
+              status: reservedMessage.status
+            }
+          },
+          message: reservedMessage,
+          conversation
+        };
+      }
+      const alreadyDelivered =
+        reservedMessage.status === 'sent' ||
+        reservedMessage.status === 'delivered' ||
+        reservedMessage.status === 'read';
+      return {
+        result: {
+          ok: alreadyDelivered,
+          code: 'MESSAGE_ALREADY_SENT_IDEMPOTENT',
+          userMessage: alreadyDelivered
+            ? 'Mensagem já processada anteriormente para esta chave de idempotência.'
+            : 'Esta chave de idempotência já foi utilizada em uma tentativa anterior sem sucesso. Utilize uma nova chave para tentar novamente.',
+          details: {
+            externalMessageId: reservedMessage.external_message_id,
+            status: reservedMessage.status
+          }
+        },
+        message: reservedMessage,
+        conversation
+      };
     }
 
     const adapter = getProviderAdapter(channel.provider);
-    const sendRes = await adapter.sendText({
-      channel,
-      toPhoneE164,
-      body,
-      idempotencyKey
-    });
+    let sendRes: ProviderActionResult;
+    try {
+      sendRes = await adapter.sendText({
+        channel,
+        toPhoneE164,
+        body,
+        idempotencyKey
+      });
+    } catch (adapterErr: any) {
+      sendRes = {
+        ok: false,
+        code: 'EVOLUTION_UNEXPECTED_SEND_ERROR',
+        userMessage: 'Falha inesperada ao acionar o provedor Evolution API para envio de mensagem.',
+        details: {
+          errorName: String(adapterErr?.name || 'Error').slice(0, 64)
+        }
+      };
+    }
 
     const sentAt = nowIso();
     const externalMessageId =
       typeof sendRes.details?.externalMessageId === 'string'
         ? sendRes.details.externalMessageId
         : null;
+    const isTimeoutUncertain = !sendRes.ok && sendRes.code === 'EVOLUTION_TIMEOUT';
+    const finalDispatchState = sendRes.ok
+      ? 'sent'
+      : isTimeoutUncertain
+        ? 'timeout_uncertain'
+        : 'failed';
 
-    const { message } = await commRepository.insertMessageIdempotent({
-      id: crypto.randomUUID(),
-      organization_id: actor.organizationId,
-      conversation_id: conversation.id,
-      channel_id: channel.id,
-      contact_id: contact.id,
-      provider: channel.provider,
+    const message = await commRepository.updateMessage(actor.organizationId, reservedMessage.id, {
       external_message_id: externalMessageId,
-      direction: 'outbound',
-      message_type: 'text',
-      body,
-      template_name: null,
-      template_category: null,
       status: sendRes.ok ? 'sent' : 'failed',
       error_code: sendRes.ok ? null : sendRes.code,
       error_message: sendRes.ok ? null : sendRes.userMessage,
-      actor_type: 'human',
-      actor_user_id: actor.userId,
-      idempotency_key: idempotencyKey,
-      metadata_json: { manual_send: true },
-      created_at: sentAt,
+      metadata_json: {
+        manual_send: true,
+        dispatch_state: finalDispatchState
+      },
       updated_at: sentAt
     });
 
     const updatedConv = await commRepository.upsertConversation({
       ...conversation,
       last_outbound_at: sendRes.ok ? sentAt : conversation.last_outbound_at,
-      last_message_at: sentAt,
+      last_message_at: sendRes.ok ? sentAt : conversation.last_message_at || sentAt,
       updated_at: sentAt
     });
 
@@ -2013,7 +2084,8 @@ export const communicationService = {
         channel_id: channel.id,
         conversation_id: updatedConv.id,
         provider: channel.provider,
-        resultCode: sendRes.code
+        resultCode: sendRes.code,
+        dispatchState: finalDispatchState
       },
       ip
     });
@@ -2024,7 +2096,7 @@ export const communicationService = {
   /**
    * Processes authenticated incoming Evolution API v2 webhooks into comm_events,
    * comm_channels, comm_contacts, comm_conversations, and comm_messages with strict
-   * fail-closed secret verification, instance binding, idempotency, and out-of-order guards.
+   * fail-closed secret verification, instance binding, idempotency, retry recovery, and out-of-order guards.
    */
   async processEvolutionWebhook(params: {
     channelId: string;
@@ -2065,12 +2137,16 @@ export const communicationService = {
 
     const parsed = parseEvolutionWebhookPayload(channel.id, params.payload || {});
 
-    // Prevent cross-instance event injection if payload declares an instance name
-    if (
-      parsed.instanceName &&
-      channel.external_instance_id &&
-      parsed.instanceName !== channel.external_instance_id
-    ) {
+    // Prevent cross-instance event injection AND require explicit instance match on actionable events
+    const requiresInstanceMatch =
+      parsed.kind === 'connection_update' || parsed.kind === 'message_upsert';
+    const hasInstanceMismatch =
+      Boolean(channel.external_instance_id) &&
+      (parsed.instanceName
+        ? parsed.instanceName !== channel.external_instance_id
+        : requiresInstanceMatch);
+
+    if (hasInstanceMismatch) {
       await writeAudit({
         organizationId: channel.organization_id,
         actor: null,
@@ -2080,14 +2156,14 @@ export const communicationService = {
         status: 'denied',
         details: {
           expectedInstance: channel.external_instance_id,
-          receivedInstance: parsed.instanceName
+          receivedInstance: parsed.instanceName || null
         },
         ip: params.ip
       });
       throw new CommDomainError(
         403,
         'COMM_WEBHOOK_INSTANCE_MISMATCH',
-        'Instância informada no evento não corresponde ao canal autenticado.'
+        'Instância ausente ou incompatível com o canal autenticado.'
       );
     }
 
@@ -2114,20 +2190,39 @@ export const communicationService = {
     });
 
     if (!created) {
-      return {
-        accepted: true,
-        duplicate: true,
-        eventId: event.id,
-        eventType: parsed.eventType
-      };
+      if (event.status === 'failed' && event.attempts < event.max_attempts) {
+        await commRepository.updateEventStatus(channel.organization_id, event.id, {
+          status: 'processing',
+          attempts: event.attempts + 1,
+          last_error: null,
+          updated_at: timestamp
+        });
+      } else {
+        return {
+          accepted: true,
+          duplicate: true,
+          eventId: event.id,
+          eventType: parsed.eventType
+        };
+      }
     }
+
+    const nowMs = Date.now();
+    const maxAllowedFutureMs = nowMs + 5 * 60 * 1000;
 
     try {
       if (parsed.kind === 'connection_update') {
-        // Guard against stale out-of-order state events
-        const eventMs = parsed.occurredAt ? Date.parse(parsed.occurredAt) : NaN;
+        // Guard against stale out-of-order state events AND future timestamp skew poisoning
+        const rawEventMs = parsed.occurredAt ? Date.parse(parsed.occurredAt) : NaN;
+        const isFutureSkewed = Number.isFinite(rawEventMs) && rawEventMs > maxAllowedFutureMs;
+        const effectiveEventMs = isFutureSkewed ? nowMs : rawEventMs;
+        const effectiveCheckedAt =
+          !isFutureSkewed && parsed.occurredAt ? parsed.occurredAt : timestamp;
         const lastCheckMs = channel.last_checked_at ? Date.parse(channel.last_checked_at) : NaN;
-        const isStale = Number.isFinite(eventMs) && Number.isFinite(lastCheckMs) && eventMs < lastCheckMs;
+        const isStale =
+          Number.isFinite(effectiveEventMs) &&
+          Number.isFinite(lastCheckMs) &&
+          effectiveEventMs < lastCheckMs;
 
         if (!isStale) {
           await commRepository.upsertChannel({
@@ -2135,7 +2230,7 @@ export const communicationService = {
             status: parsed.status,
             last_error_code: parsed.status === 'connected' ? null : channel.last_error_code,
             last_error_message: parsed.status === 'connected' ? null : channel.last_error_message,
-            last_checked_at: parsed.occurredAt || timestamp,
+            last_checked_at: effectiveCheckedAt,
             updated_at: timestamp
           });
           await writeAudit({
@@ -2147,7 +2242,8 @@ export const communicationService = {
             details: {
               rawState: parsed.rawState,
               mappedStatus: parsed.status,
-              statusReason: parsed.statusReason
+              statusReason: parsed.statusReason,
+              timestampClamped: isFutureSkewed
             },
             ip: params.ip
           });
@@ -2234,7 +2330,11 @@ export const communicationService = {
           });
         }
 
-        const msgTime = parsed.occurredAt || timestamp;
+        const rawMsgMs = parsed.occurredAt ? Date.parse(parsed.occurredAt) : NaN;
+        const msgTime =
+          Number.isFinite(rawMsgMs) && rawMsgMs <= maxAllowedFutureMs
+            ? parsed.occurredAt!
+            : timestamp;
         const direction = parsed.fromMe ? 'outbound' : 'inbound';
         const { created: msgCreated } = await commRepository.insertMessageIdempotent({
           id: crypto.randomUUID(),

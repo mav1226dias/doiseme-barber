@@ -2,7 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canCreateOfficialMetaChannel,
+  DEFAULT_QR_TTL_MS,
+  extractCommApiError,
   extractPairingCodeFromResult,
+  extractQrTtlMsFromResult,
   extractSafeQrDataUrl,
   extractWebhookNoticeFromResult,
   formatPhoneDisplay,
@@ -283,5 +286,54 @@ describe('Communication Hub UI Helpers (Stage 2)', () => {
     );
     assert.equal(connecting.state, 'connecting');
     assert.equal(connecting.label, 'Aguardando leitura do QR Code');
+
+    // QR TTL extraction bounds
+    assert.equal(extractQrTtlMsFromResult(null), DEFAULT_QR_TTL_MS);
+    assert.equal(
+      extractQrTtlMsFromResult({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { qrTtlSeconds: 45 }
+      }),
+      45_000
+    );
+    assert.equal(
+      extractQrTtlMsFromResult({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { qrTtlSeconds: 999 }
+      }),
+      120_000
+    );
+    assert.equal(
+      extractQrTtlMsFromResult({
+        ok: true,
+        code: 'EVOLUTION_QR_READY',
+        userMessage: 'ok',
+        details: { qrTtlSeconds: 3 }
+      }),
+      15_000
+    );
+
+    // Nested ProviderActionResult error extraction on 409/502 send-text responses
+    const axiosLike409 = {
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: {
+          result: {
+            ok: false,
+            code: 'MESSAGE_TIMEOUT_UNCERTAIN',
+            userMessage: 'Entrega incerta por timeout.'
+          }
+        }
+      }
+    };
+    const extracted = extractCommApiError(axiosLike409, 'Fallback');
+    assert.equal(extracted.status, 409);
+    assert.equal(extracted.code, 'MESSAGE_TIMEOUT_UNCERTAIN');
+    assert.equal(extracted.message, 'Entrega incerta por timeout.');
   });
 });

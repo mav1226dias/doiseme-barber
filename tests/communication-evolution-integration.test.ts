@@ -7,6 +7,7 @@ import {
   buildHubInstanceName,
   isLegacyInstanceName,
   extractValidQrDataUrl,
+  parseEvolutionWebhookPayload,
   sanitizeEvolutionPayloadForStorage
 } from '../src/modules/communication/adapters/evolutionAdapter.js';
 import {
@@ -772,6 +773,322 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
         err instanceof CommDomainError &&
         err.statusCode === 400 &&
         err.code === 'SEND_ONLY_SUPPORTED_ON_EVOLUTION_IN_STAGE_3'
+    );
+  });
+
+  it('9. guarantees atomic pre-send idempotency under concurrency and blocks duplicate resend after EVOLUTION_TIMEOUT', async () => {
+    process.env.EVOLUTION_API_URL = 'https://evo.example.com';
+    process.env.EVOLUTION_API_KEY = 'secret-key-concurrency-test';
+
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Concorrencia'
+    });
+    await communicationService.acceptEvolutionRisk(alphaAdmin, ch.id, true);
+
+    setEvolutionAdapterFetchForTests(async (input) => {
+      const url = String(input);
+      if (url.includes('/instance/connectionState/')) {
+        return makeJsonResponse({ instance: { state: 'open' } });
+      }
+      return makeJsonResponse([]);
+    });
+    await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+
+    // Simultaneous duplicate requests with same idempotencyKey MUST invoke Evolution ONLY ONCE
+    let sendHttpCalls = 0;
+    setEvolutionAdapterFetchForTests(async (input) => {
+      const url = String(input);
+      if (url.includes('/message/sendText/')) {
+        sendHttpCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return makeJsonResponse({ key: { id: 'EVO_CONCURRENT_001' } });
+      }
+      return makeJsonResponse({});
+    });
+
+    const [resA, resB] = await Promise.all([
+      communicationService.sendManualTextMessage(alphaAdmin, ch.id, {
+        toPhone: '11944445555',
+        body: 'Mensagem concorrente',
+        idempotencyKey: 'concurrent-key-001'
+      }),
+      communicationService.sendManualTextMessage(alphaAdmin, ch.id, {
+        toPhone: '11944445555',
+        body: 'Mensagem concorrente',
+        idempotencyKey: 'concurrent-key-001'
+      })
+    ]);
+
+    assert.equal(sendHttpCalls, 1, 'Evolution API sendText must only be invoked once under concurrent duplicate requests');
+    const results = [resA, resB];
+    const sentOne = results.find((r) => r.result.ok);
+    const inProgressOne = results.find((r) => !r.result.ok);
+    assert.ok(sentOne);
+    assert.ok(inProgressOne);
+    assert.equal(inProgressOne.result.code, 'MESSAGE_DISPATCH_IN_PROGRESS');
+    assert.equal(sentOne.message.id, inProgressOne.message.id);
+
+    const msgsAfterConcurrent = await communicationService.listMessages(alphaAdmin, sentOne.conversation.id);
+    assert.equal(msgsAfterConcurrent.length, 1);
+
+    // Timeout uncertainty: AbortError marks dispatch_state=timeout_uncertain and prevents automatic duplicate resend
+    let timeoutCalls = 0;
+    setEvolutionAdapterFetchForTests(async () => {
+      timeoutCalls += 1;
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      throw err;
+    });
+
+    const timeoutFirst = await communicationService.sendManualTextMessage(alphaAdmin, ch.id, {
+      toPhone: '11944445555',
+      body: 'Mensagem com timeout',
+      idempotencyKey: 'timeout-key-001'
+    });
+    assert.equal(timeoutFirst.result.ok, false);
+    assert.equal(timeoutFirst.result.code, 'EVOLUTION_TIMEOUT');
+    assert.equal(timeoutFirst.message.status, 'failed');
+    assert.equal((timeoutFirst.message.metadata_json as any)?.dispatch_state, 'timeout_uncertain');
+    assert.equal(timeoutCalls, 1);
+
+    // Retry with the same key MUST return MESSAGE_TIMEOUT_UNCERTAIN without calling Evolution again
+    const timeoutRetry = await communicationService.sendManualTextMessage(alphaAdmin, ch.id, {
+      toPhone: '11944445555',
+      body: 'Mensagem com timeout',
+      idempotencyKey: 'timeout-key-001'
+    });
+    assert.equal(timeoutRetry.result.ok, false);
+    assert.equal(timeoutRetry.result.code, 'MESSAGE_TIMEOUT_UNCERTAIN');
+    assert.equal(timeoutCalls, 1);
+  });
+
+  it('10. hardens webhooks against concurrent duplicates, missing instance, future timestamp poisoning, failed-event retry & malformed payloads', async () => {
+    const rawWebhookSecret = 'whsec_audit_hardening_1234567890';
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Audit Webhook',
+      external_instance_id: 'comm_audit_wh_01',
+      webhook_secret: rawWebhookSecret
+    });
+
+    // Missing instance on actionable connection.update -> rejected with 403
+    await assert.rejects(
+      () =>
+        communicationService.processEvolutionWebhook({
+          channelId: ch.id,
+          incomingSecret: rawWebhookSecret,
+          payload: {
+            event: 'connection.update',
+            data: { state: 'open' }
+          }
+        }),
+      (err: unknown) =>
+        err instanceof CommDomainError &&
+        err.statusCode === 403 &&
+        err.code === 'COMM_WEBHOOK_INSTANCE_MISMATCH'
+    );
+
+    // Future-skewed timestamp (year 2099) is clamped so last_checked_at cannot be poisoned
+    await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: rawWebhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_audit_wh_01',
+        date_time: '2099-01-01T00:00:00.000Z',
+        data: { state: 'open' }
+      }
+    });
+    let updatedChannels = await communicationService.listChannels(alphaAdmin);
+    assert.equal(updatedChannels[0].status, 'connected');
+    assert.ok(
+      Date.parse(updatedChannels[0].last_checked_at || '') < Date.now() + 60_000,
+      'last_checked_at must be clamped to server time when payload timestamp is far in the future'
+    );
+
+    // Subsequent real disconnect event with current timestamp is NOT falsely discarded as stale
+    const nextIso = new Date(Date.now() + 2000).toISOString();
+    const realClose = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: rawWebhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_audit_wh_01',
+        date_time: nextIso,
+        data: { state: 'close' }
+      }
+    });
+    assert.equal(realClose.ignored, false);
+    updatedChannels = await communicationService.listChannels(alphaAdmin);
+    assert.equal(updatedChannels[0].status, 'disconnected');
+
+    // Concurrent duplicate webhook deliveries create ONLY 1 event and 1 message
+    const concurrentMsgPayload = {
+      event: 'messages.upsert',
+      instance: 'comm_audit_wh_01',
+      date_time: new Date().toISOString(),
+      data: {
+        key: {
+          remoteJid: '5511933332222@s.whatsapp.net',
+          fromMe: false,
+          id: 'WAMID_CONCURRENT_999'
+        },
+        pushName: 'Cliente Concorrente',
+        message: { conversation: 'Mensagem duplicada simultanea' }
+      }
+    };
+
+    const [whA, whB] = await Promise.all([
+      communicationService.processEvolutionWebhook({
+        channelId: ch.id,
+        incomingSecret: rawWebhookSecret,
+        payload: concurrentMsgPayload
+      }),
+      communicationService.processEvolutionWebhook({
+        channelId: ch.id,
+        incomingSecret: rawWebhookSecret,
+        payload: concurrentMsgPayload
+      })
+    ]);
+    assert.equal([whA.duplicate, whB.duplicate].filter(Boolean).length, 1);
+
+    const convs = await communicationService.listConversations(alphaAdmin);
+    assert.equal(convs.length, 1);
+    const msgs = await communicationService.listMessages(alphaAdmin, convs[0].id);
+    assert.equal(msgs.length, 1);
+
+    // Failed event retry recovery: pre-seed a failed event with attempts=1 and re-deliver same webhook
+    const retryTimestamp = new Date(Date.now() + 5000).toISOString();
+    const retryPayload = {
+      event: 'connection.update',
+      instance: 'comm_audit_wh_01',
+      date_time: retryTimestamp,
+      data: { state: 'open' }
+    };
+    const eventKey = parseEvolutionWebhookPayload(ch.id, retryPayload).eventKey;
+    commSqliteDevStore.recordEventIdempotent({
+      id: 'evt-failed-retry-1',
+      organization_id: alphaAdmin.organizationId,
+      event_key: eventKey,
+      direction: 'inbound',
+      source: 'evolution_webhook',
+      provider: 'evolution',
+      event_type: 'connection.update',
+      payload_json: {},
+      status: 'failed',
+      attempts: 1,
+      max_attempts: 3,
+      next_retry_at: null,
+      last_error: 'Transient DB outage',
+      processed_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    });
+
+    const retryRes = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: rawWebhookSecret,
+      payload: retryPayload
+    });
+    assert.equal(retryRes.accepted, true);
+    assert.equal(retryRes.duplicate, false);
+    const eventsAfterRetry = await communicationService.listEvents(alphaAdmin);
+    const retriedEvent = eventsAfterRetry.find((e) => e.id === 'evt-failed-retry-1');
+    assert.ok(retriedEvent);
+    assert.equal(retriedEvent.status, 'processed');
+    assert.equal(retriedEvent.attempts, 2);
+
+    // Malformed non-actionable payload handled safely without crashing
+    const malformedRes = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: rawWebhookSecret,
+      payload: { event: 12345 as any, data: null as any }
+    });
+    assert.equal(malformedRes.accepted, true);
+    assert.equal(malformedRes.ignored, true);
+  });
+
+  it('11. blocks SSRF redirects and IPv6/CGNAT hosts, skips duplicate /instance/create on QR refresh, and supports v2.0 webhook fallback', async () => {
+    // Extended SSRF checks: IPv6 loopback/ULA/link-local/IPv4-mapped, CGNAT, *.localhost
+    const extraUnsafeUrls = [
+      'http://[::1]:8080',
+      'http://[fc00::1]:8080',
+      'http://[fe80::1]:8080',
+      'http://[::ffff:127.0.0.1]:8080',
+      'http://100.64.0.15:8080',
+      'http://evil.localhost:8080'
+    ];
+    for (const url of extraUnsafeUrls) {
+      const check = validateEvolutionBaseUrl(url);
+      assert.equal(check.ok, false, `Expected private/IPv6/CGNAT URL to be blocked: ${url}`);
+    }
+    // Public VPS domain and public IPv4 remain allowed
+    assert.equal(validateEvolutionBaseUrl('https://evo.minhavps.com.br').ok, true);
+    assert.equal(validateEvolutionBaseUrl('http://203.0.113.10:8080').ok, true);
+
+    process.env.EVOLUTION_API_URL = 'https://evo.example.com';
+    process.env.EVOLUTION_API_KEY = 'secret-key-ssrf-and-qr-test';
+    process.env.COMM_WEBHOOK_PUBLIC_URL = 'https://saas.example.com';
+
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal SSRF e QR Refresh',
+      external_instance_id: 'comm_qr_refresh_01'
+    });
+    await communicationService.acceptEvolutionRisk(alphaAdmin, ch.id, true);
+
+    // HTTP 302 redirect MUST be blocked with EVOLUTION_REDIRECT_BLOCKED and redirect: 'manual'
+    setEvolutionAdapterFetchForTests(async (_input, init) => {
+      assert.equal(init?.redirect, 'manual');
+      return new Response('', {
+        status: 302,
+        headers: { location: 'http://169.254.169.254/latest/meta-data' }
+      });
+    });
+    const redirectCheck = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(redirectCheck.result.ok, false);
+    assert.equal(redirectCheck.result.code, 'EVOLUTION_REDIRECT_BLOCKED');
+
+    // QR refresh on an already-existing instance skips POST /instance/create and falls back to v2.0 webhook schema on HTTP 400
+    const calledEndpoints: string[] = [];
+    let webhookAttempts = 0;
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET').toUpperCase();
+      const pathname = new URL(url).pathname;
+      calledEndpoints.push(`${method} ${pathname}`);
+
+      if (pathname.startsWith('/instance/connectionState/')) {
+        return makeJsonResponse({ instance: { state: 'connecting' } }, 200);
+      }
+      if (pathname.startsWith('/instance/connect/')) {
+        return makeJsonResponse({ base64: VALID_QR_DATA_URL, pairingCode: 'EFGH-5678' }, 200);
+      }
+      if (pathname.startsWith('/webhook/set/')) {
+        webhookAttempts += 1;
+        const parsedBody = JSON.parse(String(init?.body || '{}'));
+        if (webhookAttempts === 1) {
+          assert.ok(parsedBody.webhook, 'First attempt should use v2.1/v2.2 wrapped webhook payload');
+          return makeJsonResponse({ status: 400, message: 'Bad Request' }, 400);
+        }
+        assert.equal(parsedBody.enabled, true, 'Second attempt should fall back to v2.0 top-level payload');
+        assert.equal(parsedBody.webhook_by_events, false);
+        assert.ok(parsedBody.headers?.['x-comm-webhook-secret']);
+        return makeJsonResponse({ enabled: true }, 200);
+      }
+      return makeJsonResponse({});
+    });
+
+    const refreshOut = await communicationService.initiateChannelConnection(alphaAdmin, ch.id);
+    assert.equal(refreshOut.result.ok, true);
+    assert.equal(refreshOut.result.code, 'EVOLUTION_QR_READY');
+    assert.equal(refreshOut.result.details?.qrTtlSeconds, 55);
+    assert.equal(refreshOut.result.details?.webhookConfigured, true);
+    assert.equal(webhookAttempts, 2);
+    assert.ok(
+      !calledEndpoints.some((ep) => ep.includes('/instance/create')),
+      'QR refresh on an existing instance must NOT call POST /instance/create again'
     );
   });
 });

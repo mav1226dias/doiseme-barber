@@ -308,6 +308,14 @@ export const commRepository = {
 
     if (error) {
       if (isUniqueViolation(error)) {
+        const errText = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+        if (errText.includes('external_instance_id')) {
+          throw new CommDomainError(
+            409,
+            'CHANNEL_INSTANCE_CONFLICT',
+            'Este identificador de instância já está vinculado a outro canal.'
+          );
+        }
         throw new CommDomainError(
           409,
           'CHANNEL_PHONE_CONFLICT',
@@ -676,6 +684,39 @@ export const commRepository = {
       );
     }
     return { created: true, message: (data as CommMessage) || record };
+  },
+
+  async updateMessage(
+    organizationId: string,
+    messageId: string,
+    updates: Partial<
+      Pick<
+        CommMessage,
+        'status' | 'external_message_id' | 'error_code' | 'error_message' | 'metadata_json' | 'updated_at'
+      >
+    >
+  ): Promise<CommMessage | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.updateMessage(organizationId, messageId, updates);
+    }
+    const payload = {
+      ...updates,
+      updated_at: updates.updated_at || new Date().toISOString()
+    };
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .update(payload)
+      .eq('organization_id', organizationId)
+      .eq('id', messageId)
+      .select('*')
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.updateMessage(organizationId, messageId, updates)
+      );
+    }
+    return (data as CommMessage) || null;
   },
 
   async recordEventIdempotent(record: CommEvent): Promise<{ created: boolean; event: CommEvent }> {

@@ -19,6 +19,7 @@ import {
   communicationApi,
   extractCommApiError,
   extractPairingCodeFromResult,
+  extractQrTtlMsFromResult,
   extractSafeQrDataUrl,
   extractWebhookNoticeFromResult,
   formatDateTimePtBr,
@@ -167,38 +168,45 @@ export default function CommunicationHub() {
     [evolutionChannels]
   );
 
-  // Gentle real status polling ONLY while an Evolution channel is actively connecting
+  // Gentle real status polling ONLY while an Evolution channel is actively connecting (with overlap guard)
   useEffect(() => {
     if (!connectingEvolutionChannelIds) return;
     const ids = connectingEvolutionChannelIds.split(',').filter(Boolean);
     if (ids.length === 0) return;
 
     let cancelled = false;
+    let inFlight = false;
     let pollCount = 0;
     const MAX_POLLS = 24; // ~2 minutes at 5s interval
 
     const timer = window.setInterval(async () => {
+      if (cancelled || inFlight) return;
       pollCount += 1;
-      if (cancelled || pollCount > MAX_POLLS) {
+      if (pollCount > MAX_POLLS) {
         window.clearInterval(timer);
         return;
       }
 
-      for (const id of ids) {
-        if (cancelled) break;
-        try {
-          const { channel } = await communicationApi.checkStatus(id);
+      inFlight = true;
+      try {
+        for (const id of ids) {
           if (cancelled) break;
-          replaceChannelInState(channel);
-          if (channel.status === 'connected') {
-            clearEphemeralConnect(id);
-            toast.success(`Canal "${channel.display_name}" conectado com sucesso.`);
-          } else if (channel.status === 'error' || channel.status === 'disconnected') {
-            clearEphemeralConnect(id);
+          try {
+            const { channel } = await communicationApi.checkStatus(id);
+            if (cancelled) break;
+            replaceChannelInState(channel);
+            if (channel.status === 'connected') {
+              clearEphemeralConnect(id);
+              toast.success(`Canal "${channel.display_name}" conectado com sucesso.`);
+            } else if (channel.status === 'error' || channel.status === 'disconnected') {
+              clearEphemeralConnect(id);
+            }
+          } catch {
+            // Silent on background poll; user can still click "Verificar estado" to see details
           }
-        } catch {
-          // Silent on background poll; user can still click "Verificar estado" to see details
         }
+      } finally {
+        inFlight = false;
       }
     }, 5000);
 
@@ -257,6 +265,7 @@ export default function CommunicationHub() {
         const pairingCode = extractPairingCodeFromResult(result);
         const webhookNotice = extractWebhookNoticeFromResult(result);
         const webhookConfigured = Boolean(result.details?.webhookConfigured);
+        const qrTtlMs = extractQrTtlMsFromResult(result);
         if (qrDataUrl || pairingCode || webhookNotice) {
           setEphemeralConnectByChannel((prev) => ({
             ...prev,
@@ -265,7 +274,8 @@ export default function CommunicationHub() {
               pairingCode,
               webhookConfigured,
               webhookNotice,
-              receivedAt: new Date().toISOString()
+              receivedAt: new Date().toISOString(),
+              expiresAt: Date.now() + qrTtlMs
             }
           }));
         } else {

@@ -163,6 +163,7 @@ export interface EphemeralEvolutionConnectState {
   webhookConfigured: boolean;
   webhookNotice: string | null;
   receivedAt: string;
+  expiresAt: number;
 }
 
 export interface SendManualTextPayload {
@@ -224,6 +225,23 @@ export function extractWebhookNoticeFromResult(
   return trimmed ? trimmed : null;
 }
 
+export const DEFAULT_QR_TTL_MS = 55_000;
+
+/**
+ * Extracts bounded QR TTL in milliseconds from backend connect details.
+ * Defaults to 55s (safe Baileys/Evolution QR lifecycle window) so expired QRs are never shown as valid.
+ */
+export function extractQrTtlMsFromResult(
+  result: ProviderActionResult | null | undefined
+): number {
+  const rawSeconds = Number(result?.details?.qrTtlSeconds);
+  if (!Number.isFinite(rawSeconds) || rawSeconds <= 0) {
+    return DEFAULT_QR_TTL_MS;
+  }
+  const clampedSeconds = Math.min(120, Math.max(15, Math.floor(rawSeconds)));
+  return clampedSeconds * 1000;
+}
+
 /**
  * Extracts a clean, user-readable error structure from Axios/backend error responses
  * without ever fabricating codes or leaking raw stack traces.
@@ -232,26 +250,36 @@ export function extractCommApiError(err: unknown, fallbackMessage: string): Comm
   if (axios.isAxiosError(err)) {
     const status = err.response?.status ?? 0;
     const data = err.response?.data as Record<string, unknown> | undefined;
+    const nestedResult =
+      data?.result && typeof data.result === 'object'
+        ? (data.result as Record<string, unknown>)
+        : undefined;
     const message =
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
-        : status === 0
-          ? 'Não foi possível comunicar com o servidor. Verifique sua conexão e tente novamente.'
-          : fallbackMessage;
+        : typeof nestedResult?.userMessage === 'string' && nestedResult.userMessage.trim()
+          ? nestedResult.userMessage.trim()
+          : status === 0
+            ? 'Não foi possível comunicar com o servidor. Verifique sua conexão e tente novamente.'
+            : fallbackMessage;
     const code =
       typeof data?.code === 'string' && data.code.trim()
         ? data.code.trim()
-        : status === 401
-          ? 'COMM_AUTH_REQUIRED'
-          : status === 403
-            ? 'COMM_PERMISSION_DENIED'
-            : status === 0
-              ? 'NETWORK_ERROR'
-              : 'COMM_REQUEST_FAILED';
+        : typeof nestedResult?.code === 'string' && nestedResult.code.trim()
+          ? nestedResult.code.trim()
+          : status === 401
+            ? 'COMM_AUTH_REQUIRED'
+            : status === 403
+              ? 'COMM_PERMISSION_DENIED'
+              : status === 0
+                ? 'NETWORK_ERROR'
+                : 'COMM_REQUEST_FAILED';
     const details =
       data?.details && typeof data.details === 'object'
         ? (data.details as Record<string, unknown>)
-        : undefined;
+        : nestedResult?.details && typeof nestedResult.details === 'object'
+          ? (nestedResult.details as Record<string, unknown>)
+          : undefined;
     return { status, code, message, details };
   }
 

@@ -1,5 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 import { CommDomainError } from './types.js';
 import { resolveVerifiedActor, type AuthenticatedCommActor } from './core/permissions.js';
@@ -184,49 +184,95 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   });
 
-  const webhookRateLimiter = rateLimit({
+  const webhookGlobalIpRateLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 300,
+    max: 400,
     standardHeaders: true,
     legacyHeaders: false,
     message: {
-      error: 'Limite de eventos de webhook excedido.',
+      error: 'Limite global de eventos de webhook por origem excedido.',
       code: 'COMM_WEBHOOK_RATE_LIMITED'
     }
   });
 
-  // Public incoming Evolution API v2 webhook — fail-closed via per-channel x-comm-webhook-secret + instance check
-  router.post('/comm/webhooks/evolution/:channelId', webhookRateLimiter, async (req, res) => {
-    try {
-      const headerSecret = req.headers['x-comm-webhook-secret'];
-      const authHeader = req.headers.authorization;
-      let incomingSecret = typeof headerSecret === 'string' ? headerSecret.trim() : '';
-      if (!incomingSecret && typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
-        incomingSecret = authHeader.slice(7).trim();
-      }
-      const payload =
-        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
-          ? (req.body as Record<string, unknown>)
-          : {};
-      const output = await communicationService.processEvolutionWebhook({
-        channelId: String(req.params.channelId || ''),
-        incomingSecret,
-        payload,
-        ip: getClientIp(req)
-      });
-      res.status(200).json(output);
-    } catch (err) {
-      if (
-        err instanceof CommDomainError &&
-        (err.code === 'COMM_WEBHOOK_UNAUTHORIZED' || err.code === 'COMM_WEBHOOK_INSTANCE_MISMATCH')
-      ) {
-        deps.recordSecurityEvent?.(err.code, req, {
-          channelId: String(req.params.channelId || '')
-        });
-      }
-      sendCommError(res, err);
+  const webhookPerChannelRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const ipKey = ipKeyGenerator(req.ip || 'unknown');
+      const channelKey = String(req.params.channelId || 'unknown').slice(0, 80);
+      return `${ipKey}:${channelKey}`;
+    },
+    message: {
+      error: 'Limite de eventos de webhook excedido para este canal.',
+      code: 'COMM_WEBHOOK_RATE_LIMITED'
     }
   });
+
+  const MAX_WEBHOOK_PAYLOAD_BYTES = 512 * 1024;
+
+  // Public incoming Evolution API v2 webhook — fail-closed via per-channel x-comm-webhook-secret + instance check
+  router.post(
+    '/comm/webhooks/evolution/:channelId',
+    webhookGlobalIpRateLimiter,
+    webhookPerChannelRateLimiter,
+    async (req, res) => {
+      try {
+        const contentLength = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(contentLength) && contentLength > MAX_WEBHOOK_PAYLOAD_BYTES) {
+          throw new CommDomainError(
+            413,
+            'COMM_WEBHOOK_PAYLOAD_TOO_LARGE',
+            'Payload do webhook excede o limite máximo permitido.'
+          );
+        }
+
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+          throw new CommDomainError(
+            400,
+            'COMM_WEBHOOK_INVALID_PAYLOAD',
+            'Payload de webhook inválido: esperado objeto JSON.'
+          );
+        }
+
+        const serializedSize = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+        if (serializedSize > MAX_WEBHOOK_PAYLOAD_BYTES) {
+          throw new CommDomainError(
+            413,
+            'COMM_WEBHOOK_PAYLOAD_TOO_LARGE',
+            'Payload do webhook excede o limite máximo permitido.'
+          );
+        }
+
+        const headerSecret = req.headers['x-comm-webhook-secret'];
+        const authHeader = req.headers.authorization;
+        let incomingSecret = typeof headerSecret === 'string' ? headerSecret.trim() : '';
+        if (!incomingSecret && typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+          incomingSecret = authHeader.slice(7).trim();
+        }
+
+        const output = await communicationService.processEvolutionWebhook({
+          channelId: String(req.params.channelId || ''),
+          incomingSecret,
+          payload: req.body as Record<string, unknown>,
+          ip: getClientIp(req)
+        });
+        res.status(200).json(output);
+      } catch (err) {
+        if (
+          err instanceof CommDomainError &&
+          (err.code === 'COMM_WEBHOOK_UNAUTHORIZED' || err.code === 'COMM_WEBHOOK_INSTANCE_MISMATCH')
+        ) {
+          deps.recordSecurityEvent?.(err.code, req, {
+            channelId: String(req.params.channelId || '')
+          });
+        }
+        sendCommError(res, err);
+      }
+    }
+  );
 
   router.use('/comm', commRateLimiter, deps.authenticateToken);
 
@@ -389,7 +435,13 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
         },
         getClientIp(req)
       );
-      res.status(output.result.ok ? 200 : 502).json(output);
+      const statusCode = output.result.ok
+        ? 200
+        : output.result.code === 'MESSAGE_DISPATCH_IN_PROGRESS' ||
+            output.result.code === 'MESSAGE_TIMEOUT_UNCERTAIN'
+          ? 409
+          : 502;
+      res.status(statusCode).json(output);
     } catch (err) {
       sendCommError(res, err);
     }

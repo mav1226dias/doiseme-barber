@@ -903,37 +903,90 @@ export const commSqliteDevStore = {
         return { created: false, message: mapMessage(existing) };
       }
     }
+    try {
+      db.prepare(`
+        INSERT INTO comm_messages (
+          id, organization_id, conversation_id, channel_id, contact_id, provider,
+          external_message_id, direction, message_type, body, template_name,
+          template_category, status, error_code, error_message, actor_type,
+          actor_user_id, idempotency_key, metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.id,
+        record.organization_id,
+        record.conversation_id,
+        record.channel_id,
+        record.contact_id,
+        record.provider,
+        record.external_message_id,
+        record.direction,
+        record.message_type,
+        record.body,
+        record.template_name,
+        record.template_category,
+        record.status,
+        record.error_code,
+        record.error_message,
+        record.actor_type,
+        record.actor_user_id,
+        record.idempotency_key,
+        JSON.stringify(record.metadata_json || {}),
+        record.created_at,
+        record.updated_at
+      );
+      return { created: true, message: record };
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (record.idempotency_key && (msg.includes('UNIQUE') || err?.code === 'SQLITE_CONSTRAINT_UNIQUE')) {
+        const existing = db
+          .prepare(
+            `SELECT * FROM comm_messages WHERE organization_id = ? AND idempotency_key = ? LIMIT 1`
+          )
+          .get(record.organization_id, record.idempotency_key);
+        if (existing) {
+          return { created: false, message: mapMessage(existing) };
+        }
+      }
+      throw err;
+    }
+  },
+
+  updateMessage(
+    organizationId: string,
+    messageId: string,
+    updates: Partial<
+      Pick<
+        CommMessage,
+        'status' | 'external_message_id' | 'error_code' | 'error_message' | 'metadata_json' | 'updated_at'
+      >
+    >
+  ): CommMessage | null {
+    const db = getLocalDevDb();
+    const row = db
+      .prepare(`SELECT * FROM comm_messages WHERE organization_id = ? AND id = ? LIMIT 1`)
+      .get(organizationId, messageId);
+    if (!row) return null;
+    const existing = mapMessage(row);
+    const next: CommMessage = {
+      ...existing,
+      ...updates,
+      updated_at: updates.updated_at || new Date().toISOString()
+    };
     db.prepare(`
-      INSERT INTO comm_messages (
-        id, organization_id, conversation_id, channel_id, contact_id, provider,
-        external_message_id, direction, message_type, body, template_name,
-        template_category, status, error_code, error_message, actor_type,
-        actor_user_id, idempotency_key, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      UPDATE comm_messages
+      SET status = ?, external_message_id = ?, error_code = ?, error_message = ?, metadata_json = ?, updated_at = ?
+      WHERE organization_id = ? AND id = ?
     `).run(
-      record.id,
-      record.organization_id,
-      record.conversation_id,
-      record.channel_id,
-      record.contact_id,
-      record.provider,
-      record.external_message_id,
-      record.direction,
-      record.message_type,
-      record.body,
-      record.template_name,
-      record.template_category,
-      record.status,
-      record.error_code,
-      record.error_message,
-      record.actor_type,
-      record.actor_user_id,
-      record.idempotency_key,
-      JSON.stringify(record.metadata_json || {}),
-      record.created_at,
-      record.updated_at
+      next.status,
+      next.external_message_id,
+      next.error_code,
+      next.error_message,
+      JSON.stringify(next.metadata_json || {}),
+      next.updated_at,
+      organizationId,
+      messageId
     );
-    return { created: true, message: record };
+    return next;
   },
 
   recordEventIdempotent(record: CommEvent): { created: boolean; event: CommEvent } {
@@ -944,31 +997,44 @@ export const commSqliteDevStore = {
     if (existing) {
       return { created: false, event: mapEvent(existing) };
     }
-    db.prepare(`
-      INSERT INTO comm_events (
-        id, organization_id, event_key, direction, source, provider, event_type,
-        payload_json, status, attempts, max_attempts, next_retry_at, last_error,
-        processed_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      record.id,
-      record.organization_id,
-      record.event_key,
-      record.direction,
-      record.source,
-      record.provider,
-      record.event_type,
-      JSON.stringify(record.payload_json || {}),
-      record.status,
-      record.attempts,
-      record.max_attempts,
-      record.next_retry_at,
-      record.last_error,
-      record.processed_at,
-      record.created_at,
-      record.updated_at
-    );
-    return { created: true, event: record };
+    try {
+      db.prepare(`
+        INSERT INTO comm_events (
+          id, organization_id, event_key, direction, source, provider, event_type,
+          payload_json, status, attempts, max_attempts, next_retry_at, last_error,
+          processed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        record.id,
+        record.organization_id,
+        record.event_key,
+        record.direction,
+        record.source,
+        record.provider,
+        record.event_type,
+        JSON.stringify(record.payload_json || {}),
+        record.status,
+        record.attempts,
+        record.max_attempts,
+        record.next_retry_at,
+        record.last_error,
+        record.processed_at,
+        record.created_at,
+        record.updated_at
+      );
+      return { created: true, event: record };
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('UNIQUE') || err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        const raceExisting = db
+          .prepare(`SELECT * FROM comm_events WHERE organization_id = ? AND event_key = ? LIMIT 1`)
+          .get(record.organization_id, record.event_key);
+        if (raceExisting) {
+          return { created: false, event: mapEvent(raceExisting) };
+        }
+      }
+      throw err;
+    }
   },
 
   getEventById(organizationId: string, eventId: string): CommEvent | null {
