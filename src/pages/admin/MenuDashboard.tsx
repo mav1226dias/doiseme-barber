@@ -198,10 +198,13 @@ export default function MenuDashboard() {
         toast.error(json?.error || 'Não foi possível atualizar o status do pedido.');
         return;
       }
+      const whatsappNote = json?.whatsappNotification?.dispatched
+        ? ' · Cliente avisado no WhatsApp'
+        : '';
       toast.success(
         estimatedDeliveryTime
-          ? `Previsão atualizada (${estimatedDeliveryTime}) · ${DIGITAL_MENU_STATUS_LABELS[nextStatus]}.`
-          : `Status atualizado para "${DIGITAL_MENU_STATUS_LABELS[nextStatus]}".`
+          ? `Previsão atualizada (${estimatedDeliveryTime}) · ${DIGITAL_MENU_STATUS_LABELS[nextStatus]}${whatsappNote}.`
+          : `Status atualizado para "${DIGITAL_MENU_STATUS_LABELS[nextStatus]}"${whatsappNote}.`
       );
       if (selectedOrder && selectedOrder.id === orderId) {
         setSelectedOrder(json.order);

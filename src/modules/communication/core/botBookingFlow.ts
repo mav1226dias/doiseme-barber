@@ -309,6 +309,80 @@ export function computeAvailableSlotsForIntervals(params: {
   return slots;
 }
 
+/**
+ * Curates a limited set (default 3) of well-spaced random time slots across
+ * Morning (<12:00), Early Afternoon (12:00–15:29), and Late Afternoon/Evening (>=15:30)
+ * to create healthy scarcity instead of overwhelming the client with dozens of slots.
+ */
+export function selectScarcityTimeSlots(
+  availableSlots: string[],
+  targetCount = 3,
+  randomFn: () => number = Math.random
+): string[] {
+  const uniqueSorted = Array.from(
+    new Set(
+      (availableSlots || [])
+        .map((s) => String(s || '').trim())
+        .filter((s) => HH_MM_REGEX.test(s))
+    )
+  ).sort();
+
+  const safeTarget = Math.max(1, Math.floor(targetCount));
+  if (uniqueSorted.length <= safeTarget) {
+    return uniqueSorted;
+  }
+
+  const pickRandom = (pool: string[]): string | null => {
+    if (pool.length === 0) return null;
+    const r = randomFn();
+    const clamped = Number.isFinite(r) ? Math.min(0.9999999, Math.max(0, r)) : 0;
+    const idx = Math.floor(clamped * pool.length);
+    return pool[idx] ?? pool[0];
+  };
+
+  const morning: string[] = [];
+  const earlyAfternoon: string[] = [];
+  const lateAfternoon: string[] = [];
+
+  for (const slot of uniqueSorted) {
+    const mins = parseHhMmToMinutesSafe(slot, -1);
+    if (mins < 0) continue;
+    if (mins < 12 * 60) {
+      morning.push(slot);
+    } else if (mins < 15 * 60 + 30) {
+      earlyAfternoon.push(slot);
+    } else {
+      lateAfternoon.push(slot);
+    }
+  }
+
+  const selected = new Set<string>();
+  for (const bucket of [morning, earlyAfternoon, lateAfternoon]) {
+    if (selected.size >= safeTarget) break;
+    const picked = pickRandom(bucket);
+    if (picked) selected.add(picked);
+  }
+
+  if (selected.size < safeTarget) {
+    const remainingNeeded = safeTarget - selected.size;
+    const candidates = uniqueSorted.filter((s) => !selected.has(s));
+    for (let i = 0; i < remainingNeeded && candidates.length > 0; i++) {
+      const bandStart = Math.floor((i * candidates.length) / remainingNeeded);
+      const bandEnd = Math.max(
+        bandStart + 1,
+        Math.floor(((i + 1) * candidates.length) / remainingNeeded)
+      );
+      const bandPool = candidates.slice(bandStart, bandEnd).filter((s) => !selected.has(s));
+      const picked = pickRandom(
+        bandPool.length > 0 ? bandPool : candidates.filter((s) => !selected.has(s))
+      );
+      if (picked) selected.add(picked);
+    }
+  }
+
+  return Array.from(selected).sort();
+}
+
 const defaultSupabaseBookingProvider: BotBookingProvider = {
   async getOccupiedIntervals({ organizationId, barberId, dateStr }) {
     if (!isBackendSupabaseConfigured() || barberId === 'prof-default-1') {
@@ -819,7 +893,11 @@ function formatDatesPrompt(params: {
   if (params.dateOptions.length > 0) {
     lines.push('Escolha a *data* respondendo com o número (ou digite *DD/MM*):');
     params.dateOptions.forEach((d, idx) => {
-      lines.push(`*${idx + 1}.* ${d.label} (${d.slotsCount} horário${d.slotsCount > 1 ? 's' : ''})`);
+      const availabilityHint =
+        d.slotsCount <= 2
+          ? `últimas ${d.slotsCount} vaga${d.slotsCount > 1 ? 's' : ''}`
+          : 'poucas vagas disponíveis';
+      lines.push(`*${idx + 1}.* ${d.label} (${availabilityHint})`);
     });
   } else {
     lines.push(
@@ -850,7 +928,7 @@ function formatTimesPrompt(params: {
     `✅ Data: *${formatBrDate(params.dateStr)} (${wdFull})*`,
     ''
   );
-  lines.push('Escolha o *horário disponível* respondendo com o número:');
+  lines.push('Separei estas *últimas opções disponíveis* no dia — responda com o número:');
   params.timeOptions.forEach((slot, idx) => {
     lines.push(`*${idx + 1}.* ${slot}`);
   });
@@ -923,7 +1001,7 @@ async function finalizeAppointmentAndReply(params: {
       now
     });
     if (refreshedSlots.length > 0) {
-      const nextTimeOptions = refreshedSlots.slice(0, 30);
+      const nextTimeOptions = selectScarcityTimeSlots(refreshedSlots, 3);
       return {
         handled: true,
         actionOutcome: 'progressed',
@@ -1004,7 +1082,7 @@ async function finalizeAppointmentAndReply(params: {
         now
       });
       if (refreshedSlots.length > 0) {
-        const nextTimeOptions = refreshedSlots.slice(0, 30);
+        const nextTimeOptions = selectScarcityTimeSlots(refreshedSlots, 3);
         return {
           handled: true,
           actionOutcome: 'progressed',
@@ -1541,7 +1619,7 @@ export async function handleInteractiveBookingTurn(params: {
       };
     }
 
-    const timeOptions = slots.slice(0, 30);
+    const timeOptions = selectScarcityTimeSlots(slots, 3);
     return {
       handled: true,
       actionOutcome: 'progressed',

@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { getSegment } from '../../../lib/segments.js';
+import { getDigitalMenuFromConfig, type DigitalMenuOrder } from '../../../lib/digitalMenu.js';
 import { isBackendSupabaseConfigured, supabaseAdmin } from '../../../db/supabaseAdmin.js';
 import {
   resolveChannelEvolutionCredentials,
@@ -22,13 +23,16 @@ import {
   computeAvailableSlotsForIntervals,
   handleInteractiveBookingTurn,
   readActiveBookingSession,
+  selectScarcityTimeSlots,
   setBotBookingProviderForTests,
   withUpdatedBookingSession,
   type BotBookingProvider
 } from './botBookingFlow.js';
+import { buildCustomerOrderStatusLookupMessage } from './botOrderNotifications.js';
 
 export {
   computeAvailableSlotsForIntervals,
+  selectScarcityTimeSlots,
   setBotBookingProviderForTests,
   type BotBookingProvider
 };
@@ -66,6 +70,18 @@ export interface BotOrganizationContext {
   bookingUrl: string | null;
   storeUrl: string | null;
   digitalMenuUrl: string | null;
+  digitalMenu?: {
+    enabled: boolean;
+    isOpen: boolean;
+    menuName: string;
+    estimatedDeliveryTime: string;
+    deliveryFee: number;
+    freeDeliveryAbove: number | null;
+    minOrderValue: number;
+    acceptsDelivery: boolean;
+    acceptsPickup: boolean;
+    items: Array<{ name: string; price: number }>;
+  } | null;
   isBlocked?: boolean;
   services: Array<{
     id?: string;
@@ -82,11 +98,23 @@ export interface BotOrganizationContext {
 
 export type BotContextLoader = (organizationId: string) => Promise<BotOrganizationContext>;
 
+export type BotOrderLookupProvider = (params: {
+  organizationId: string;
+  phoneE164: string;
+  orderNumber?: string | null;
+}) => Promise<DigitalMenuOrder[]>;
+
 let testContextLoaderOverride: BotContextLoader | null = null;
+let testOrderLookupProviderOverride: BotOrderLookupProvider | null = null;
 
 /** Test hook to inject deterministic organization context without live Supabase queries. */
 export function setBotOrganizationContextLoaderForTests(loader: BotContextLoader | null): void {
   testContextLoaderOverride = loader;
+}
+
+/** Test hook to inject deterministic customer order lookup without live Supabase queries. */
+export function setBotOrderLookupProviderForTests(provider: BotOrderLookupProvider | null): void {
+  testOrderLookupProviderOverride = provider;
 }
 
 export function resolveSafeTimezone(timezone: string | null | undefined): string {
@@ -330,6 +358,7 @@ function buildDefaultContext(organizationId: string): BotOrganizationContext {
     bookingUrl: null,
     storeUrl: null,
     digitalMenuUrl: null,
+    digitalMenu: null,
     services: [],
     professionals: [],
     openingHours: {}
@@ -347,6 +376,141 @@ function parseJsonObjectSafe(raw: unknown): Record<string, any> {
     }
   }
   return typeof raw === 'object' ? (raw as Record<string, any>) : {};
+}
+
+function parseJsonValueSafe<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return raw as T;
+}
+
+function parseDigitalMenuOrderRowSafe(row: any): DigitalMenuOrder {
+  const deliveryAddress = parseJsonValueSafe<DigitalMenuOrder['deliveryAddress']>(
+    row?.delivery_address,
+    null
+  );
+  const statusHistory = parseJsonValueSafe<DigitalMenuOrder['statusHistory']>(
+    row?.status_history,
+    {}
+  );
+  const items = parseJsonValueSafe<DigitalMenuOrder['items']>(row?.items, []);
+  return {
+    id: String(row?.id || ''),
+    orderNumber: String(row?.order_number || ''),
+    trackingToken: String(row?.tracking_token || ''),
+    customerName: String(row?.customer_name || ''),
+    customerPhone: String(row?.customer_phone || ''),
+    fulfillmentType: row?.fulfillment_type === 'pickup' ? 'pickup' : 'delivery',
+    deliveryAddress: deliveryAddress && typeof deliveryAddress === 'object' ? deliveryAddress : null,
+    paymentMethod: (row?.payment_method || 'pix') as DigitalMenuOrder['paymentMethod'],
+    changeFor:
+      row?.change_for !== null && row?.change_for !== undefined && Number.isFinite(Number(row.change_for))
+        ? Number(row.change_for)
+        : null,
+    notes: String(row?.notes || ''),
+    source: row?.source === 'manual' ? 'manual' : 'cardapio',
+    status: (row?.status || 'pending') as DigitalMenuOrder['status'],
+    statusHistory: statusHistory && typeof statusHistory === 'object' ? statusHistory : {},
+    estimatedDeliveryTime: String(row?.estimated_delivery_time || ''),
+    estimatedDeliveryStart: row?.estimated_delivery_start ? String(row.estimated_delivery_start) : null,
+    estimatedDeliveryEnd: row?.estimated_delivery_end ? String(row.estimated_delivery_end) : null,
+    items: Array.isArray(items) ? items : [],
+    itemsCount: Math.max(0, Math.floor(Number(row?.items_count) || 0)),
+    subtotal: Number(Number(row?.subtotal || 0).toFixed(2)),
+    deliveryFee: Number(Number(row?.delivery_fee || 0).toFixed(2)),
+    totalAmount: Number(Number(row?.total_amount || 0).toFixed(2)),
+    createdAt: String(row?.created_at || new Date().toISOString()),
+    updatedAt: String(row?.updated_at || row?.created_at || new Date().toISOString())
+  };
+}
+
+function digitsOnlyPhone(raw: string | null | undefined): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+function phoneMatchesCustomer(orderPhone: string | null | undefined, customerPhoneE164: string): boolean {
+  const orderDigits = digitsOnlyPhone(orderPhone);
+  const custDigits = digitsOnlyPhone(customerPhoneE164);
+  if (orderDigits.length < 8 || custDigits.length < 8) return false;
+  if (orderDigits === custDigits) return true;
+  const stripBr = (d: string) => (d.startsWith('55') && d.length >= 12 ? d.slice(2) : d);
+  const ordNat = stripBr(orderDigits);
+  const custNat = stripBr(custDigits);
+  if (ordNat === custNat) return true;
+  if (ordNat.slice(-8) === custNat.slice(-8) && ordNat.slice(0, 2) === custNat.slice(0, 2)) {
+    return true;
+  }
+  return false;
+}
+
+async function lookupCustomerDigitalMenuOrders(params: {
+  organizationId: string;
+  phoneE164: string;
+  orderNumber?: string | null;
+}): Promise<DigitalMenuOrder[]> {
+  let rawOrders: DigitalMenuOrder[] = [];
+
+  if (testOrderLookupProviderOverride) {
+    rawOrders = await testOrderLookupProviderOverride(params);
+  } else if (isBackendSupabaseConfigured()) {
+    try {
+      const [tableRes, settingsRes] = await Promise.all([
+        supabaseAdmin
+          .from('digital_menu_orders')
+          .select('*')
+          .eq('barbershop_id', params.organizationId)
+          .order('created_at', { ascending: false })
+          .limit(50),
+        supabaseAdmin
+          .from('shop_settings')
+          .select('config')
+          .eq('barbershop_id', params.organizationId)
+          .maybeSingle()
+      ]);
+
+      const byId = new Map<string, DigitalMenuOrder>();
+      if (!tableRes.error && Array.isArray(tableRes.data)) {
+        for (const row of tableRes.data) {
+          const parsed = parseDigitalMenuOrderRowSafe(row);
+          if (parsed.id) byId.set(parsed.id, parsed);
+        }
+      }
+      if (!settingsRes.error && settingsRes.data) {
+        const cfg = parseJsonObjectSafe((settingsRes.data as any).config);
+        const menuData = getDigitalMenuFromConfig(cfg);
+        for (const ord of menuData.orders || []) {
+          if (ord?.id && !byId.has(ord.id)) {
+            byId.set(ord.id, ord);
+          }
+        }
+      }
+      rawOrders = Array.from(byId.values());
+    } catch (err: any) {
+      console.warn('[COMM_BOT_ORDER_LOOKUP_WARN]', err?.message || err);
+      rawOrders = [];
+    }
+  }
+
+  // Strict tenant + verified customer phone isolation
+  const filtered = rawOrders
+    .filter((o) => o && phoneMatchesCustomer(o.customerPhone, params.phoneE164))
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+  if (params.orderNumber) {
+    const cleanTarget = params.orderNumber.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    const exact = filtered.filter(
+      (o) => o.orderNumber.toUpperCase() === cleanTarget || o.id === cleanTarget
+    );
+    if (exact.length > 0) return exact;
+  }
+
+  return filtered;
 }
 
 export async function loadBotOrganizationContext(
@@ -395,9 +559,33 @@ export async function loadBotOrganizationContext(
     const cleanBase = publicBase ? publicBase.replace(/\/+$/, '') : '';
     const bookingUrl = slug && cleanBase ? `${cleanBase}/${slug}` : null;
     const storeEnabled = Boolean(rawConfig?._virtualStore?.layout?.enabled);
-    const menuEnabled = Boolean(rawConfig?._digitalMenu?.layout?.enabled);
+    const menuData = getDigitalMenuFromConfig(rawConfig, shop as any);
+    const menuEnabled = Boolean(menuData.layout.enabled);
     const storeUrl = slug && cleanBase && storeEnabled ? `${cleanBase}/${slug}/loja` : null;
     const digitalMenuUrl = slug && cleanBase && menuEnabled ? `${cleanBase}/${slug}/cardapio` : null;
+    const digitalMenu = menuEnabled
+      ? {
+          enabled: true,
+          isOpen: Boolean(menuData.layout.isOpen),
+          menuName:
+            menuData.layout.menuName || (shop?.name ? String(shop.name).trim() : baseCtx.businessName),
+          estimatedDeliveryTime: menuData.layout.estimatedDeliveryTime || '35–50 min',
+          deliveryFee: Number(menuData.layout.deliveryFee || 0),
+          freeDeliveryAbove: menuData.layout.freeDeliveryAbove ?? null,
+          minOrderValue: Number(menuData.layout.minOrderValue || 0),
+          acceptsDelivery: Boolean(menuData.layout.acceptsDelivery),
+          acceptsPickup: Boolean(menuData.layout.acceptsPickup),
+          items: (menuData.items || [])
+            .filter((it) => it && it.active && it.available)
+            .slice(0, 8)
+            .map((it) => ({
+              name: it.name,
+              price: Number(
+                it.promoPrice !== null && it.promoPrice < it.price ? it.promoPrice : it.price
+              )
+            }))
+        }
+      : null;
 
     const openingHours: Record<string, BotDaySchedule> = {};
     for (const dayKey of ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']) {
@@ -455,6 +643,7 @@ export async function loadBotOrganizationContext(
       bookingUrl,
       storeUrl,
       digitalMenuUrl,
+      digitalMenu,
       isBlocked: Boolean(shop?.is_blocked),
       services,
       professionals,
@@ -473,6 +662,7 @@ export type BotIntent =
   | 'services_prices'
   | 'hours_location'
   | 'team'
+  | 'order_status'
   | 'store_menu'
   | 'greeting_menu';
 
@@ -570,6 +760,17 @@ export function classifyBotIntent(rawBody: string): BotIntent {
   }
 
   if (
+    /\b(meu pedido|status do pedido|status pedido|acompanhar pedido|onde esta meu pedido|cade meu pedido|rastreio|rastrear|previsao de entrega|saiu para entrega)\b/.test(
+      norm
+    ) ||
+    /\bcd\s*\d{3,6}\b/.test(norm)
+  ) {
+    return 'order_status';
+  }
+
+  if (
+    norm === '5' ||
+    norm === 'opcao 5' ||
     /\b(loja|vitrine|produto|produtos|comprar|cardapio|menu digital|pedido|pedidos|delivery|entrega)\b/.test(
       norm
     )
@@ -746,7 +947,67 @@ export function buildBotReplyText(params: {
     return lines.join('\n').trim();
   }
 
+  if (intent === 'order_status') {
+    const lines: string[] = [
+      `📦 *Acompanhar Pedido — ${context.businessName}*`,
+      '',
+      'Não encontrei nenhum pedido recente vinculado a este número de WhatsApp.'
+    ];
+    if (context.digitalMenuUrl) {
+      lines.push('', `📋 Faça ou acompanhe seu pedido no cardápio: ${context.digitalMenuUrl}`);
+    }
+    lines.push('', 'Se fez o pedido com outro número ou precisa de ajuda, responda *4* para falar com um atendente.');
+    return lines.join('\n').trim();
+  }
+
   if (intent === 'store_menu') {
+    const dm = context.digitalMenu;
+    if (dm?.enabled) {
+      const lines: string[] = [
+        `🍽️ *${dm.menuName || context.businessName}*`,
+        '',
+        dm.isOpen
+          ? '🟢 *Aberto agora* para pedidos!'
+          : '🔴 *Fechado no momento* — você ainda pode conferir nosso cardápio.'
+      ];
+      if (dm.estimatedDeliveryTime) {
+        lines.push(`⏱️ *Previsão de entrega:* ${dm.estimatedDeliveryTime}`);
+      }
+      const deliveryLabel = dm.deliveryFee > 0 ? formatBrl(dm.deliveryFee) : 'Grátis';
+      const freeNote =
+        dm.freeDeliveryAbove && dm.freeDeliveryAbove > 0
+          ? ` (grátis acima de ${formatBrl(dm.freeDeliveryAbove)})`
+          : '';
+      if (dm.acceptsDelivery && dm.acceptsPickup) {
+        lines.push(`🛵 *Delivery:* ${deliveryLabel}${freeNote} · 🛍️ *Retirada no local* disponível`);
+      } else if (dm.acceptsDelivery) {
+        lines.push(`🛵 *Taxa de entrega:* ${deliveryLabel}${freeNote}`);
+      } else if (dm.acceptsPickup) {
+        lines.push('🛍️ *Modalidade:* Retirada no local');
+      }
+      if (dm.minOrderValue > 0) {
+        lines.push(`💵 *Pedido mínimo:* ${formatBrl(dm.minOrderValue)}`);
+      }
+      if (dm.items.length > 0) {
+        lines.push('', '*Destaques do cardápio:*');
+        for (const item of dm.items.slice(0, 5)) {
+          lines.push(`• ${item.name} — ${formatBrl(item.price)}`);
+        }
+      }
+      if (context.digitalMenuUrl) {
+        lines.push('', `👉 *Faça seu pedido online:* ${context.digitalMenuUrl}`);
+      }
+      if (context.storeUrl) {
+        lines.push(`🛒 *Loja virtual:* ${context.storeUrl}`);
+      }
+      lines.push(
+        '',
+        '📦 Para acompanhar um pedido em andamento, envie *meu pedido* (ou o código, ex: *CD-1001*).',
+        'Para falar com nossa equipe, responda *4*.'
+      );
+      return lines.join('\n').trim();
+    }
+
     const lines: string[] = [`🛍️ *Atendimento Digital — ${context.businessName}*`, ''];
     if (context.storeUrl) {
       lines.push(`🛒 *Loja Virtual:* ${context.storeUrl}`);
@@ -776,6 +1037,9 @@ export function buildBotReplyText(params: {
     `3️⃣ Horário de funcionamento e endereço`,
     `4️⃣ Falar com um atendente`
   ];
+  if (context.digitalMenuUrl || context.digitalMenu?.enabled || context.storeUrl) {
+    menuLines.push(`5️⃣ Cardápio digital / acompanhar pedido`);
+  }
   if (context.storeUrl) {
     menuLines.push(`🛍️ Loja virtual: ${context.storeUrl}`);
   }
@@ -1182,6 +1446,28 @@ export async function processInboundBotReply(params: {
         }
 
         replyBody = bookingTurn.replyBody.slice(0, 4096);
+      }
+    }
+
+    if (!replyBody && intent === 'order_status') {
+      const codeMatch = String(inboundMessage.body || '').match(/\bcd[-\s]*(\d{3,6})\b/i);
+      const requestedOrderNumber = codeMatch ? `CD-${codeMatch[1]}` : null;
+      const customerOrders = await lookupCustomerDigitalMenuOrders({
+        organizationId: channel.organization_id,
+        phoneE164: contact.phone_e164,
+        orderNumber: requestedOrderNumber
+      });
+      if (customerOrders.length > 0) {
+        const activeOrder =
+          customerOrders.find(
+            (o) => o.status !== 'delivered' && o.status !== 'cancelled'
+          ) || customerOrders[0];
+        replyBody = buildCustomerOrderStatusLookupMessage({
+          order: activeOrder,
+          businessName: context.digitalMenu?.menuName || context.businessName,
+          shopAddress: context.address,
+          digitalMenuUrl: context.digitalMenuUrl
+        });
       }
     }
 

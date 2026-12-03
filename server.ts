@@ -82,6 +82,14 @@ import {
 import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
 import { createCommunicationRouter } from './src/modules/communication/routes.js';
 import {
+  communicationService,
+  INACTIVE_DISPATCH_INTERVAL_MS,
+  INACTIVE_PREPROGRAMMED_TEMPLATES,
+  buildInactiveClientBookingMessage,
+  normalizeInactiveWhatsAppConfig
+} from './src/modules/communication/core/communicationService.js';
+import { resolvePublicWebhookBaseUrl } from './src/modules/communication/adapters/evolutionAdapter.js';
+import {
   AffiliateCodeSchema,
   AffiliateLoginSchema,
   AffiliateProfileUpdateSchema,
@@ -1870,7 +1878,21 @@ async function startServer() {
       } catch (mirrorErr: any) {
         console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
       }
-      return res.status(201).json({ success: true, order });
+      const whatsappNotification = order.customerPhone
+        ? await Promise.race([
+            communicationService.dispatchDigitalMenuOrderNotification({
+              organizationId: shop.id,
+              businessName: currentMenu.layout.menuName || shop.name,
+              shopSlug: shop.slug,
+              shopAddress: currentMenu.layout.address || null,
+              order,
+              sourceAction: 'created',
+              ip: req.ip || null
+            }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+          ]).catch(() => null)
+        : null;
+      return res.status(201).json({ success: true, order, whatsappNotification });
     } catch (e: any) {
       return res.status(400).json({ error: e?.message || 'Não foi possível registrar seu pedido.' });
     }
@@ -4717,7 +4739,21 @@ async function startServer() {
       } catch (mirrorErr: any) {
         console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
       }
-      return res.status(201).json({ success: true, order });
+      const whatsappNotification = order.customerPhone
+        ? await Promise.race([
+            communicationService.dispatchDigitalMenuOrderNotification({
+              organizationId: shopId,
+              businessName: hydratedConfig?._digitalMenu?.layout?.menuName || shop.name,
+              shopSlug: shop.slug,
+              shopAddress: hydratedConfig?._digitalMenu?.layout?.address || (shop as any)?.address || null,
+              order,
+              sourceAction: 'created',
+              ip: req.ip || null
+            }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+          ]).catch(() => null)
+        : null;
+      return res.status(201).json({ success: true, order, whatsappNotification });
     } catch (error: any) {
       return res.status(400).json({ error: error?.message || 'Erro ao registrar pedido.' });
     }
@@ -4734,6 +4770,9 @@ async function startServer() {
           : undefined;
       const { shop, rawConfig } = await loadShopForVirtualStore(shopId);
       const { hydratedConfig } = await hydrateRawConfigWithMenuOrders(shopId, rawConfig, shop);
+      const previousOrder = Array.isArray(hydratedConfig?._digitalMenu?.orders)
+        ? hydratedConfig._digitalMenu.orders.find((o: any) => o && o.id === orderId)
+        : null;
 
       const { nextConfig, order } = updateDigitalMenuOrderStatus(
         hydratedConfig,
@@ -4749,7 +4788,23 @@ async function startServer() {
       } catch (mirrorErr: any) {
         console.warn('[MENU_ORDER_CONFIG_MIRROR_WARN]', mirrorErr?.message || mirrorErr);
       }
-      return res.json({ success: true, order });
+      const whatsappNotification =
+        order.customerPhone && (!previousOrder || previousOrder.status !== order.status)
+          ? await Promise.race([
+              communicationService.dispatchDigitalMenuOrderNotification({
+                organizationId: shopId,
+                businessName: hydratedConfig?._digitalMenu?.layout?.menuName || shop.name,
+                shopSlug: shop.slug,
+                shopAddress: hydratedConfig?._digitalMenu?.layout?.address || (shop as any)?.address || null,
+                order,
+                previousStatus: previousOrder?.status ?? null,
+                sourceAction: 'status_changed',
+                ip: req.ip || null
+              }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+            ]).catch(() => null)
+          : null;
+      return res.json({ success: true, order, whatsappNotification });
     } catch (error: any) {
       return res.status(400).json({ error: error?.message || 'Erro ao atualizar status do pedido.' });
     }
@@ -5876,60 +5931,288 @@ async function startServer() {
     }
   });
 
+  const loadInactiveClientsForShop = async (barbershopId: string) => {
+    const rawConfig = await getRawShopConfig(barbershopId);
+    const { returnDays } = resolveReturnDays(rawConfig);
+    const thresholdDate = new Date();
+    thresholdDate.setDate(thresholdDate.getDate() - returnDays);
+    const isoThreshold = thresholdDate.toISOString().split('T')[0];
+
+    const { data: allAppointments, error: apptErr } = await supabase
+      .from('appointments')
+      .select(`
+        date,
+        status,
+        clients (id, name, phone),
+        barbers (name)
+      `)
+      .eq('barbershop_id', barbershopId)
+      .order('date', { ascending: false });
+
+    if (apptErr) throw apptErr;
+
+    const clientMap = new Map<string, {
+      id: string;
+      name: string;
+      phone: string;
+      lastDate: string;
+      lastBarberName: string;
+    }>();
+
+    allAppointments?.forEach((apt) => {
+      if (!apt.clients || apt.status === 'cancelled') return;
+      const c = apt.clients as any;
+      if (!c?.id) return;
+      if (!clientMap.has(c.id)) {
+        clientMap.set(c.id, {
+          id: c.id,
+          name: c.name || 'Cliente',
+          phone: c.phone || '',
+          lastDate: apt.date,
+          lastBarberName: (apt.barbers as any)?.name || 'Profissional'
+        });
+      } else {
+        const existing = clientMap.get(c.id)!;
+        if (apt.date > existing.lastDate) {
+          existing.lastDate = apt.date;
+          existing.lastBarberName = (apt.barbers as any)?.name || 'Profissional';
+        }
+      }
+    });
+
+    const inactive = Array.from(clientMap.values()).filter((c) => c.lastDate < isoThreshold);
+    return { returnDays, isoThreshold, rawConfig, inactive };
+  };
+
   // Inactive Clients (configurable return window, preserving 20-day default for existing shops)
   api.get('/admin/inactive-clients', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
     try {
       const barbershopId = req.user.barbershopId;
-      const rawConfig = await getRawShopConfig(barbershopId);
-      const { returnDays } = resolveReturnDays(rawConfig);
-      const thresholdDate = new Date();
-      thresholdDate.setDate(thresholdDate.getDate() - returnDays);
-      const isoThreshold = thresholdDate.toISOString().split('T')[0];
-
-      // Get all appointments
-      const { data: allAppointments, error: apptErr } = await supabase
-        .from('appointments')
-        .select(`
-          date, 
-          status, 
-          clients (id, name, phone),
-          barbers (name)
-        `)
-        .eq('barbershop_id', barbershopId)
-        .order('date', { ascending: false });
-
-      if (apptErr) throw apptErr;
-
-      // Group by client and find the latest appointment
-      const clientMap = new Map();
-      
-      allAppointments?.forEach(apt => {
-        if (!apt.clients) return;
-        const c = apt.clients as any;
-        if (!clientMap.has(c.id)) {
-          clientMap.set(c.id, {
-            id: c.id,
-            name: c.name,
-            phone: c.phone,
-            lastDate: apt.date,
-            lastBarberName: (apt.barbers as any)?.name || 'Profissional'
-          });
-        } else {
-          const existing = clientMap.get(c.id);
-          if (apt.date > existing.lastDate) {
-            existing.lastDate = apt.date;
-            existing.lastBarberName = (apt.barbers as any)?.name || 'Profissional';
-          }
-        }
-      });
-
-      // Filter those whose last date is older than configured return window (default 20 days)
-      const inactive = Array.from(clientMap.values()).filter(c => c.lastDate < isoThreshold);
+      const { returnDays, inactive } = await loadInactiveClientsForShop(barbershopId);
       res.setHeader('X-Return-Days', String(returnDays));
       res.json(inactive);
     } catch (error) {
       console.error(error);
       res.status(500).json({ error: 'Erro ao buscar clientes inativos' });
+    }
+  });
+
+  api.get('/admin/inactive-clients/whatsapp-config', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const barbershopId = req.user.barbershopId;
+      const [{ data: shopRow }, rawConfig, queue] = await Promise.all([
+        supabase
+          .from('barbershops')
+          .select('id, name, slug, business_type')
+          .eq('id', barbershopId)
+          .maybeSingle(),
+        getRawShopConfig(barbershopId),
+        communicationService.getInactiveReengagementQueueState(barbershopId)
+      ]);
+
+      const { returnDays } = resolveReturnDays(rawConfig);
+      const config = normalizeInactiveWhatsAppConfig(rawConfig?._inactiveWhatsApp);
+      const publicBase = resolvePublicWebhookBaseUrl();
+      const bookingUrl =
+        publicBase && shopRow?.slug
+          ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(String(shopRow.slug))}`
+          : null;
+
+      const samplePreview = buildInactiveClientBookingMessage({
+        clientName: 'Mariana',
+        businessName: shopRow?.name || 'Nosso Espaço',
+        segment: shopRow?.business_type || null,
+        lastBarberName: 'Equipe',
+        lastDate: new Date(Date.now() - Math.max(1, returnDays) * 86_400_000).toISOString().slice(0, 10),
+        bookingUrl,
+        templateId: config.selectedTemplateIds[0] || INACTIVE_PREPROGRAMMED_TEMPLATES[0].id,
+        customIntroMessage: config.templateMode === 'custom' ? config.customIntroMessage : null
+      });
+
+      res.json({
+        config,
+        templates: INACTIVE_PREPROGRAMMED_TEMPLATES,
+        queue,
+        returnDays,
+        intervalMs: INACTIVE_DISPATCH_INTERVAL_MS,
+        samplePreview
+      });
+    } catch (error: any) {
+      console.error('[INACTIVE_WA_CONFIG_GET_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro ao carregar configuração de envio para inativos'));
+    }
+  });
+
+  api.put('/admin/inactive-clients/whatsapp-config', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const barbershopId = req.user.barbershopId;
+      const existingRaw = await getRawShopConfig(barbershopId);
+      const normalized = normalizeInactiveWhatsAppConfig({
+        ...(req.body || {}),
+        updatedAt: new Date().toISOString()
+      });
+
+      if (normalized.templateMode === 'custom' && !normalized.customIntroMessage.trim()) {
+        return res.status(400).json({
+          error: 'Informe o texto da mensagem personalizada ou selecione o modo de rotação pré-programada.'
+        });
+      }
+
+      const nextConfig = {
+        ...existingRaw,
+        _inactiveWhatsApp: normalized
+      };
+      await saveRawShopConfig(barbershopId, nextConfig);
+
+      const { data: shopRow } = await supabase
+        .from('barbershops')
+        .select('id, name, slug, business_type')
+        .eq('id', barbershopId)
+        .maybeSingle();
+      const { returnDays } = resolveReturnDays(nextConfig);
+      const publicBase = resolvePublicWebhookBaseUrl();
+      const bookingUrl =
+        publicBase && shopRow?.slug
+          ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(String(shopRow.slug))}`
+          : null;
+
+      const samplePreview = buildInactiveClientBookingMessage({
+        clientName: 'Mariana',
+        businessName: shopRow?.name || 'Nosso Espaço',
+        segment: shopRow?.business_type || null,
+        lastBarberName: 'Equipe',
+        lastDate: new Date(Date.now() - Math.max(1, returnDays) * 86_400_000).toISOString().slice(0, 10),
+        bookingUrl,
+        templateId: normalized.selectedTemplateIds[0] || INACTIVE_PREPROGRAMMED_TEMPLATES[0].id,
+        customIntroMessage: normalized.templateMode === 'custom' ? normalized.customIntroMessage : null
+      });
+
+      res.json({ ok: true, config: normalized, samplePreview });
+    } catch (error: any) {
+      console.error('[INACTIVE_WA_CONFIG_PUT_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro ao salvar configuração de envio para inativos'));
+    }
+  });
+
+  api.post('/admin/inactive-clients/dispatch', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const barbershopId = req.user.barbershopId;
+      const [{ data: shopRow }, { rawConfig, inactive }] = await Promise.all([
+        supabase
+          .from('barbershops')
+          .select('id, name, slug, business_type')
+          .eq('id', barbershopId)
+          .maybeSingle(),
+        loadInactiveClientsForShop(barbershopId)
+      ]);
+
+      if (!shopRow) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+
+      const requestedIds: string[] = Array.isArray(req.body?.clientIds)
+        ? req.body.clientIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : [];
+      const singleMode = requestedIds.length === 1;
+      const targets =
+        requestedIds.length > 0
+          ? inactive.filter((c) => requestedIds.includes(String(c.id)))
+          : inactive;
+
+      if (targets.length === 0) {
+        const queue = await communicationService.getInactiveReengagementQueueState(barbershopId);
+        return res.status(400).json({
+          error: 'Nenhum cliente inativo elegível selecionado para disparo.',
+          queue
+        });
+      }
+
+      const savedCfg = normalizeInactiveWhatsAppConfig(rawConfig?._inactiveWhatsApp);
+      const overrideTemplateId =
+        typeof req.body?.templateId === 'string' && req.body.templateId.trim()
+          ? req.body.templateId.trim()
+          : null;
+      const effectiveCfg = normalizeInactiveWhatsAppConfig({
+        ...savedCfg,
+        ...(overrideTemplateId
+          ? { templateMode: 'rotate', selectedTemplateIds: [overrideTemplateId] }
+          : {}),
+        ...(typeof req.body?.customIntroMessage === 'string' && req.body.customIntroMessage.trim()
+          ? { templateMode: 'custom', customIntroMessage: req.body.customIntroMessage.trim() }
+          : {})
+      });
+
+      const bypassCooldown =
+        req.body?.bypassCooldown !== undefined ? Boolean(req.body.bypassCooldown) : singleMode;
+
+      const batchResult = await communicationService.enqueueInactiveClientsReengagement({
+        organizationId: barbershopId,
+        businessName: shopRow.name || 'Estabelecimento',
+        shopSlug: shopRow.slug || null,
+        segment: shopRow.business_type || null,
+        clients: targets,
+        config: effectiveCfg,
+        actorUserId: req.user.userId,
+        actorRole: req.user.role,
+        bypassCooldown,
+        dispatchFirstImmediately: true,
+        ignoreQuietHours: false,
+        ip: req.ip
+      });
+
+      const queue = await communicationService.getInactiveReengagementQueueState(barbershopId);
+
+      if (!batchResult.ok && batchResult.reason === 'NO_CONNECTED_CHANNEL') {
+        return res.status(409).json({
+          error: 'Nenhum canal de WhatsApp conectado na Central de Comunicação.',
+          code: 'NO_CONNECTED_CHANNEL',
+          batch: batchResult,
+          queue
+        });
+      }
+
+      res.json({
+        ok: true,
+        batch: batchResult,
+        queue
+      });
+    } catch (error: any) {
+      console.error('[INACTIVE_WA_DISPATCH_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro ao iniciar envio de mensagens para clientes inativos'));
+    }
+  });
+
+  api.post('/admin/inactive-clients/process-queue', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const barbershopId = req.user.barbershopId;
+      const result = await communicationService.processNextDueInactiveDispatch({
+        organizationId: barbershopId,
+        actorUserId: req.user.userId,
+        actorRole: req.user.role,
+        ip: req.ip
+      });
+      const queue = await communicationService.getInactiveReengagementQueueState(barbershopId);
+      res.json({ ok: true, result, queue });
+    } catch (error: any) {
+      console.error('[INACTIVE_WA_PROCESS_QUEUE_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro ao processar fila de envio'));
+    }
+  });
+
+  api.post('/admin/inactive-clients/cancel-queue', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const barbershopId = req.user.barbershopId;
+      const { cancelledCount } = await communicationService.cancelPendingInactiveReengagement({
+        organizationId: barbershopId,
+        actorUserId: req.user.userId,
+        actorRole: req.user.role,
+        ip: req.ip
+      });
+      const queue = await communicationService.getInactiveReengagementQueueState(barbershopId);
+      res.json({ ok: true, cancelledCount, queue });
+    } catch (error: any) {
+      console.error('[INACTIVE_WA_CANCEL_QUEUE_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro ao cancelar fila de envio'));
     }
   });
 
@@ -10375,6 +10658,94 @@ async function startServer() {
   api.get('/cron/whatsapp-reminders', handleRemindersCron);
   api.post('/cron/whatsapp-reminders', handleRemindersCron);
 
+  const runInactiveReengagementTick = async (options: { autoEnqueue: boolean }) => {
+    const { data: shops } = await supabase
+      .from('barbershops')
+      .select('id, name, slug, business_type, is_blocked, expires_at');
+
+    let enqueuedTotal = 0;
+    let dispatchedTotal = 0;
+
+    for (const shop of shops || []) {
+      if (shop.is_blocked) continue;
+      if (shop.expires_at && new Date(shop.expires_at) < new Date()) continue;
+
+      try {
+        const rawConfig = await getRawShopConfig(shop.id);
+        const cfg = normalizeInactiveWhatsAppConfig(rawConfig?._inactiveWhatsApp);
+
+        if (options.autoEnqueue && cfg.enabled) {
+          const { inactive } = await loadInactiveClientsForShop(shop.id);
+          if (inactive.length > 0) {
+            const batch = await communicationService.enqueueInactiveClientsReengagement({
+              organizationId: shop.id,
+              businessName: shop.name || 'Estabelecimento',
+              shopSlug: shop.slug || null,
+              segment: shop.business_type || null,
+              clients: inactive,
+              config: cfg,
+              actorRole: 'automation',
+              bypassCooldown: false,
+              dispatchFirstImmediately: false
+            });
+            enqueuedTotal += batch.queuedCount;
+          }
+        }
+
+        const queueState = await communicationService.getInactiveReengagementQueueState(shop.id);
+        if (queueState.pendingCount > 0 && queueState.channelReady) {
+          const disp = await communicationService.processNextDueInactiveDispatch({
+            organizationId: shop.id,
+            actorRole: 'automation'
+          });
+          if (disp.dispatched) dispatchedTotal += 1;
+        }
+      } catch (shopErr) {
+        console.error(`[INACTIVE_REENG_TICK_SHOP_ERR:${shop.id}]`, shopErr);
+      }
+    }
+
+    return { enqueuedTotal, dispatchedTotal };
+  };
+
+  const handleInactiveClientsCron = async (req: any, res: any) => {
+    try {
+      const configuredSecret = await resolveCronSecret();
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const providedSecret = String(
+        req.query?.secret || req.headers['x-cron-secret'] || bearerToken || ''
+      ).trim();
+
+      let authorized = false;
+      if (configuredSecret && providedSecret === configuredSecret) {
+        authorized = true;
+      } else if (!configuredSecret && req.headers['x-vercel-cron']) {
+        authorized = true;
+      } else if (bearerToken) {
+        try {
+          const decoded: any = jwt.verify(bearerToken, JWT_SECRET);
+          if (decoded?.role === 'master') authorized = true;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({ error: 'Não autorizado para executar reengajamento de inativos.' });
+      }
+
+      const summary = await runInactiveReengagementTick({ autoEnqueue: true });
+      res.json({ ok: true, ...summary });
+    } catch (error: any) {
+      console.error('[CRON_INACTIVE_CLIENTS_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro na rotina de clientes inativos'));
+    }
+  };
+
+  api.get('/cron/inactive-clients', handleInactiveClientsCron);
+  api.post('/cron/inactive-clients', handleInactiveClientsCron);
+
   // --- END MASTER ADMIN ROUTES ---
 
   // Protected Seed Endpoint (Master Admin only; completely disabled in production)
@@ -10524,6 +10895,26 @@ async function startServer() {
     app.listen(PORT, '0.0.0.0', async () => {
       console.log(`Server running on http://localhost:${PORT}`);
       await ensureStartupSync();
+
+      if (process.env.NODE_ENV !== 'test') {
+        let inactiveTickBusy = false;
+        let lastAutoEnqueueAt = 0;
+        const timer = setInterval(async () => {
+          if (inactiveTickBusy) return;
+          inactiveTickBusy = true;
+          try {
+            const nowMs = Date.now();
+            const shouldAutoEnqueue = nowMs - lastAutoEnqueueAt >= 60 * 60 * 1000;
+            if (shouldAutoEnqueue) lastAutoEnqueueAt = nowMs;
+            await runInactiveReengagementTick({ autoEnqueue: shouldAutoEnqueue });
+          } catch (err) {
+            console.error('[INACTIVE_REENG_WORKER_ERR]', err);
+          } finally {
+            inactiveTickBusy = false;
+          }
+        }, 20_000);
+        timer.unref?.();
+      }
     });
   }
 }

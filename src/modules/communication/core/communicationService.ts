@@ -69,6 +69,43 @@ import {
   getStartOfLocalDayIso,
   processInboundBotReply
 } from './botEngine.js';
+import {
+  dispatchDigitalMenuOrderPhaseNotification,
+  type OrderPhaseDispatchResult
+} from './botOrderNotifications.js';
+import {
+  INACTIVE_DISPATCH_INTERVAL_MS,
+  INACTIVE_PREPROGRAMMED_TEMPLATES,
+  buildInactiveClientBookingMessage,
+  cancelPendingInactiveReengagement,
+  enqueueInactiveClientsReengagement,
+  getInactiveReengagementQueueState,
+  normalizeInactiveWhatsAppConfig,
+  processNextDueInactiveDispatch,
+  type EnqueueInactiveBatchResult,
+  type InactiveClientCandidate,
+  type InactivePreprogrammedTemplate,
+  type InactiveQueueStateSummary,
+  type InactiveWhatsAppConfig,
+  type ProcessInactiveDispatchResult
+} from './botInactiveReengagement.js';
+
+export type {
+  EnqueueInactiveBatchResult,
+  InactiveClientCandidate,
+  InactivePreprogrammedTemplate,
+  InactiveQueueStateSummary,
+  InactiveWhatsAppConfig,
+  OrderPhaseDispatchResult,
+  ProcessInactiveDispatchResult
+};
+
+export {
+  INACTIVE_DISPATCH_INTERVAL_MS,
+  INACTIVE_PREPROGRAMMED_TEMPLATES,
+  buildInactiveClientBookingMessage,
+  normalizeInactiveWhatsAppConfig
+};
 
 const HH_MM_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 const META_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -3892,5 +3929,11 @@ export const communicationService = {
       duplicateCount,
       ignoredCount
     };
-  }
+  },
+
+  dispatchDigitalMenuOrderNotification: dispatchDigitalMenuOrderPhaseNotification,
+  enqueueInactiveClientsReengagement,
+  processNextDueInactiveDispatch,
+  getInactiveReengagementQueueState,
+  cancelPendingInactiveReengagement
 };
