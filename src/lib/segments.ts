@@ -1,7 +1,7 @@
 export interface SegmentPreset {
   id: string;
   name: string;
-  category: 'beauty' | 'health' | 'creative' | 'technical';
+  category: 'beauty' | 'health' | 'creative' | 'technical' | 'food';
   icon: string;
   terms: {
     business: string;        // ex: 'Barbearia', 'Clínica', 'Studio'
@@ -728,9 +728,48 @@ export const SEGMENTS: Record<string, SegmentPreset> = {
       { name: 'Banho Terapêutico / Dermatológico', durationMinutes: 50, price: 90 },
     ],
   },
+
+  // 17. Delivery & Cardápio Digital (Restaurantes, Hamburguerias, Pizzarias, Lanchonetes, Açaí)
+  delivery: {
+    id: 'delivery',
+    name: 'Delivery & Cardápio Digital',
+    category: 'food',
+    icon: 'UtensilsCrossed',
+    terms: {
+      business: 'Delivery / Restaurante',
+      businessPlural: 'Deliveries',
+      professional: 'Entregador / Equipe',
+      professionalPlural: 'Equipe',
+      client: 'Cliente',
+      clientPlural: 'Clientes',
+      service: 'Item do Cardápio',
+      servicePlural: 'Itens do Cardápio',
+    },
+    defaultColors: {
+      primary: '#EA580C', // Laranja Brasa Delivery
+      secondary: '#120C08',
+      accent: '#FDBA74',
+    },
+    layoutTheme: {
+      badge: 'Delivery Próprio & Cardápio Digital',
+      tagline: 'Pedidos diretos sem comissão, adicionais inteligentes e status automático no WhatsApp',
+      containerClass: 'border-orange-500/35 bg-[#120b07]/95 shadow-[0_0_50px_-10px_rgba(234,88,12,0.28)] rounded-3xl',
+      fontFamily: 'font-sans',
+      accentBg: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+      backgroundAtmosphere: 'from-[#2c1406] via-[#120905] to-[#080402]',
+      glowColor: 'rgba(234, 88, 12, 0.30)',
+      palettePresets: [
+        { name: 'Laranja Brasa', hex: '#EA580C' },
+        { name: 'Vermelho Delivery', hex: '#E11D48' },
+        { name: 'Âmbar Artesanal', hex: '#F59E0B' },
+      ],
+    },
+    suggestedServices: [],
+  },
 };
 
 export const DEFAULT_SEGMENT_ID = 'barbershop';
+export const DELIVERY_SEGMENT_ID = 'delivery';
 
 // Normalization alias map for common names/inputs
 const SEGMENT_ALIASES: Record<string, string> = {
@@ -814,7 +853,25 @@ const SEGMENT_ALIASES: Record<string, string> = {
   banhotosa: 'pet_shop',
   tosa: 'pet_shop',
   veterinaria: 'pet_shop',
-  'veterinária': 'pet_shop'
+  'veterinária': 'pet_shop',
+
+  // Delivery & Gastronomia aliases
+  delivery: 'delivery',
+  restaurante: 'delivery',
+  lanchonete: 'delivery',
+  hamburgueria: 'delivery',
+  burger: 'delivery',
+  pizzaria: 'delivery',
+  acaiteria: 'delivery',
+  'açaí': 'delivery',
+  acai: 'delivery',
+  doceria: 'delivery',
+  confeitaria: 'delivery',
+  sushi: 'delivery',
+  marmitaria: 'delivery',
+  cardapio: 'delivery',
+  'cardápio': 'delivery',
+  food: 'delivery'
 };
 
 export function getSegment(segmentId?: string | null): SegmentPreset {
@@ -835,3 +892,112 @@ export function getSegment(segmentId?: string | null): SegmentPreset {
 
   return SEGMENTS[DEFAULT_SEGMENT_ID];
 }
+
+export function isDeliverySegment(segmentId?: string | null): boolean {
+  if (!segmentId) return false;
+  return getSegment(segmentId).id === DELIVERY_SEGMENT_ID;
+}
+
+export interface DeliverySegmentAccessCheckInput {
+  role?: string | null;
+  isMaster?: boolean;
+  currentSegment?: string | null;
+  targetSegment?: string | null;
+}
+
+export interface DeliverySegmentAccessCheckResult {
+  allowed: boolean;
+  isMasterUser: boolean;
+  currentIsDelivery: boolean;
+  targetIsDelivery: boolean;
+  normalizedCurrent: string;
+  normalizedTarget: string;
+  reason?: string;
+}
+
+export function canAssignDeliverySegment(
+  input: DeliverySegmentAccessCheckInput
+): DeliverySegmentAccessCheckResult {
+  const isMasterUser = input.isMaster !== undefined ? Boolean(input.isMaster) : input.role === 'master';
+  const normalizedCurrent = getSegment(input.currentSegment).id;
+  const currentIsDelivery = normalizedCurrent === DELIVERY_SEGMENT_ID;
+
+  const hasTarget =
+    input.targetSegment !== undefined &&
+    input.targetSegment !== null &&
+    String(input.targetSegment).trim() !== '';
+
+  if (!hasTarget) {
+    return {
+      allowed: true,
+      isMasterUser,
+      currentIsDelivery,
+      targetIsDelivery: currentIsDelivery,
+      normalizedCurrent,
+      normalizedTarget: normalizedCurrent
+    };
+  }
+
+  const normalizedTarget = getSegment(input.targetSegment).id;
+  const targetIsDelivery = normalizedTarget === DELIVERY_SEGMENT_ID;
+
+  if (isMasterUser) {
+    return {
+      allowed: true,
+      isMasterUser,
+      currentIsDelivery,
+      targetIsDelivery,
+      normalizedCurrent,
+      normalizedTarget
+    };
+  }
+
+  if (!currentIsDelivery && targetIsDelivery) {
+    return {
+      allowed: false,
+      isMasterUser,
+      currentIsDelivery,
+      targetIsDelivery,
+      normalizedCurrent,
+      normalizedTarget,
+      reason:
+        'O perfil Delivery é exclusivo e bloqueado para outros nichos. Solicite a alteração pelo Painel Master ou crie uma conta específica de Delivery.'
+    };
+  }
+
+  if (currentIsDelivery && !targetIsDelivery) {
+    return {
+      allowed: false,
+      isMasterUser,
+      currentIsDelivery,
+      targetIsDelivery,
+      normalizedCurrent,
+      normalizedTarget,
+      reason:
+        'Perfis criados como Delivery não podem alterar o nicho por aqui. Solicite a alteração pelo Painel Master.'
+    };
+  }
+
+  return {
+    allowed: true,
+    isMasterUser,
+    currentIsDelivery,
+    targetIsDelivery,
+    normalizedCurrent,
+    normalizedTarget
+  };
+}
+
+export function getSelectableSegmentsForUser(options?: {
+  isMaster?: boolean;
+  currentSegment?: string | null;
+}): SegmentPreset[] {
+  if (options?.isMaster) {
+    return Object.values(SEGMENTS);
+  }
+  if (isDeliverySegment(options?.currentSegment)) {
+    return [SEGMENTS[DELIVERY_SEGMENT_ID]];
+  }
+  return Object.values(SEGMENTS).filter((seg) => !isDeliverySegment(seg.id));
+}
+

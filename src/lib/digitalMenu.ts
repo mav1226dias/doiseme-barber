@@ -9,6 +9,7 @@ import {
   toBrazilHour,
   type ShopStoreContext
 } from './virtualStore.js';
+import { isDeliverySegment } from './segments.js';
 
 export type DigitalMenuPaymentMethod =
   | 'pix'
@@ -1725,11 +1726,13 @@ export function parseDigitalMenuEnabledShops(raw: string | null | undefined): st
 export function canAccessDigitalMenuPanel(input: {
   role?: string | null;
   barbershopId?: string | null;
+  segment?: string | null;
   enabledForAll?: boolean;
   enabledShopIds?: string[] | null;
 }): boolean {
   if (input.role === 'master') return true;
   if (input.role !== 'admin') return false;
+  if (isDeliverySegment(input.segment)) return true;
   if (input.enabledForAll) return true;
   if (!input.barbershopId || !Array.isArray(input.enabledShopIds)) return false;
   return input.enabledShopIds.includes(String(input.barbershopId));

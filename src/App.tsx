@@ -10,6 +10,7 @@ import { Toaster } from 'sonner';
 import PublicLayout from './layouts/PublicLayout';
 import AdminLayout from './layouts/AdminLayout';
 import Landing from './pages/public/Landing';
+import DeliveryLanding from './pages/public/DeliveryLanding';
 import Booking from './pages/public/Booking';
 import Storefront from './pages/public/Storefront';
 import DigitalMenu from './pages/public/DigitalMenu';
@@ -19,6 +20,7 @@ import AffiliatePortal from './pages/public/AffiliatePortal';
 import AffiliateSalesPage from './pages/public/AffiliateSalesPage';
 import KiwifySalesPage from './pages/public/KiwifySalesPage';
 import Login from './pages/admin/Login';
+import DeliveryLogin from './pages/admin/DeliveryLogin';
 import Register from './pages/admin/Register';
 import ForgotPassword from './pages/admin/ForgotPassword';
 import ResetPassword from './pages/admin/ResetPassword';
@@ -49,7 +51,8 @@ import MenuItems from './pages/admin/MenuItems';
 import CommunicationHub from './pages/admin/CommunicationHub';
 import ErrorBoundary from './components/ErrorBoundary';
 import { BusinessConfigProvider } from './context/BusinessConfigContext';
-import { getSessionAuth, getHomePathForRole } from './lib/auth';
+import { getSessionAuth, getHomePathForRole, readStoredUserSegment } from './lib/auth';
+import { isDeliverySegment } from './lib/segments';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const session = getSessionAuth();
@@ -89,6 +92,20 @@ function AdminCatchAllRedirect() {
   return <Navigate to={getHomePathForRole(session.role)} replace />;
 }
 
+function AdminIndexRoute() {
+  const session = getSessionAuth();
+  if (!session.isAuthenticated) {
+    return <Navigate to="/admin/login" replace />;
+  }
+  if (session.role === 'barber') {
+    return <Navigate to="/admin/agenda" replace />;
+  }
+  if (session.role === 'admin' && isDeliverySegment(readStoredUserSegment())) {
+    return <Navigate to="/admin/cardapio/dashboard" replace />;
+  }
+  return <Dashboard />;
+}
+
 export default function App() {
   return (
     <ThemeProvider attribute="class" defaultTheme="light">
@@ -99,12 +116,15 @@ export default function App() {
             <Routes>
             {/* Public Routes */}
             <Route path="/" element={<Landing />} />
+            <Route path="/delivery" element={<DeliveryLanding />} />
+            <Route path="/delivery/vendas" element={<DeliveryLanding />} />
             <Route path="/termos" element={<Terms />} />
             <Route path="/privacidade" element={<Privacy />} />
             <Route path="/afiliado" element={<AffiliatePortal />} />
             <Route path="/parceiros" element={<AffiliatePortal />} />
             <Route path="/r/:code" element={<AffiliateSalesPage />} />
             <Route path="/vendas" element={<KiwifySalesPage defaultChannel="kiwify" />} />
+            <Route path="/vendas/delivery" element={<DeliveryLanding />} />
             <Route path="/vendas/:platform" element={<KiwifySalesPage />} />
             <Route path="/kiwify" element={<KiwifySalesPage defaultChannel="kiwify" />} />
             <Route path="/eduzz" element={<KiwifySalesPage defaultChannel="eduzz" />} />
@@ -118,13 +138,15 @@ export default function App() {
             {/* Auth & Onboarding Routes */}
             <Route path="/cadastro" element={<Register />} />
             <Route path="/admin/cadastro" element={<Register />} />
+            <Route path="/delivery/cadastro" element={<Register defaultSegment="delivery" />} />
+            <Route path="/delivery/login" element={<DeliveryLogin />} />
             <Route path="/admin/recuperar-senha" element={<ForgotPassword />} />
             <Route path="/admin/redefinir-senha" element={<ResetPassword />} />
 
             {/* Admin Routes */}
             <Route path="/admin/login" element={<Login />} />
             <Route path="/admin" element={<RequireAuth><AdminLayout /></RequireAuth>}>
-              <Route index element={<RequireOwnerOrMaster><Dashboard /></RequireOwnerOrMaster>} />
+              <Route index element={<AdminIndexRoute />} />
               <Route path="onboarding" element={<RequireOwnerOrMaster><Onboarding /></RequireOwnerOrMaster>} />
               <Route path="agenda" element={<Agenda />} />
               <Route path="barbers" element={<RequireOwnerOrMaster><Barbers /></RequireOwnerOrMaster>} />

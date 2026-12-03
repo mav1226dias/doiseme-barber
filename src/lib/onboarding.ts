@@ -1,4 +1,4 @@
-import { getSegment, SEGMENTS, SegmentPreset } from './segments.js';
+import { getSegment, isDeliverySegment, SEGMENTS, SegmentPreset } from './segments.js';
 
 export const DEFAULT_RETURN_DAYS = 20;
 export const MIN_RETURN_DAYS = 1;
@@ -318,10 +318,20 @@ export function computeOnboardingSnapshot(input: OnboardingSnapshotInput): Onboa
   const stored = normalizeStoredOnboardingState(rawConfig._onboarding);
   const { returnDays, isCustom: isReturnDaysCustom } = resolveReturnDays(rawConfig);
 
+  const isDelivery = isDeliverySegment(preset.id);
+  const menuItemsCount = Array.isArray(rawConfig?._digitalMenu?.items)
+    ? rawConfig._digitalMenu.items.filter((i: any) => i && i.active !== false).length
+    : 0;
+  const hasMenuLayoutConfigured = Boolean(rawConfig?._digitalMenu?.layout?.enabled);
+
   const hasValidSlug = Boolean(shop.slug && String(shop.slug).trim().length >= 3);
-  const hasServices = Number(input.activeServicesCount || 0) > 0;
-  const hasProfessionals = Number(input.activeProfessionalsCount || 0) > 0;
-  const hasScheduleConfirmed = Boolean(rawConfig._scheduleConfirmed);
+  const hasServices = isDelivery
+    ? menuItemsCount > 0 || Number(input.activeServicesCount || 0) > 0
+    : Number(input.activeServicesCount || 0) > 0;
+  const hasProfessionals = isDelivery ? true : Number(input.activeProfessionalsCount || 0) > 0;
+  const hasScheduleConfirmed = isDelivery
+    ? Boolean(rawConfig._scheduleConfirmed || hasMenuLayoutConfigured)
+    : Boolean(rawConfig._scheduleConfirmed);
   const hasOpenHours = hasAnyOpenDay(rawConfig);
   const hasExistingEstablishedSetup = hasServices && hasProfessionals && hasScheduleConfirmed;
 
@@ -337,7 +347,9 @@ export function computeOnboardingSnapshot(input: OnboardingSnapshotInput): Onboa
   const servicesDetected = hasServices && !stored.completedSteps.includes('services');
 
   const professionalsCompleted = hasProfessionals;
-  const professionalsDetected = hasProfessionals && !stored.completedSteps.includes('professionals');
+  const professionalsDetected = isDelivery
+    ? false
+    : hasProfessionals && !stored.completedSteps.includes('professionals');
 
   const hoursCompleted = hasScheduleConfirmed && hasOpenHours;
   const hoursDetected = hoursCompleted && !stored.completedSteps.includes('hours');
@@ -347,7 +359,8 @@ export function computeOnboardingSnapshot(input: OnboardingSnapshotInput): Onboa
     Boolean(
       rawConfig._shareConfirmed ||
       stored.publicLinkReviewed ||
-      stored.completedSteps.includes('public_link')
+      stored.completedSteps.includes('public_link') ||
+      (isDelivery && hasMenuLayoutConfigured)
     );
   const publicLinkDetected = Boolean(
     hasValidSlug &&
@@ -413,54 +426,60 @@ export function computeOnboardingSnapshot(input: OnboardingSnapshotInput): Onboa
       reviewCta: 'Alterar nicho'
     }),
     buildStep('services', 2, {
-      title: `Cadastrar ou revisar ${servicePluralLower}`,
-      shortTitle: terms.servicePlural,
-      description: hasServices
-        ? `${input.activeServicesCount} ${input.activeServicesCount === 1 ? terms.service.toLowerCase() : servicePluralLower} ativos disponíveis para agendamento.`
-        : `Adicione ao menos um ${terms.service.toLowerCase()} com duração e valor para liberar o agendamento público.`,
+      title: isDelivery ? 'Montar itens do cardápio digital' : `Cadastrar ou revisar ${servicePluralLower}`,
+      shortTitle: isDelivery ? 'Cardápio' : terms.servicePlural,
+      description: isDelivery
+        ? `${menuItemsCount} ${menuItemsCount === 1 ? 'item cadastrado' : 'itens cadastrados'} no seu cardápio virtual com adicionais e preço.`
+        : hasServices
+          ? `${input.activeServicesCount} ${input.activeServicesCount === 1 ? terms.service.toLowerCase() : servicePluralLower} ativos disponíveis para agendamento.`
+          : `Adicione ao menos um ${terms.service.toLowerCase()} com duração e valor para liberar o agendamento público.`,
       optional: false,
       completed: servicesCompleted,
       detectedFromExistingData: servicesDetected,
-      path: '/admin/services',
-      cta: `Cadastrar ${servicePluralLower}`,
-      reviewCta: `Revisar ${servicePluralLower}`
+      path: isDelivery ? '/admin/cardapio/itens' : '/admin/services',
+      cta: isDelivery ? 'Configurar cardápio' : `Cadastrar ${servicePluralLower}`,
+      reviewCta: isDelivery ? 'Editar cardápio' : `Revisar ${servicePluralLower}`
     }),
     buildStep('professionals', 3, {
-      title: `Configurar ${professionalPluralLower}`,
-      shortTitle: terms.professionalPlural,
-      description: hasProfessionals
-        ? `${input.activeProfessionalsCount} ${input.activeProfessionalsCount === 1 ? terms.professional.toLowerCase() : professionalPluralLower} ativos na agenda.`
-        : `Cadastre quem realiza os atendimentos (você ou sua equipe) ou pule se quiser configurar depois.`,
+      title: isDelivery ? 'Taxas de entrega e pagamentos' : `Configurar ${professionalPluralLower}`,
+      shortTitle: isDelivery ? 'Entrega & PIX' : terms.professionalPlural,
+      description: isDelivery
+        ? 'Defina taxa de entrega, entrega grátis acima de um valor, retirada no balcão e chave PIX.'
+        : hasProfessionals
+          ? `${input.activeProfessionalsCount} ${input.activeProfessionalsCount === 1 ? terms.professional.toLowerCase() : professionalPluralLower} ativos na agenda.`
+          : `Cadastre quem realiza os atendimentos (você ou sua equipe) ou pule se quiser configurar depois.`,
       optional: true,
       completed: professionalsCompleted,
       detectedFromExistingData: professionalsDetected,
-      path: '/admin/barbers',
-      cta: `Configurar ${professionalPluralLower}`,
-      reviewCta: `Revisar ${professionalPluralLower}`
+      path: isDelivery ? '/admin/cardapio/layout' : '/admin/barbers',
+      cta: isDelivery ? 'Configurar entrega' : `Configurar ${professionalPluralLower}`,
+      reviewCta: isDelivery ? 'Ajustar entrega' : `Revisar ${professionalPluralLower}`
     }),
     buildStep('hours', 4, {
-      title: 'Definir horários de atendimento',
+      title: isDelivery ? 'Horário de funcionamento da cozinha' : 'Definir horários de atendimento',
       shortTitle: 'Horários',
       description: hoursCompleted
-        ? 'Horários de abertura, fechamento e intervalos confirmados na agenda.'
-        : 'Revise os dias abertos e horários de funcionamento usados para gerar horários disponíveis.',
+        ? 'Horários de abertura e fechamento confirmados.'
+        : 'Revise os dias abertos e horários de funcionamento do estabelecimento.',
       optional: false,
       completed: hoursCompleted,
       detectedFromExistingData: hoursDetected,
-      path: '/admin/settings',
+      path: isDelivery ? '/admin/cardapio/layout' : '/admin/settings',
       cta: 'Definir horários',
       reviewCta: 'Ajustar horários'
     }),
     buildStep('public_link', 5, {
-      title: 'Conferir link público de agendamento',
+      title: isDelivery ? 'Conferir link do Cardápio Digital' : 'Conferir link público de agendamento',
       shortTitle: 'Link público',
       description: hasValidSlug
-        ? `Confira e compartilhe /b/${shop.slug} para receber o primeiro agendamento de ${clientPluralLower}.`
-        : 'Defina o endereço público do seu estabelecimento para receber agendamentos online.',
+        ? isDelivery
+          ? `Compartilhe /b/${shop.slug}/cardapio para receber pedidos sem comissão direto no painel e WhatsApp.`
+          : `Confira e compartilhe /b/${shop.slug} para receber o primeiro agendamento de ${clientPluralLower}.`
+        : 'Defina o endereço público do seu estabelecimento.',
       optional: false,
       completed: publicLinkCompleted,
       detectedFromExistingData: publicLinkDetected,
-      path: '/admin/profile',
+      path: isDelivery ? '/admin/cardapio/layout' : '/admin/profile',
       cta: 'Conferir link',
       reviewCta: 'Ver link público'
     }),

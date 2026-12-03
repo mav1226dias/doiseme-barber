@@ -1,4 +1,4 @@
-export function saveRememberedEmail(scope: 'admin' | 'affiliate', email: string): void {
+export function saveRememberedEmail(scope: 'admin' | 'affiliate' | 'delivery', email: string): void {
   try {
     const clean = String(email || '').trim().toLowerCase();
     if (!clean) return;
@@ -8,7 +8,7 @@ export function saveRememberedEmail(scope: 'admin' | 'affiliate', email: string)
   }
 }
 
-export function getRememberedEmail(scope: 'admin' | 'affiliate'): string {
+export function getRememberedEmail(scope: 'admin' | 'affiliate' | 'delivery'): string {
   try {
     return localStorage.getItem(`doiseme_remembered_email_${scope}`) || '';
   } catch {
@@ -16,7 +16,7 @@ export function getRememberedEmail(scope: 'admin' | 'affiliate'): string {
   }
 }
 
-export function clearRememberedEmail(scope: 'admin' | 'affiliate'): void {
+export function clearRememberedEmail(scope: 'admin' | 'affiliate' | 'delivery'): void {
   try {
     localStorage.removeItem(`doiseme_remembered_email_${scope}`);
   } catch {

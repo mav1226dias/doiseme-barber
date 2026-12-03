@@ -13,10 +13,12 @@ import {
   Handshake,
   Calendar,
   Sparkles,
-  Check
+  Check,
+  UtensilsCrossed,
+  ShoppingBag
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { SEGMENTS, getSegment } from '../../lib/segments';
+import { SEGMENTS, getSegment, isDeliverySegment } from '../../lib/segments';
 import { SegmentIcon } from '../../components/SegmentIcon';
 import { captureReferralFromSearch, clearStoredReferralCode, getReferralFromUrlSearch, trackAffiliateClick } from '../../lib/referral';
 import { saveRememberedEmail, storeBrowserPasswordCredential } from '../../lib/browserCredentials';
@@ -34,18 +36,32 @@ function toSlug(text: string): string {
     .replace(/-+$/, '');
 }
 
-export default function Register() {
+interface RegisterProps {
+  defaultSegment?: string;
+}
+
+export default function Register({ defaultSegment }: RegisterProps) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const isDeliveryRegistration = Boolean(defaultSegment && isDeliverySegment(defaultSegment));
   const nichoParam = searchParams.get('nicho');
+  const resolvedInitialSegment = isDeliveryRegistration
+    ? 'delivery'
+    : nichoParam && SEGMENTS[nichoParam] && !isDeliverySegment(nichoParam)
+    ? nichoParam
+    : defaultSegment && SEGMENTS[defaultSegment] && !isDeliverySegment(defaultSegment)
+    ? defaultSegment
+    : 'barbershop';
+
+  const selectableRegisterSegments = isDeliveryRegistration
+    ? [getSegment('delivery')]
+    : Object.values(SEGMENTS).filter((seg) => !isDeliverySegment(seg.id));
 
   const [businessName, setBusinessName] = useState('');
   const [ownerName, setOwnerName] = useState('');
   const [slug, setSlug] = useState('');
   const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
-  const [segment, setSegment] = useState(
-    nichoParam && SEGMENTS[nichoParam] ? nichoParam : 'barbershop'
-  );
+  const [segment, setSegment] = useState(resolvedInitialSegment);
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
@@ -69,6 +85,7 @@ export default function Register() {
   const [partnerInfo, setPartnerInfo] = useState<{ firstName: string; code: string } | null>(null);
 
   const selectedPreset = getSegment(segment);
+  const isDelivery = isDeliverySegment(segment);
 
   useEffect(() => {
     const explicitUrlRef = getReferralFromUrlSearch(window.location.search);
@@ -197,8 +214,12 @@ export default function Register() {
           localStorage.setItem('user', JSON.stringify(data.user));
         }
         window.dispatchEvent(new Event('storage'));
-        toast.success(`Bem-vindo ao DoisemePRO! Seus ${data.trialDays || 7} dias grátis começaram.`);
-        navigate('/admin/onboarding');
+        toast.success(
+          isDelivery
+            ? `Bem-vindo ao Doiseme Delivery! Seu Cardápio Digital já está ativo por ${data.trialDays || 7} dias grátis.`
+            : `Bem-vindo ao DoisemePRO! Seus ${data.trialDays || 7} dias grátis começaram.`
+        );
+        navigate(data.defaultHomePath || (isDelivery ? '/admin/cardapio/dashboard' : '/admin/onboarding'));
       } catch {
         setError("Seu navegador bloqueou o armazenamento da sessão. Use o botão 'Abrir em Nova Aba' para acessar o painel.");
       }
@@ -216,56 +237,91 @@ export default function Register() {
         <div className="lg:col-span-5 flex flex-col justify-between bg-[#121212] border border-white/10 rounded-3xl p-8">
           <div className="space-y-6">
             <div className="flex items-center justify-between gap-3">
-              <Link to="/" className="flex items-center gap-2.5">
-                <Scissors className="w-7 h-7 text-[#D4AF37]" />
+              <Link to={isDelivery ? '/delivery' : '/'} className="flex items-center gap-2.5">
+                {isDelivery ? (
+                  <UtensilsCrossed className="w-7 h-7 text-orange-500" />
+                ) : (
+                  <Scissors className="w-7 h-7 text-[#D4AF37]" />
+                )}
                 <span className="text-xl font-bold font-serif tracking-wide text-white whitespace-nowrap">
-                  DOISEME<span className="text-[#D4AF37] font-sans font-extrabold text-xs px-1.5 py-0.5 rounded bg-[#D4AF37]/15 ml-1">PRO</span>
+                  DOISEME
+                  <span
+                    className={`font-sans font-extrabold text-sm px-1.5 py-0.5 rounded ml-1 ${
+                      isDelivery
+                        ? 'text-orange-400 bg-orange-500/15'
+                        : 'text-[#D4AF37] text-xs bg-[#D4AF37]/15'
+                    }`}
+                  >
+                    {isDelivery ? 'DELIVERY' : 'PRO'}
+                  </span>
                 </span>
               </Link>
               <Link
-                to="/"
+                to={isDelivery ? '/delivery' : '/'}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-white/10 bg-white/[0.03] text-xs font-medium text-zinc-300 hover:text-white hover:border-white/25 transition-colors whitespace-nowrap"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
-                Voltar para Home
+                {isDelivery ? 'Voltar para Delivery' : 'Voltar para Home'}
               </Link>
             </div>
 
             <div className="space-y-3">
-              <p className="text-xs font-semibold uppercase tracking-widest text-[#D4AF37]">
+              <p className={`text-xs font-semibold uppercase tracking-widest ${isDelivery ? 'text-orange-400' : 'text-[#D4AF37]'}`}>
                 Teste grátis por 7 dias
               </p>
               <h1 className="text-3xl font-bold tracking-tight text-white text-balance leading-tight">
-                Coloque sua agenda online no ar em menos de dois minutos.
+                {isDelivery
+                  ? 'Coloque seu Cardápio Digital no ar e venda sem comissão.'
+                  : 'Coloque sua agenda online no ar em menos de dois minutos.'}
               </h1>
               <p className="text-sm text-zinc-400 leading-relaxed">
-                Cadastro completo com link exclusivo de agendamento, controle financeiro, comissões e gestão adaptada ao seu nicho.
+                {isDelivery
+                  ? 'Cadastro completo com cardápio próprio, adicionais e variações, taxa de entrega, WhatsApp automático por status e painel de pedidos.'
+                  : 'Cadastro completo com link exclusivo de agendamento, controle financeiro, comissões e gestão adaptada ao seu nicho.'}
               </p>
             </div>
 
             <div className="pt-4 border-t border-white/10 space-y-4">
               <div className="flex items-start gap-3">
-                <Calendar className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                {isDelivery ? (
+                  <ShoppingBag className="w-5 h-5 text-orange-400 shrink-0 mt-0.5" />
+                ) : (
+                  <Calendar className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                )}
                 <div>
-                  <p className="text-sm font-semibold text-white">Agenda e página pública pronta</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">Seus {selectedPreset.terms.clientPlural.toLowerCase()} agendam direto pelo seu link sem baixar aplicativo.</p>
-                </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <Sparkles className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-semibold text-white">Adaptado para {selectedPreset.name}</p>
+                  <p className="text-sm font-semibold text-white">
+                    {isDelivery ? 'Cardápio Digital sem taxas por pedido' : 'Agenda e página pública pronta'}
+                  </p>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Terminologia configurada para {selectedPreset.terms.professionalPlural.toLowerCase()} e {selectedPreset.terms.servicePlural.toLowerCase()}.
+                    {isDelivery
+                      ? 'Seus clientes fazem pedidos com PIX, Cartão ou Dinheiro direto pelo navegador, sem precisar baixar aplicativo.'
+                      : `Seus ${selectedPreset.terms.clientPlural.toLowerCase()} agendam direto pelo seu link sem baixar aplicativo.`}
                   </p>
                 </div>
               </div>
               <div className="flex items-start gap-3">
-                <Globe className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                <Sparkles className={`w-5 h-5 shrink-0 mt-0.5 ${isDelivery ? 'text-orange-400' : 'text-[#D4AF37]'}`} />
+                <div>
+                  <p className="text-sm font-semibold text-white">
+                    {isDelivery ? 'Atualizações automáticas no WhatsApp' : `Adaptado para ${selectedPreset.name}`}
+                  </p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    {isDelivery
+                      ? 'Avise seus clientes automaticamente quando o pedido for confirmado, entrar em preparo e sair para entrega.'
+                      : `Terminologia configurada para ${selectedPreset.terms.professionalPlural.toLowerCase()} e ${selectedPreset.terms.servicePlural.toLowerCase()}.`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-start gap-3">
+                <Globe className={`w-5 h-5 shrink-0 mt-0.5 ${isDelivery ? 'text-orange-400' : 'text-[#D4AF37]'}`} />
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-white">Seu endereço de agendamento</p>
-                  <p className="text-xs font-mono text-[#D4AF37] truncate mt-0.5">
-                    /b/{toSlug(slug) || 'seu-espaco'}
+                  <p className="text-sm font-semibold text-white">
+                    {isDelivery ? 'Seu link exclusivo do Cardápio' : 'Seu endereço de agendamento'}
+                  </p>
+                  <p className={`text-xs font-mono truncate mt-0.5 ${isDelivery ? 'text-orange-400' : 'text-[#D4AF37]'}`}>
+                    {isDelivery
+                      ? `/b/${toSlug(slug) || 'seu-delivery'}/cardapio`
+                      : `/b/${toSlug(slug) || 'seu-espaco'}`}
                   </p>
                 </div>
               </div>
@@ -290,12 +346,16 @@ export default function Register() {
         <div className="lg:col-span-7 bg-[#141414] border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-6">
             <div>
-              <h2 className="text-2xl font-bold text-white">Criar conta do estabelecimento</h2>
+              <h2 className="text-2xl font-bold text-white">
+                {isDelivery ? 'Criar conta do seu Delivery' : 'Criar conta do estabelecimento'}
+              </h2>
               <p className="text-xs text-zinc-400 mt-1">Sem cartão de crédito necessário durante o período de teste.</p>
             </div>
             <Link
-              to="/admin/login"
-              className="text-xs font-semibold text-[#D4AF37] hover:underline whitespace-nowrap shrink-0"
+              to={isDelivery ? '/delivery/login' : '/admin/login'}
+              className={`text-xs font-semibold hover:underline whitespace-nowrap shrink-0 ${
+                isDelivery ? 'text-orange-400' : 'text-[#D4AF37]'
+              }`}
             >
               Já tenho conta → Entrar
             </Link>
@@ -352,10 +412,11 @@ export default function Register() {
                 </label>
                 <select
                   value={segment}
+                  disabled={isDeliveryRegistration}
                   onChange={(e) => setSegment(e.target.value)}
-                  className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white focus:border-[#D4AF37] outline-none transition-colors"
+                  className="w-full bg-black/50 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white focus:border-[#D4AF37] outline-none transition-colors disabled:opacity-80 disabled:cursor-not-allowed"
                 >
-                  {Object.values(SEGMENTS).map((seg) => (
+                  {selectableRegisterSegments.map((seg) => (
                     <option key={seg.id} value={seg.id} className="bg-[#141414] text-white">
                       {seg.name}
                     </option>
@@ -515,35 +576,41 @@ export default function Register() {
                   onClick={() => setSeedStarterServices(!seedStarterServices)}
                   className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors shrink-0 ${
                     seedStarterServices
-                      ? 'bg-[#D4AF37] border-[#D4AF37] text-black'
+                      ? isDelivery
+                        ? 'bg-orange-500 border-orange-500 text-white'
+                        : 'bg-[#D4AF37] border-[#D4AF37] text-black'
                       : 'border-white/20 bg-black/40 text-transparent'
                   }`}
                 >
                   <Check className="w-3.5 h-3.5" />
                 </button>
                 <span className="text-xs text-zinc-300">
-                  Criar {selectedPreset.terms.servicePlural.toLowerCase()} iniciais sugeridos para {selectedPreset.name}
+                  {isDelivery
+                    ? 'Carregar cardápio inicial de exemplo (com categorias, itens, fotos e adicionais prontos para editar)'
+                    : `Criar ${selectedPreset.terms.servicePlural.toLowerCase()} iniciais sugeridos para ${selectedPreset.name}`}
                 </span>
               </label>
 
-              <label className="flex items-center gap-3 cursor-pointer select-none">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={createOwnerAsProfessional}
-                  onClick={() => setCreateOwnerAsProfessional(!createOwnerAsProfessional)}
-                  className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors shrink-0 ${
-                    createOwnerAsProfessional
-                      ? 'bg-[#D4AF37] border-[#D4AF37] text-black'
-                      : 'border-white/20 bg-black/40 text-transparent'
-                  }`}
-                >
-                  <Check className="w-3.5 h-3.5" />
-                </button>
-                <span className="text-xs text-zinc-300">
-                  Me cadastrar como primeiro {selectedPreset.terms.professional.toLowerCase()} ativo na agenda
-                </span>
-              </label>
+              {!isDelivery && (
+                <label className="flex items-center gap-3 cursor-pointer select-none">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={createOwnerAsProfessional}
+                    onClick={() => setCreateOwnerAsProfessional(!createOwnerAsProfessional)}
+                    className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors shrink-0 ${
+                      createOwnerAsProfessional
+                        ? 'bg-[#D4AF37] border-[#D4AF37] text-black'
+                        : 'border-white/20 bg-black/40 text-transparent'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="text-xs text-zinc-300">
+                    Me cadastrar como primeiro {selectedPreset.terms.professional.toLowerCase()} ativo na agenda
+                  </span>
+                </label>
+              )}
               <label className="flex items-start gap-3 cursor-pointer select-none pt-1">
                 <button
                   type="button"
@@ -587,16 +654,20 @@ export default function Register() {
             <button
               type="submit"
               disabled={isLoading || slugStatus.checking || slugStatus.available === false || !acceptedTerms}
-              className="w-full bg-[#D4AF37] text-black font-bold py-3 px-6 rounded-xl mt-2 hover:bg-[#e3be46] transition-colors disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap"
+              className={`w-full font-bold py-3 px-6 rounded-xl mt-2 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap ${
+                isDelivery
+                  ? 'bg-orange-500 text-white hover:bg-orange-600'
+                  : 'bg-[#D4AF37] text-black hover:bg-[#e3be46]'
+              }`}
             >
               {isLoading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Criando seu painel...
+                  {isDelivery ? 'Preparando seu Cardápio...' : 'Criando seu painel...'}
                 </>
               ) : (
                 <>
-                  Criar Minha Conta Grátis
+                  {isDelivery ? 'Criar Meu Cardápio Grátis' : 'Criar Minha Conta Grátis'}
                   <ArrowRight className="w-4 h-4" />
                 </>
               )}

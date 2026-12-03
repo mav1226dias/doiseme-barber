@@ -515,6 +515,9 @@ export default function Landing() {
             <Link to="/cadastro" className="hover:text-white transition-colors">
               Criar conta
             </Link>
+            <Link to="/delivery" className="text-[#FB923C] hover:text-orange-300 font-medium transition-colors">
+              Delivery &amp; Cardápio
+            </Link>
             <Link to="/afiliado" className="hover:text-white transition-colors">
               Parceiros &amp; Afiliados
             </Link>

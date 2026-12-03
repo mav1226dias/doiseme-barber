@@ -26,7 +26,11 @@ import {
   Brush,
   Gauge,
   Axe,
-  HelpCircle
+  HelpCircle,
+  UtensilsCrossed,
+  Bike,
+  ShoppingBag,
+  Dog
 } from 'lucide-react';
 
 interface SegmentIconProps {
@@ -82,6 +86,15 @@ export function SegmentIcon({ iconName, className = 'w-5 h-5', style }: SegmentI
       return <Wand2 className={className} style={style} />;
     case 'flame':
       return <Flame className={className} style={style} />;
+    case 'utensilscrossed':
+    case 'delivery':
+      return <UtensilsCrossed className={className} style={style} />;
+    case 'bike':
+      return <Bike className={className} style={style} />;
+    case 'shoppingbag':
+      return <ShoppingBag className={className} style={style} />;
+    case 'dog':
+      return <Dog className={className} style={style} />;
     default:
       return <Sparkles className={className} style={style} />;
   }

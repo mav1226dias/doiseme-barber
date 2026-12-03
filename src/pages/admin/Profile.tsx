@@ -7,7 +7,13 @@ import {
 import { supabase } from '../../db/supabase';
 import { toast } from 'sonner';
 import { motion } from 'motion/react';
-import { SEGMENTS, getSegment } from '../../lib/segments';
+import {
+  SEGMENTS,
+  getSegment,
+  getSelectableSegmentsForUser,
+  isDeliverySegment
+} from '../../lib/segments';
+import { getSessionAuth } from '../../lib/auth';
 import { SegmentIcon } from '../../components/SegmentIcon';
 import QRCodeCard from '../../components/QRCodeCard';
 
@@ -278,7 +284,19 @@ export default function Profile() {
     }
   };
 
-  const bookingUrl = `${window.location.origin}/b/${slug}`;
+  const session = getSessionAuth();
+  const isMasterUser = session.role === 'master';
+  const shopOriginalIsDelivery = isDeliverySegment(shop?.segment);
+  const isSegmentLockedForDelivery = shopOriginalIsDelivery && !isMasterUser;
+  const selectableSegments = getSelectableSegmentsForUser({
+    isMaster: isMasterUser,
+    currentSegment: shop?.segment || segment
+  });
+
+  const isDelivery = isDeliverySegment(segment);
+  const bookingUrl = isDelivery
+    ? `${window.location.origin}/b/${slug}/cardapio`
+    : `${window.location.origin}/b/${slug}`;
 
   const copyToClipboard = () => {
     navigator.clipboard.writeText(bookingUrl);
@@ -310,13 +328,13 @@ export default function Profile() {
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <a 
-            href={`/b/${slug || shop?.id}`} 
+            href={isDelivery ? `/b/${slug || shop?.id}/cardapio` : `/b/${slug || shop?.id}`} 
             target="_blank" 
             rel="noopener noreferrer"
             className="flex items-center gap-2 bg-gray-200 dark:bg-zinc-800 text-gray-900 dark:text-white px-6 py-3 rounded-xl font-bold hover:bg-gray-300 dark:hover:bg-zinc-700 transition-all shadow-sm active:scale-95"
           >
             <ExternalLink className="w-5 h-5" />
-            VER SITE PÚBLICO
+            {isDelivery ? 'VER CARDÁPIO DIGITAL' : 'VER SITE PÚBLICO'}
           </a>
           <button 
             onClick={handleSave}
@@ -636,6 +654,7 @@ export default function Profile() {
                 </label>
                 <select
                   value={segment}
+                  disabled={isSegmentLockedForDelivery}
                   onChange={e => {
                     const newSeg = e.target.value;
                     setSegment(newSeg);
@@ -643,16 +662,18 @@ export default function Profile() {
                     setPrimaryColor(preset.defaultColors.primary);
                     setBackgroundColor(preset.defaultColors.secondary);
                   }}
-                  className="w-full bg-gray-50 dark:bg-zinc-950 border border-gray-200 dark:border-zinc-800 focus:border-[#D4AF37] rounded-xl px-4 py-3 text-sm font-bold text-gray-900 dark:text-gray-100 outline-none transition-all cursor-pointer"
+                  className="w-full bg-gray-50 dark:bg-zinc-950 border border-gray-200 dark:border-zinc-800 focus:border-[#D4AF37] rounded-xl px-4 py-3 text-sm font-bold text-gray-900 dark:text-gray-100 outline-none transition-all cursor-pointer disabled:opacity-75 disabled:cursor-not-allowed"
                 >
-                  {Object.values(SEGMENTS).map(s => (
+                  {selectableSegments.map(s => (
                     <option key={s.id} value={s.id}>
                       {s.name} ({s.terms.business} • {s.terms.clientPlural})
                     </option>
                   ))}
                 </select>
                 <p className="text-[11px] text-gray-500 mt-1 ml-1">
-                  Alterne entre Psicologia, Estética, Barbearia, etc. para adaptar os termos e recursos do sistema.
+                  {isSegmentLockedForDelivery
+                    ? 'Perfil exclusivo Delivery. Alterações de segmento são permitidas apenas pelo Painel Master.'
+                    : 'Alterne entre Psicologia, Estética, Barbearia, etc. para adaptar os termos e recursos do sistema.'}
                 </p>
               </div>
 
@@ -762,7 +783,7 @@ export default function Profile() {
         <div className="space-y-6">
           <section className="bg-white dark:bg-zinc-900 p-6 rounded-2xl border border-gray-100 dark:border-zinc-800 shadow-sm space-y-4">
             <h2 className="text-xs font-bold text-gray-400 uppercase tracking-widest flex items-center gap-2">
-              <Globe className="w-4 h-4" /> Site de Agendamento
+              <Globe className="w-4 h-4" /> {isDelivery ? 'Cardápio Digital Público' : 'Site de Agendamento'}
             </h2>
             <div className="p-4 bg-gray-50 dark:bg-zinc-950 rounded-xl border border-gray-100 dark:border-zinc-800">
                <p className="text-[10px] text-gray-400 mb-2 uppercase font-bold text-center">Seu link oficial</p>

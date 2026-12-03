@@ -31,9 +31,15 @@ import {
 import { useEffect, useState } from 'react';
 import { useTheme } from '../context/ThemeContext';
 import RealTimeNotifications from '../components/RealTimeNotifications';
-import { getSegment } from '../lib/segments';
+import { getSegment, isDeliverySegment } from '../lib/segments';
 import { SegmentIcon } from '../components/SegmentIcon';
-import { clearSessionStorage, getSessionAuth, getHomePathForRole } from '../lib/auth';
+import {
+  clearSessionStorage,
+  getSessionAuth,
+  getHomePathForRole,
+  getLoginPathForSegment,
+  readStoredUserSegment
+} from '../lib/auth';
 import { shouldShowTrialModal } from '../lib/onboarding';
 import { useBusinessConfig } from '../hooks/useBusinessConfig';
 
@@ -71,7 +77,7 @@ export default function AdminLayout() {
     setMounted(true);
     const session = getSessionAuth();
     if (!session.isAuthenticated || !session.token) {
-      navigate('/admin/login', { replace: true });
+      navigate(getLoginPathForSegment(), { replace: true });
       return;
     }
 
@@ -81,6 +87,8 @@ export default function AdminLayout() {
     setIsImpersonating(session.isImpersonating);
 
     const barberAllowedPaths = ['/admin/agenda', '/admin/clients', '/admin/comissoes'];
+    const deliveryDisallowedPaths = ['/admin', '/admin/', '/admin/agenda', '/admin/barbers', '/admin/services'];
+    const storedSegment = readStoredUserSegment();
     if (resolvedRole === 'barber' && !barberAllowedPaths.includes(window.location.pathname)) {
       navigate('/admin/agenda', { replace: true });
     } else if (
@@ -88,6 +96,12 @@ export default function AdminLayout() {
       window.location.pathname.startsWith('/admin/master')
     ) {
       navigate(getHomePathForRole(resolvedRole), { replace: true });
+    } else if (
+      resolvedRole === 'admin' &&
+      isDeliverySegment(storedSegment) &&
+      deliveryDisallowedPaths.includes(window.location.pathname)
+    ) {
+      navigate('/admin/cardapio/dashboard', { replace: true });
     }
 
     // Load shop info to get the segment and validate token with backend
@@ -97,20 +111,35 @@ export default function AdminLayout() {
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) {
+          const loginTarget = getLoginPathForSegment();
           clearSessionStorage();
-          navigate('/admin/login', { replace: true });
+          navigate(loginTarget, { replace: true });
           return null;
         }
         if (res.status === 403 && !data?.subscriptionExpired) {
+          const loginTarget = getLoginPathForSegment();
           clearSessionStorage();
-          navigate('/admin/login', { replace: true });
+          navigate(loginTarget, { replace: true });
           return null;
         }
         return data;
       })
       .then((data) => {
         if (!data) return;
-        if (data?.segment) setShopSegment(data.segment);
+        if (data?.segment) {
+          setShopSegment(data.segment);
+          try {
+            const rawUser = localStorage.getItem('user');
+            if (rawUser) {
+              const parsedUser = JSON.parse(rawUser);
+              if (parsedUser && parsedUser.segment !== data.segment) {
+                localStorage.setItem('user', JSON.stringify({ ...parsedUser, segment: data.segment }));
+              }
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
         if (data?.name) setShopName(data.name);
         if (data?.plan_id) setShopPlanId(String(data.plan_id));
         const enabledForAll = Boolean(data?.virtual_store_enabled_for_all);
@@ -118,8 +147,10 @@ export default function AdminLayout() {
           resolvedRole === 'master' ||
           Boolean(data?.can_access_virtual_store);
         const menuEnabledForAll = Boolean(data?.digital_menu_enabled_for_all);
+        const isDeliveryShop = isDeliverySegment(data?.segment);
         const canAccessMenu =
           resolvedRole === 'master' ||
+          isDeliveryShop ||
           Boolean(data?.can_access_digital_menu);
         setVirtualStoreEnabledForAll(enabledForAll);
         setCanAccessVirtualStore(canAccessStore);
@@ -127,18 +158,25 @@ export default function AdminLayout() {
         setCanAccessDigitalMenu(canAccessMenu);
         setShopInfoLoaded(true);
         if (
+          resolvedRole === 'admin' &&
+          isDeliveryShop &&
+          deliveryDisallowedPaths.includes(window.location.pathname)
+        ) {
+          navigate('/admin/cardapio/dashboard', { replace: true });
+        }
+        if (
           resolvedRole !== 'master' &&
           !canAccessStore &&
           window.location.pathname.startsWith('/admin/loja')
         ) {
-          navigate(getHomePathForRole(resolvedRole), { replace: true });
+          navigate(getHomePathForRole(resolvedRole, data?.segment), { replace: true });
         }
         if (
           resolvedRole !== 'master' &&
           !canAccessMenu &&
           window.location.pathname.startsWith('/admin/cardapio')
         ) {
-          navigate(getHomePathForRole(resolvedRole), { replace: true });
+          navigate(getHomePathForRole(resolvedRole, data?.segment), { replace: true });
         }
         refreshBusinessConfig();
         if (data?.expires_at) {
@@ -210,13 +248,21 @@ export default function AdminLayout() {
     setIsMobileMenuOpen(false);
     const session = getSessionAuth();
     if (!session.isAuthenticated) {
-      navigate('/admin/login', { replace: true });
+      navigate(getLoginPathForSegment(shopSegment), { replace: true });
       return;
     }
 
     const currentRole = session.role || userRole;
     if (location.pathname.startsWith('/admin/master') && currentRole !== 'master') {
-      navigate(getHomePathForRole(currentRole), { replace: true });
+      navigate(getHomePathForRole(currentRole, shopSegment), { replace: true });
+      return;
+    }
+    if (
+      currentRole !== 'barber' &&
+      isDeliverySegment(shopSegment) &&
+      ['/admin', '/admin/', '/admin/agenda', '/admin/barbers', '/admin/services'].includes(location.pathname)
+    ) {
+      navigate('/admin/cardapio/dashboard', { replace: true });
       return;
     }
     if (
@@ -225,16 +271,17 @@ export default function AdminLayout() {
       shopInfoLoaded &&
       !canAccessVirtualStore
     ) {
-      navigate(getHomePathForRole(currentRole), { replace: true });
+      navigate(getHomePathForRole(currentRole, shopSegment), { replace: true });
       return;
     }
     if (
       location.pathname.startsWith('/admin/cardapio') &&
       currentRole !== 'master' &&
+      !isDeliverySegment(shopSegment) &&
       shopInfoLoaded &&
       !canAccessDigitalMenu
     ) {
-      navigate(getHomePathForRole(currentRole), { replace: true });
+      navigate(getHomePathForRole(currentRole, shopSegment), { replace: true });
       return;
     }
 
@@ -252,9 +299,10 @@ export default function AdminLayout() {
     ) {
       navigate('/admin/assinatura', { replace: true });
     }
-  }, [location.pathname, isMaster, userRole, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, canAccessDigitalMenu, navigate]);
+  }, [location.pathname, isMaster, userRole, shopSegment, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, canAccessDigitalMenu, navigate]);
 
   const handleLogout = async () => {
+    const loginTarget = isDeliverySegment(shopSegment) ? '/delivery/login' : '/admin/login';
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -265,7 +313,7 @@ export default function AdminLayout() {
       // ignore network error on logout
     }
     clearSessionStorage();
-    navigate('/admin/login');
+    navigate(loginTarget);
   };
 
   const handleStopImpersonation = async () => {
@@ -305,6 +353,7 @@ export default function AdminLayout() {
   };
 
   const currentPreset = getSegment(shopSegment);
+  const isDeliveryNiche = isDeliverySegment(shopSegment) && userRole !== 'barber';
 
   const navSections = userRole === 'barber'
     ? [
@@ -314,6 +363,35 @@ export default function AdminLayout() {
             { path: '/admin/agenda', icon: Calendar, label: 'Minha Agenda' },
             { path: '/admin/clients', icon: Users, label: `Meus ${currentPreset.terms.clientPlural}` },
             { path: '/admin/comissoes', icon: Wallet, label: 'Minhas Comissões' }
+          ]
+        }
+      ]
+    : isDeliveryNiche
+    ? [
+        {
+          title: 'Cardápio & Pedidos',
+          items: [
+            { path: '/admin/cardapio/dashboard', icon: BarChart3, label: 'Pedidos & Métricas' },
+            { path: '/admin/cardapio/layout', icon: SlidersHorizontal, label: 'Layout & Entrega' },
+            { path: '/admin/cardapio/categorias', icon: Layers, label: 'Categorias' },
+            { path: '/admin/cardapio/itens', icon: UtensilsCrossed, label: 'Itens & Adicionais' },
+          ]
+        },
+        {
+          title: 'Clientes & WhatsApp',
+          items: [
+            { path: '/admin/clients', icon: Users, label: 'Clientes' },
+            { path: '/admin/campaigns', icon: Megaphone, label: 'Marketing & Mensagens' },
+            { path: '/admin/comunicacao', icon: MessageSquare, label: 'Central de Comunicação' },
+          ]
+        },
+        {
+          title: 'Gestão do Delivery',
+          items: [
+            { path: '/admin/finances', icon: Wallet, label: 'Financeiro' },
+            { path: '/admin/profile', icon: Globe, label: 'Meu Site & Perfil' },
+            { path: '/admin/assinatura', icon: CreditCard, label: 'Assinatura & Planos' },
+            { path: '/admin/settings', icon: Settings, label: 'Configurações' },
           ]
         }
       ]
@@ -346,7 +424,7 @@ export default function AdminLayout() {
         }
       ];
 
-  if (canAccessVirtualStore && userRole !== 'barber') {
+  if (!isDeliveryNiche && canAccessVirtualStore && userRole !== 'barber') {
     navSections.push({
       title: !isMaster || virtualStoreEnabledForAll ? 'Loja Virtual' : 'Loja Virtual (Teste)',
       items: [
@@ -358,7 +436,7 @@ export default function AdminLayout() {
     });
   }
 
-  if (canAccessDigitalMenu && userRole !== 'barber') {
+  if (!isDeliveryNiche && canAccessDigitalMenu && userRole !== 'barber') {
     navSections.push({
       title: !isMaster || digitalMenuEnabledForAll ? 'Cardápio Virtual' : 'Cardápio Virtual (Teste)',
       items: [
@@ -382,10 +460,16 @@ export default function AdminLayout() {
   // Synchronous render-level guard to guarantee unauthorized views never render
   const liveSession = getSessionAuth();
   if (!liveSession.isAuthenticated) {
-    return <Navigate to="/admin/login" replace />;
+    return <Navigate to={getLoginPathForSegment(shopSegment)} replace />;
   }
   if (location.pathname.startsWith('/admin/master') && liveSession.role !== 'master') {
-    return <Navigate to={getHomePathForRole(liveSession.role)} replace />;
+    return <Navigate to={getHomePathForRole(liveSession.role, shopSegment)} replace />;
+  }
+  if (
+    isDeliveryNiche &&
+    ['/admin', '/admin/', '/admin/agenda', '/admin/barbers', '/admin/services'].includes(location.pathname)
+  ) {
+    return <Navigate to="/admin/cardapio/dashboard" replace />;
   }
   if (
     location.pathname.startsWith('/admin/loja') &&
@@ -393,15 +477,16 @@ export default function AdminLayout() {
     shopInfoLoaded &&
     !canAccessVirtualStore
   ) {
-    return <Navigate to={getHomePathForRole(liveSession.role)} replace />;
+    return <Navigate to={getHomePathForRole(liveSession.role, shopSegment)} replace />;
   }
   if (
     location.pathname.startsWith('/admin/cardapio') &&
     liveSession.role !== 'master' &&
+    !isDeliverySegment(shopSegment) &&
     shopInfoLoaded &&
     !canAccessDigitalMenu
   ) {
-    return <Navigate to={getHomePathForRole(liveSession.role)} replace />;
+    return <Navigate to={getHomePathForRole(liveSession.role, shopSegment)} replace />;
   }
   if (liveSession.role === 'barber' && !['/admin/agenda', '/admin/clients', '/admin/comissoes'].includes(location.pathname)) {
     return <Navigate to="/admin/agenda" replace />;
@@ -413,13 +498,26 @@ export default function AdminLayout() {
       {/* Mobile Top Bar */}
       <div className="md:hidden bg-white dark:bg-zinc-900 h-16 border-b border-gray-200 dark:border-zinc-800 flex items-center justify-between px-4 sticky top-0 z-40 w-full shadow-sm">
         <div className="flex items-center gap-2">
-          <SegmentIcon iconName={currentPreset.icon} className="w-6 h-6 text-black dark:text-[#D4AF37]" />
+          <SegmentIcon
+            iconName={currentPreset.icon}
+            className={`w-6 h-6 ${isDeliveryNiche ? 'text-[#EA580C] dark:text-[#FB923C]' : 'text-black dark:text-[#D4AF37]'}`}
+          />
           <div>
             <div className="flex items-center">
               <span className="font-bold text-base tracking-wider uppercase font-serif">Doiseme</span>
-              <span className="text-[#D4AF37] font-sans font-extrabold text-[11px] px-1.5 py-0.2 rounded bg-[#D4AF37]/15 ml-1">PRO</span>
+              <span
+                className={`font-sans font-extrabold text-[11px] px-1.5 py-0.2 rounded ml-1 ${
+                  isDeliveryNiche
+                    ? 'text-[#EA580C] dark:text-[#FB923C] bg-[#EA580C]/15'
+                    : 'text-[#D4AF37] bg-[#D4AF37]/15'
+                }`}
+              >
+                {isDeliveryNiche ? 'DELIVERY' : 'PRO'}
+              </span>
             </div>
-            <span className="text-[10px] block text-gray-500 dark:text-gray-400 font-sans tracking-normal leading-none font-medium truncate max-w-[140px]">{currentPreset.name.split(' ')[0]}</span>
+            <span className="text-[10px] block text-gray-500 dark:text-gray-400 font-sans tracking-normal leading-none font-medium truncate max-w-[140px]">
+              {isDeliveryNiche ? 'Cardápio Digital' : currentPreset.name.split(' ')[0]}
+            </span>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -457,13 +555,26 @@ export default function AdminLayout() {
       `}>
         <div className="h-16 hidden md:flex items-center justify-between px-6 border-b border-gray-200 dark:border-zinc-800">
           <div className="flex items-center gap-2">
-            <SegmentIcon iconName={currentPreset.icon} className="w-6 h-6 text-[#D4AF37]" />
+            <SegmentIcon
+              iconName={currentPreset.icon}
+              className={`w-6 h-6 ${isDeliveryNiche ? 'text-[#EA580C] dark:text-[#FB923C]' : 'text-[#D4AF37]'}`}
+            />
             <div>
               <div className="flex items-center">
                 <span className="font-bold text-lg tracking-wider uppercase font-serif">Doiseme</span>
-                <span className="text-[#D4AF37] font-sans font-extrabold text-xs px-1.5 py-0.5 rounded bg-[#D4AF37]/15 ml-1">PRO</span>
+                <span
+                  className={`font-sans font-extrabold text-xs px-1.5 py-0.5 rounded ml-1 ${
+                    isDeliveryNiche
+                      ? 'text-[#EA580C] dark:text-[#FB923C] bg-[#EA580C]/15'
+                      : 'text-[#D4AF37] bg-[#D4AF37]/15'
+                  }`}
+                >
+                  {isDeliveryNiche ? 'DELIVERY' : 'PRO'}
+                </span>
               </div>
-              <span className="text-[10px] block text-gray-400 font-sans leading-none truncate max-w-[120px]">{currentPreset.name}</span>
+              <span className="text-[10px] block text-gray-400 font-sans leading-none truncate max-w-[120px]">
+                {isDeliveryNiche ? 'Cardápio Digital' : currentPreset.name}
+              </span>
             </div>
           </div>
           {mounted && (

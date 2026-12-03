@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, Navigate, useParams } from 'react-router-dom';
 import { 
   Calendar, 
   Clock, 
@@ -15,7 +15,7 @@ import {
   ArrowRight,
   UtensilsCrossed
 } from 'lucide-react';
-import { getSegment, DEFAULT_SEGMENT_ID } from '../../lib/segments';
+import { getSegment, isDeliverySegment, DEFAULT_SEGMENT_ID } from '../../lib/segments';
 import { SegmentIcon } from '../../components/SegmentIcon';
 
 interface ServiceItem {
@@ -320,9 +320,13 @@ function isLightColor(hexColor?: string): boolean {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen bg-[#0a0a0a] text-white/50 gap-4">
         <div className="w-10 h-10 border-2 border-white/20 border-t-white rounded-full animate-spin" />
-        <span className="text-sm font-medium tracking-wide">Carregando agendamento...</span>
+        <span className="text-sm font-medium tracking-wide">Carregando...</span>
       </div>
     );
+  }
+
+  if (slug && isDeliverySegment(shop.segment)) {
+    return <Navigate to={`/b/${slug}/cardapio`} replace />;
   }
 
   if (success) {

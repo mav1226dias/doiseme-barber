@@ -1,3 +1,5 @@
+import { isDeliverySegment } from './segments.js';
+
 export type SessionRole = 'master' | 'admin' | 'barber';
 
 export const AUTHORIZED_MASTER_EMAILS = [
@@ -106,8 +108,28 @@ export function getSessionAuth(): SessionAuth {
   }
 }
 
-export function getHomePathForRole(role: SessionRole | null): string {
+export function readStoredUserSegment(): string | null {
+  try {
+    const raw = localStorage.getItem('user');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return typeof parsed?.segment === 'string' ? parsed.segment : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getHomePathForRole(role: SessionRole | null, segment?: string | null): string {
   if (role === 'barber') return '/admin/agenda';
+  const resolvedSegment = segment !== undefined ? segment : readStoredUserSegment();
+  if (role === 'admin' && isDeliverySegment(resolvedSegment)) {
+    return '/admin/cardapio/dashboard';
+  }
   if (role === 'admin' || role === 'master') return '/admin';
   return '/admin/login';
+}
+
+export function getLoginPathForSegment(segment?: string | null): string {
+  const resolvedSegment = segment !== undefined ? segment : readStoredUserSegment();
+  return isDeliverySegment(resolvedSegment) ? '/delivery/login' : '/admin/login';
 }

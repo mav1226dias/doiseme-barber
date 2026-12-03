@@ -23,7 +23,7 @@ import {
   validateRuntimeConfiguration
 } from './src/config/envConfig.js';
 import { cloudNicheDb } from './src/db/cloudNicheDb.js';
-import { getSegment } from './src/lib/segments.js';
+import { canAssignDeliverySegment, getSegment, isDeliverySegment } from './src/lib/segments.js';
 import {
   applyOnboardingPatch,
   computeOnboardingSnapshot,
@@ -1390,14 +1390,18 @@ async function startServer() {
     if (isAuthorizedMaster) {
       return next();
     }
-    const [enabledForAll, enabledShopIds] = await Promise.all([
+    const [enabledForAll, enabledShopIds, shopSegmentRes] = await Promise.all([
       isDigitalMenuEnabledForAllAdmins(),
-      getDigitalMenuEnabledShopIds()
+      getDigitalMenuEnabledShopIds(),
+      req.user?.barbershopId
+        ? supabase.from('barbershops').select('segment').eq('id', req.user.barbershopId).maybeSingle()
+        : Promise.resolve({ data: null })
     ]);
     if (
       canAccessDigitalMenuPanel({
         role: req.user?.role,
         barbershopId: req.user?.barbershopId,
+        segment: shopSegmentRes?.data?.segment || null,
         enabledForAll,
         enabledShopIds
       })
@@ -2266,6 +2270,7 @@ async function startServer() {
       const canAccessDigitalMenu = canAccessDigitalMenuPanel({
         role: req.user?.role,
         barbershopId: req.user?.barbershopId,
+        segment: data?.segment || null,
         enabledForAll: digitalMenuEnabledForAll,
         enabledShopIds: digitalMenuEnabledShopIds
       });
@@ -3068,23 +3073,56 @@ async function startServer() {
 
       await setShopPlan(shopId, 'trial');
 
+      const isDelivery = isDeliverySegment(preset.id);
+
       // Initialize default business hours and fresh onboarding metadata (preserving default 20-day return period)
-      const initialSettingsConfig = {
+      let initialSettingsConfig: Record<string, any> = {
         ...DEFAULT_SETTINGS,
         _onboarding: {
-          status: 'not_started',
+          status: isDelivery ? 'completed' : 'not_started',
           currentStep: null,
-          completedSteps: [],
+          completedSteps: isDelivery ? ['niche', 'hours', 'public_link'] : [],
           skippedSteps: [],
           soloOperation: false,
-          nicheConfirmed: false,
-          publicLinkReviewed: false,
+          nicheConfirmed: isDelivery,
+          publicLinkReviewed: isDelivery,
           returnPeriodReviewed: false,
-          startedAt: null,
-          completedAt: null,
+          startedAt: isDelivery ? new Date().toISOString() : null,
+          completedAt: isDelivery ? new Date().toISOString() : null,
           updatedAt: new Date().toISOString()
-        }
+        },
+        ...(isDelivery ? { _scheduleConfirmed: true, _shareConfirmed: true } : {})
       };
+
+      if (isDelivery) {
+        const deliveryShopContext = {
+          id: shopId,
+          name: cleanBusinessName,
+          slug: cleanSlug,
+          whatsapp: cleanPhone || null,
+          primary_color: preset.defaultColors.primary
+        };
+        if (seedStarterServices) {
+          initialSettingsConfig = buildDemoDigitalMenuConfig(
+            initialSettingsConfig,
+            deliveryShopContext,
+            { overwrite: true }
+          );
+        } else {
+          initialSettingsConfig = updateDigitalMenuLayout(
+            initialSettingsConfig,
+            {
+              enabled: true,
+              showPublicButton: true,
+              isOpen: true,
+              menuName: cleanBusinessName,
+              whatsappNumber: cleanPhone || ''
+            },
+            deliveryShopContext
+          );
+        }
+      }
+
       const { error: settingsErr } = await supabase.from('shop_settings').insert({
         id: crypto.randomUUID(),
         barbershop_id: shopId,
@@ -3111,9 +3149,9 @@ async function startServer() {
         throw userInsertErr;
       }
 
-      // Optional: Create owner as first active professional so booking link works immediately
+      // Optional: Create owner as first active professional so booking link works immediately (non-delivery)
       let createdBarberId: string | null = null;
-      if (createOwnerAsProfessional) {
+      if (!isDelivery && createOwnerAsProfessional) {
         createdBarberId = crypto.randomUUID();
         const { error: barberErr } = await supabase.from('barbers').insert({
           id: createdBarberId,
@@ -3127,8 +3165,8 @@ async function startServer() {
         }
       }
 
-      // Optional: Seed starter services for the chosen niche
-      if (seedStarterServices && preset.suggestedServices.length > 0) {
+      // Optional: Seed starter services for the chosen niche (non-delivery)
+      if (!isDelivery && seedStarterServices && preset.suggestedServices.length > 0) {
         const servicesPayload = preset.suggestedServices.slice(0, 4).map((srv) => ({
           id: crypto.randomUUID(),
           barbershop_id: shopId,
@@ -3200,12 +3238,14 @@ async function startServer() {
         success: true,
         token,
         trialDays,
+        defaultHomePath: isDelivery ? '/admin/cardapio/dashboard' : '/admin/onboarding',
         user: {
           id: userId,
           name: cleanOwnerName,
           email: cleanEmail,
           role: 'admin',
-          barbershopId: shopId
+          barbershopId: shopId,
+          segment: preset.id
         },
         shop: {
           id: shopId,
@@ -3384,14 +3424,16 @@ async function startServer() {
       }
 
       let subscriptionExpired = false;
+      let shopSegment: string | null = null;
       if (user.role !== 'master') {
         const { data: shop } = await supabase
           .from('barbershops')
-          .select('is_blocked, expires_at')
+          .select('is_blocked, expires_at, segment')
           .eq('id', user.barbershop_id)
           .maybeSingle();
 
         if (shop) {
+          shopSegment = shop.segment ? String(shop.segment) : null;
           if (shop.is_blocked) {
             return res.status(403).json({ error: 'Este estabelecimento está bloqueado. Entre em contato com o suporte.' });
           }
@@ -3450,6 +3492,7 @@ async function startServer() {
           email: user.email,
           role: user.role,
           barbershopId: user.barbershop_id,
+          ...(shopSegment ? { segment: shopSegment } : {}),
           ...(resolvedBarberId ? { barberId: resolvedBarberId } : {})
         }
       });
@@ -3470,6 +3513,55 @@ async function startServer() {
         return res.status(403).json({ error: 'Acesso negado: você não tem permissão para alterar outro estabelecimento.' });
       }
       const targetId = (req.user.role === 'master' && requestedId) ? requestedId : req.user.barbershopId;
+
+      const userEmail = String(req.user?.email || '').toLowerCase();
+      const isAuthorizedMaster = Boolean(
+        req.user?.role === 'master' && userEmail && AUTHORIZED_MASTER_EMAILS.includes(userEmail)
+      );
+
+      const { data: existingShop, error: existingShopErr } = await supabase
+        .from('barbershops')
+        .select('id, segment')
+        .eq('id', targetId)
+        .maybeSingle();
+
+      if (existingShopErr) {
+        return res.status(500).json(safeErrorResponse(existingShopErr, 'Erro ao consultar estabelecimento'));
+      }
+      if (!existingShop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+
+      const rawRequestedSegment =
+        req.body.segment !== undefined
+          ? req.body.segment
+          : req.body.business_type !== undefined
+          ? req.body.business_type
+          : req.body.businessType;
+
+      const segmentCheck = canAssignDeliverySegment({
+        role: req.user?.role,
+        isMaster: isAuthorizedMaster,
+        currentSegment: existingShop.segment,
+        targetSegment: rawRequestedSegment
+      });
+
+      if (!segmentCheck.allowed) {
+        recordSecurityEvent(req, {
+          eventType: 'UNAUTHORIZED_DELIVERY_PROFILE_SWITCH',
+          severity: 'high',
+          details: `Tentativa bloqueada de alteração de segmento (${segmentCheck.normalizedCurrent} -> ${segmentCheck.normalizedTarget}) para loja ${targetId}`,
+          userEmail: req.user?.email
+        });
+        return res.status(403).json({
+          error: segmentCheck.reason || 'Acesso negado para alteração do perfil Delivery.'
+        });
+      }
+
+      const normalizedSegmentToSave =
+        rawRequestedSegment !== undefined && rawRequestedSegment !== null && String(rawRequestedSegment).trim() !== ''
+          ? segmentCheck.normalizedTarget
+          : undefined;
 
       let validatedSlug: string | undefined = undefined;
       if (req.body.slug !== undefined) {
@@ -3540,7 +3632,7 @@ async function startServer() {
         background_color: backgroundColor,
         text_color: textColor,
         booking_layout: bookingLayoutPayload,
-        segment: req.body.segment,
+        segment: normalizedSegmentToSave,
         maps_url: safeMaps === null ? null : safeMaps,
         show_whatsapp: req.body.show_whatsapp !== undefined ? Boolean(req.body.show_whatsapp) : req.body.showWhatsapp,
         show_instagram: req.body.show_instagram !== undefined ? Boolean(req.body.show_instagram) : req.body.showInstagram,
@@ -3964,6 +4056,30 @@ async function startServer() {
   api.patch('/admin/onboarding', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
     try {
       const shopId = req.user.barbershopId;
+      const requestedOnboardingSegment =
+        req.body?.segment ?? req.body?.business_type ?? req.body?.businessType;
+      if (requestedOnboardingSegment !== undefined) {
+        const userEmail = String(req.user?.email || '').toLowerCase();
+        const isAuthorizedMaster = Boolean(
+          req.user?.role === 'master' && userEmail && AUTHORIZED_MASTER_EMAILS.includes(userEmail)
+        );
+        const { data: existingShop } = await supabase
+          .from('barbershops')
+          .select('segment')
+          .eq('id', shopId)
+          .maybeSingle();
+        const check = canAssignDeliverySegment({
+          role: req.user?.role,
+          isMaster: isAuthorizedMaster,
+          currentSegment: existingShop?.segment,
+          targetSegment: requestedOnboardingSegment
+        });
+        if (!check.allowed) {
+          return res.status(403).json({
+            error: check.reason || 'O perfil Delivery é exclusivo e bloqueado para outros nichos.'
+          });
+        }
+      }
       const existingRaw = await getRawShopConfig(shopId);
       const nextConfig = applyOnboardingPatch(
         { ...DEFAULT_SETTINGS, ...existingRaw },
@@ -7972,11 +8088,13 @@ async function startServer() {
   api.patch('/admin/master/shops/:id/segment', authenticateToken, requireMaster, async (req, res) => {
     try {
       const { id } = req.params;
-      const targetType = req.body.business_type || req.body.businessType || req.body.segment;
+      const rawTargetType = req.body.business_type || req.body.businessType || req.body.segment;
 
-      if (!targetType) {
+      if (!rawTargetType) {
         return res.status(400).json({ error: 'business_type ou segment é obrigatório' });
       }
+
+      const targetType = getSegment(String(rawTargetType)).id;
 
       const { error } = await supabase
         .from('barbershops')

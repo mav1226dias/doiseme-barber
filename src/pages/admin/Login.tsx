@@ -114,7 +114,11 @@ export default function Login() {
           if (data.user?.role === 'barber') {
             navigate('/admin/agenda');
           } else {
-            navigate(data.subscriptionExpired ? '/admin/assinatura' : '/admin');
+            navigate(
+              data.subscriptionExpired
+                ? '/admin/assinatura'
+                : getHomePathForRole(data.user?.role || 'admin', data.user?.segment)
+            );
           }
         } catch (storageErr) {
           console.error("Storage error (iframe blocked cookies?):", storageErr);
@@ -307,6 +311,12 @@ export default function Login() {
             Criar conta grátis (7 dias)
             <ArrowRight className="w-4 h-4" />
           </Link>
+          <p className="text-[11px] text-zinc-500 pt-1">
+            Tem restaurante ou delivery?{' '}
+            <Link to="/delivery/login" className="text-orange-400 hover:underline font-semibold">
+              Acessar Portal Delivery
+            </Link>
+          </p>
         </div>
       </div>
     </div>

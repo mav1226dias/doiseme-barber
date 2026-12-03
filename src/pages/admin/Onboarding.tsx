@@ -22,7 +22,12 @@ import {
   Users
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { SEGMENTS, getSegment } from '../../lib/segments';
+import {
+  getSegment,
+  getSelectableSegmentsForUser,
+  isDeliverySegment
+} from '../../lib/segments';
+import { getSessionAuth } from '../../lib/auth';
 import { SegmentIcon } from '../../components/SegmentIcon';
 import { useBusinessConfig } from '../../hooks/useBusinessConfig';
 import {
@@ -86,12 +91,12 @@ const DAYS = [
   { key: 'sunday', label: 'Domingo', short: 'Dom' }
 ] as const;
 
-const CATEGORY_LABELS: Record<string, string> = {
-  all: 'Todos (16)',
+const BASE_CATEGORY_LABELS: Record<string, string> = {
   beauty: 'Beleza & Estética',
   health: 'Saúde & Bem-estar',
   creative: 'Criativo & Studio',
-  technical: 'Técnico & Projetos'
+  technical: 'Técnico & Projetos',
+  food: 'Delivery & Gastronomia'
 };
 
 function formatCurrency(value: number): string {
@@ -222,6 +227,31 @@ export default function Onboarding() {
     return json as OnboardingApiPayload;
   };
 
+  const session = getSessionAuth();
+  const isMasterUser = session.role === 'master';
+  const shopIsDelivery = isDeliverySegment(data?.shop.segment);
+  const isSegmentLockedForDelivery = shopIsDelivery && !isMasterUser;
+
+  const selectableSegments = useMemo(() => {
+    return getSelectableSegmentsForUser({
+      isMaster: isMasterUser,
+      currentSegment: data?.shop.segment
+    });
+  }, [isMasterUser, data?.shop.segment]);
+
+  const availableCategoryLabels = useMemo(() => {
+    const presentCategories = new Set(selectableSegments.map((s) => s.category));
+    const labels: Record<string, string> = {
+      all: `Todos (${selectableSegments.length})`
+    };
+    Object.entries(BASE_CATEGORY_LABELS).forEach(([catKey, label]) => {
+      if (presentCategories.has(catKey as any)) {
+        labels[catKey] = label;
+      }
+    });
+    return labels;
+  }, [selectableSegments]);
+
   const activePreset = useMemo(() => {
     return getSegment(selectedSegmentId || data?.snapshot.segmentId);
   }, [selectedSegmentId, data?.snapshot.segmentId]);
@@ -230,7 +260,7 @@ export default function Onboarding() {
 
   const filteredSegments = useMemo(() => {
     const query = nicheSearch.trim().toLowerCase();
-    return Object.values(SEGMENTS).filter((seg) => {
+    return selectableSegments.filter((seg) => {
       const matchesCat = nicheCategory === 'all' || seg.category === nicheCategory;
       if (!matchesCat) return false;
       if (!query) return true;
@@ -241,7 +271,7 @@ export default function Onboarding() {
         seg.terms.servicePlural.toLowerCase().includes(query)
       );
     });
-  }, [nicheCategory, nicheSearch]);
+  }, [nicheCategory, nicheSearch, selectableSegments]);
 
   const goToStep = async (nextStep: OnboardingStepId, extraPatch: OnboardingPatchInput = {}) => {
     setStepError('');
@@ -1086,47 +1116,52 @@ export default function Onboarding() {
                 </div>
               </div>
 
-              <div className="space-y-3">
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <div className="relative flex-1">
-                    <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <label htmlFor="onboarding-niche-search" className="sr-only">
-                      Buscar entre os 16 nichos
-                    </label>
-                    <input
-                      id="onboarding-niche-search"
-                      type="text"
-                      value={nicheSearch}
-                      onChange={(e) => setNicheSearch(e.target.value)}
-                      placeholder="Buscar nicho (ex: estética, psicologia, pilates, pet shop...)"
-                      className="w-full min-h-[44px] bg-gray-50 dark:bg-zinc-950 border border-gray-200 dark:border-zinc-800 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-gray-900 dark:text-white outline-none focus:border-[#D4AF37]"
-                    />
-                  </div>
+              {isSegmentLockedForDelivery ? (
+                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/20 text-xs text-amber-800 dark:text-amber-300">
+                  Esta conta foi criada no perfil exclusivo <strong>Delivery &amp; Cardápio Digital</strong>. Caso precise migrar para outro nicho, solicite a alteração pelo Painel Master.
                 </div>
-
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {Object.entries(CATEGORY_LABELS).map(([catKey, label]) => (
-                    <button
-                      key={catKey}
-                      type="button"
-                      onClick={() => setNicheCategory(catKey)}
-                      className={`px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                        nicheCategory === catKey
-                          ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
-                          : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-700'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                {filteredSegments.length === 0 ? (
-                  <div className="p-6 text-center text-sm text-gray-500 dark:text-zinc-400 border border-dashed border-gray-200 dark:border-zinc-800 rounded-xl">
-                    Nenhum nicho encontrado para "{nicheSearch}". Limpe a busca para ver todos os 16 nichos.
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <label htmlFor="onboarding-niche-search" className="sr-only">
+                        Buscar entre os {selectableSegments.length} nichos
+                      </label>
+                      <input
+                        id="onboarding-niche-search"
+                        type="text"
+                        value={nicheSearch}
+                        onChange={(e) => setNicheSearch(e.target.value)}
+                        placeholder="Buscar nicho (ex: estética, psicologia, pilates, pet shop...)"
+                        className="w-full min-h-[44px] bg-gray-50 dark:bg-zinc-950 border border-gray-200 dark:border-zinc-800 rounded-xl pl-10 pr-3.5 py-2.5 text-sm text-gray-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
                   </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[300px] overflow-y-auto pr-1">
+
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    {Object.entries(availableCategoryLabels).map(([catKey, label]) => (
+                      <button
+                        key={catKey}
+                        type="button"
+                        onClick={() => setNicheCategory(catKey)}
+                        className={`px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                          nicheCategory === catKey
+                            ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                            : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-700'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredSegments.length === 0 ? (
+                    <div className="p-6 text-center text-sm text-gray-500 dark:text-zinc-400 border border-dashed border-gray-200 dark:border-zinc-800 rounded-xl">
+                      Nenhum nicho encontrado para "{nicheSearch}". Limpe a busca para ver todos os {selectableSegments.length} nichos.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[300px] overflow-y-auto pr-1">
                     {filteredSegments.map((seg) => {
                       const isSelected = selectedSegmentId === seg.id;
                       return (
@@ -1163,9 +1198,10 @@ export default function Onboarding() {
                         </button>
                       );
                     })}
-                  </div>
-                )}
-              </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

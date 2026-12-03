@@ -249,7 +249,7 @@ describe('Estabelecimento já parcialmente configurado e preservação de dados 
   });
 });
 
-describe('Vocabulário dinâmico para todos os 16 nichos (sem rótulos fixos de Barbearia)', () => {
+describe('Vocabulário dinâmico para todos os 17 nichos (sem rótulos fixos de Barbearia)', () => {
   it('adapta corretamente termos para nichos distintos (Estética, Psicologia, Pilates, Pet Shop, Estética Automotiva, Marcenaria)', () => {
     const samples = [
       { id: 'aesthetics', service: 'procedimentos', professional: 'especialistas', client: 'pacientes' },
@@ -282,10 +282,10 @@ describe('Vocabulário dinâmico para todos os 16 nichos (sem rótulos fixos de 
     }
   });
 
-  it('cobre todos os 16 nichos registrados em SEGMENTS sem vazamento de termos de Barbearia', () => {
+  it('cobre todos os 17 nichos registrados em SEGMENTS sem vazamento de termos de Barbearia', () => {
     const allSegments = Object.values(SEGMENTS);
-    assert.equal(allSegments.length, 16);
-    assert.equal(Object.keys(SEGMENTS).length, 16);
+    assert.equal(allSegments.length, 17);
+    assert.equal(Object.keys(SEGMENTS).length, 17);
 
     for (const seg of allSegments) {
       const snap = computeOnboardingSnapshot({
