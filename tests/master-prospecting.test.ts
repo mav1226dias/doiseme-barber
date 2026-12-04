@@ -1344,6 +1344,76 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       false
     );
   });
+
+  it('11. auto-dispatches queued 1st messages on runScheduledOutreachTick and lets manual sends bypass time blocks', async () => {
+    await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'comm_b2b_autotick_01',
+      phone: '41911110055',
+      secret: 'whsec_b2b_55'
+    });
+
+    const sentPhones: string[] = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sentPhones.push(body.number);
+        return makeJsonResponse({ key: { id: `AUTO_${sentPhones.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      ownerAlertWhatsapp: '41999991111',
+      randomIntervalMinSeconds: 30,
+      randomIntervalMaxSeconds: 90,
+      businessHoursStart: '09:00',
+      businessHoursEnd: '18:00',
+      timezone: 'America/Sao_Paulo'
+    });
+
+    const emptyTick = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(emptyTick.attempted, false);
+    assert.equal(emptyTick.reasonCode, 'QUEUE_EMPTY');
+
+    await masterProspectingService.ingestLeads(
+      [
+        { businessName: 'Salão Auto 1', businessType: 'salon', phone: '41981110001', city: 'Curitiba' },
+        { businessName: 'Salão Auto 2', businessType: 'salon', phone: '41981110002', city: 'Curitiba' },
+        { businessName: 'Salão Manual 3', businessType: 'salon', phone: '41981110003', city: 'Curitiba' }
+      ],
+      'manual'
+    );
+
+    let fakeNow = Date.parse('2026-12-04T14:00:00.000Z');
+    setProspectingClockForTests(() => fakeNow);
+    setRandomOutreachIntervalForTests(() => 45_000);
+
+    const tick1 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tick1.attempted, true);
+    assert.equal(tick1.dispatched, true);
+    assert.equal(sentPhones.length, 1);
+
+    fakeNow += 15_000;
+    const tickCooldown = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tickCooldown.attempted, true);
+    assert.equal(tickCooldown.dispatched, false);
+    assert.equal(tickCooldown.reasonCode, 'CADENCE_COOLDOWN');
+
+    fakeNow += 35_000;
+    const tick2 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tick2.dispatched, true);
+    assert.equal(sentPhones.length, 2);
+
+    // Outside business hours AND still in cooldown: manual click must send immediately without time blocks
+    fakeNow = Date.parse('2026-12-04T02:00:00.000Z');
+    const manualClick = await masterProspectingService.dispatchNextOutreach({
+      bypassCadenceCheck: true
+    });
+    assert.equal(manualClick.dispatched, true);
+    assert.equal(sentPhones.length, 3);
+  });
 });
 
 

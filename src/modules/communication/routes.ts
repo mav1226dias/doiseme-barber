@@ -1332,6 +1332,21 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
   );
 
   router.post(
+    '/admin/master/prospecting/auto-tick',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (_req, res) => {
+      try {
+        const outcome = await masterProspectingService.runScheduledOutreachTick();
+        res.json(outcome);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
     '/admin/master/prospecting/test-ai',
     commRateLimiter,
     deps.authenticateToken,

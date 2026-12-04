@@ -371,30 +371,99 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
     previewOwnerSummary?: string;
   } | null>(null);
 
-  const loadState = useCallback(async () => {
+  const loadState = useCallback(async (opts?: { silent?: boolean; preserveDraft?: boolean }) => {
     const token = localStorage.getItem('token');
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
     try {
       const res = await fetch('/api/admin/master/prospecting/state', {
         headers: { Authorization: `Bearer ${token}` }
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.config) {
-        toast.error(data?.error || 'Erro ao carregar Prospecção IA.');
+        if (!opts?.silent) {
+          toast.error(data?.error || 'Erro ao carregar Prospecção IA.');
+        }
         return;
       }
       setState(data);
-      setConfigDraft(data.config);
+      if (!opts?.preserveDraft) {
+        setConfigDraft(data.config);
+      }
     } catch {
-      toast.error('Erro de rede ao carregar Prospecção IA.');
+      if (!opts?.silent) {
+        toast.error('Erro de rede ao carregar Prospecção IA.');
+      }
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadState();
   }, [loadState]);
+
+  useEffect(() => {
+    const enabled = Boolean(state?.config?.enabled && state?.config?.organizationId);
+    const queuedCount = state?.counts?.queued ?? 0;
+    if (!enabled || queuedCount <= 0) return;
+
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void runTick();
+      }, delayMs);
+    };
+
+    const runTick = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNext(15_000);
+        return;
+      }
+      const token = localStorage.getItem('token');
+      if (!token) return;
+      try {
+        const res = await fetch('/api/admin/master/prospecting/auto-tick', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+        if (res.ok && data?.dispatched) {
+          await loadState({ silent: true, preserveDraft: true });
+        }
+        const nextAllowedMs = data?.nextAllowedAt ? Date.parse(data.nextAllowedAt) : NaN;
+        const waitMs = Number.isFinite(nextAllowedMs)
+          ? Math.max(5_000, Math.min(20_000, nextAllowedMs - Date.now() + 800))
+          : 15_000;
+        scheduleNext(waitMs);
+      } catch {
+        scheduleNext(20_000);
+      }
+    };
+
+    const nextAllowedMs = state?.scheduler?.nextAllowedAt
+      ? Date.parse(state.scheduler.nextAllowedAt)
+      : NaN;
+    const initialDelay = Number.isFinite(nextAllowedMs)
+      ? Math.max(1_500, Math.min(15_000, nextAllowedMs - Date.now() + 500))
+      : 1_500;
+    scheduleNext(initialDelay);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [
+    state?.config?.enabled,
+    state?.config?.organizationId,
+    state?.counts?.queued,
+    state?.scheduler?.nextAllowedAt,
+    loadState
+  ]);
 
   const handleSaveConfig = async (override?: Partial<ProspectingConfig>) => {
     if (!configDraft) return;
@@ -599,7 +668,8 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
-          leadId: leadId || undefined
+          leadId: leadId || undefined,
+          bypassCadenceCheck: true
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -1235,7 +1305,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   </span>
                 </div>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Conversas já em andamento não sofrem pausa de turnos nem limite fixo de mensagens — Luna conduz até fechamento, pedido humano, recusa ou opt-out.
+                  Quando a Luna está ativada e há leads na fila dentro da janela comercial, os disparos iniciam automaticamente respeitando o intervalo aleatório. Cliques manuais em &quot;Disparar Próximo&quot; ou &quot;Enviar 1ª msg&quot; enviam na hora sem bloqueio de tempo. Conversas já em andamento não sofrem pausa de turnos.
                 </p>
               </div>
 
@@ -1606,7 +1676,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               Fila de Negócios de Beleza &amp; Fechamentos ({filteredLeads.length})
             </h3>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Cadastre manualmente, importe em lote ou receba do Manus. Disparos respeitam janela comercial e intervalo aleatório de 30s–1m30s.
+              Cadastre manualmente, importe em lote ou receba do Manus. Disparos automáticos respeitam janela comercial e intervalo aleatório de 30s–1m30s; cliques manuais enviam imediatamente.
             </p>
           </div>
 

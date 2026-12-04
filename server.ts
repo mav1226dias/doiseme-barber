@@ -11134,6 +11134,48 @@ async function startServer() {
   api.get('/cron/inactive-clients', handleInactiveClientsCron);
   api.post('/cron/inactive-clients', handleInactiveClientsCron);
 
+  const handleB2bProspectingCron = async (req: any, res: any) => {
+    try {
+      const configuredSecret = await resolveCronSecret();
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const headerSecret = String(req.headers['x-cron-secret'] || bearerToken || '').trim();
+      const providedSecret = headerSecret;
+
+      let authorized = false;
+      if (configuredSecret && providedSecret) {
+        const a = Buffer.from(providedSecret, 'utf8');
+        const b = Buffer.from(configuredSecret, 'utf8');
+        if (a.length === b.length && nodeCrypto.timingSafeEqual(a, b)) {
+          authorized = true;
+        }
+      } else if (!configuredSecret && req.headers['x-vercel-cron']) {
+        authorized = true;
+      } else if (bearerToken) {
+        try {
+          const decoded: any = jwt.verify(bearerToken, JWT_SECRET);
+          const email = String(decoded?.email || '').toLowerCase();
+          if (decoded?.role === 'master' && AUTHORIZED_MASTER_EMAILS.includes(email)) authorized = true;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({ error: 'Não autorizado para executar prospecção B2B.' });
+      }
+
+      const outcome = await masterProspectingService.runScheduledOutreachTick();
+      res.json({ ok: true, ...outcome });
+    } catch (error: any) {
+      console.error('[CRON_B2B_PROSPECTING_ERR]', error);
+      res.status(500).json(safeErrorResponse(error, 'Erro na rotina de prospecção B2B'));
+    }
+  };
+
+  api.get('/cron/b2b-prospecting', handleB2bProspectingCron);
+  api.post('/cron/b2b-prospecting', handleB2bProspectingCron);
+
   // Silent Evolution API Keep-Alive Route (external 10-min cron on Vercel / protected trigger)
   const handleEvolutionKeepaliveCron = async (req: any, res: any) => {
     try {
@@ -11362,6 +11404,28 @@ async function startServer() {
           }
         }, EVOLUTION_KEEPALIVE_INTERVAL_MS);
         keepaliveTimer.unref?.();
+
+        let prospectingTickBusy = false;
+        const runProspectingWorkerTick = async () => {
+          if (prospectingTickBusy) return;
+          prospectingTickBusy = true;
+          try {
+            await masterProspectingService.runScheduledOutreachTick();
+          } catch (err) {
+            console.error('[B2B_PROSPECTING_WORKER_ERR]', err);
+          } finally {
+            prospectingTickBusy = false;
+          }
+        };
+        const initialProspectingTimer = setTimeout(() => {
+          void runProspectingWorkerTick();
+        }, 4_000);
+        initialProspectingTimer.unref?.();
+
+        const prospectingTimer = setInterval(() => {
+          void runProspectingWorkerTick();
+        }, 10_000);
+        prospectingTimer.unref?.();
       }
     });
   }

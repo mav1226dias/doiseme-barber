@@ -1492,14 +1492,22 @@ export const masterProspectingService = {
       if (!options?.bypassCadenceCheck) {
         const currentMs = nowMs();
         const scheduledMs = scheduler.nextAllowedAt ? Date.parse(scheduler.nextAllowedAt) : NaN;
-        if (Number.isFinite(scheduledMs) && currentMs < scheduledMs) {
-          const waitSec = Math.ceil((scheduledMs - currentMs) / 1000);
+        const lastCompletedMs = scheduler.lastCompletedAt ? Date.parse(scheduler.lastCompletedAt) : NaN;
+        const maxWindowMs = Number.isFinite(lastCompletedMs)
+          ? lastCompletedMs + cfg.randomIntervalMaxSeconds * 1000
+          : NaN;
+        const effectiveScheduledMs =
+          Number.isFinite(scheduledMs) && Number.isFinite(maxWindowMs)
+            ? Math.min(scheduledMs, maxWindowMs)
+            : scheduledMs;
+        if (Number.isFinite(effectiveScheduledMs) && currentMs < effectiveScheduledMs) {
+          const waitSec = Math.ceil((effectiveScheduledMs - currentMs) / 1000);
           return {
             blocked: {
               dispatched: false,
               reasonCode: 'CADENCE_COOLDOWN',
               message: `Aguarde ${waitSec}s até o próximo horário agendado (intervalo aleatório de ${formatIntervalSeconds(cfg.randomIntervalMinSeconds)}–${formatIntervalSeconds(cfg.randomIntervalMaxSeconds)}).`,
-              nextAllowedAt: scheduler.nextAllowedAt
+              nextAllowedAt: new Date(effectiveScheduledMs).toISOString()
             }
           };
         }
@@ -1814,6 +1822,45 @@ export const masterProspectingService = {
         intervalMs
       };
     });
+  },
+
+  /**
+   * Automatic queue tick invoked by the backend worker, cron, or active panel.
+   * Respects enabled flag, business hours, daily cap, single-flight lock, and 30s-90s random interval.
+   */
+  async runScheduledOutreachTick(): Promise<{
+    attempted: boolean;
+    dispatched: boolean;
+    reasonCode?: string;
+    message?: string;
+    nextAllowedAt?: string | null;
+  }> {
+    const cfg = await this.getConfig();
+    if (!cfg.enabled || !cfg.organizationId) {
+      return {
+        attempted: false,
+        dispatched: false,
+        reasonCode: 'PROSPECTING_DISABLED_OR_NO_ORG'
+      };
+    }
+
+    const leads = await readLeadsUnsafe();
+    if (!leads.some((l) => l.status === 'queued')) {
+      return {
+        attempted: false,
+        dispatched: false,
+        reasonCode: 'QUEUE_EMPTY'
+      };
+    }
+
+    const outcome = await this.dispatchNextOutreach({ bypassCadenceCheck: false });
+    return {
+      attempted: true,
+      dispatched: outcome.dispatched,
+      reasonCode: outcome.reasonCode,
+      message: outcome.message,
+      nextAllowedAt: outcome.nextAllowedAt
+    };
   },
 
   /**
