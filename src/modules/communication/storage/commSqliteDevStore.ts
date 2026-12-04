@@ -935,10 +935,10 @@ export const commSqliteDevStore = {
       .prepare(
         `SELECT * FROM comm_messages
          WHERE organization_id = ? AND conversation_id = ?
-         ORDER BY created_at ASC LIMIT ?`
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`
       )
       .all(organizationId, conversationId, safeLimit);
-    return rows.map(mapMessage);
+    return rows.map(mapMessage).reverse();
   },
 
   findMessageByIdempotencyKey(organizationId: string, idempotencyKey: string): CommMessage | null {

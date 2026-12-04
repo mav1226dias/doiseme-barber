@@ -699,7 +699,7 @@ export const commRepository = {
       .select('*')
       .eq('organization_id', organizationId)
       .eq('conversation_id', conversationId)
-      .order('created_at', { ascending: true })
+      .order('created_at', { ascending: false })
       .limit(safeLimit);
 
     if (error) {
@@ -707,7 +707,7 @@ export const commRepository = {
         commSqliteDevStore.listMessages(organizationId, conversationId, safeLimit)
       );
     }
-    return (data || []) as CommMessage[];
+    return ((data || []) as CommMessage[]).reverse();
   },
 
   async findMessageByIdempotencyKey(

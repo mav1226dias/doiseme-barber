@@ -958,6 +958,7 @@ export const masterProspectingService = {
       channelName: string | null;
       phoneE164: string | null;
       riskAccepted: boolean;
+      webhookBaseUrl: string | null;
     };
     daily: DailyOutreachTracker;
     scheduler: {
@@ -1021,7 +1022,8 @@ export const masterProspectingService = {
         channelId: evoChannel?.id || null,
         channelName: evoChannel?.display_name || null,
         phoneE164: evoChannel?.phone_e164 || null,
-        riskAccepted: Boolean(evoChannel?.risk_ack_accepted_at)
+        riskAccepted: Boolean(evoChannel?.risk_ack_accepted_at),
+        webhookBaseUrl: resolvePublicWebhookBaseUrl() || null
       },
       daily,
       scheduler: {
@@ -1378,6 +1380,15 @@ export const masterProspectingService = {
         dispatched: false,
         reasonCode: 'ORG_NOT_SELECTED',
         message: 'Selecione o estabelecimento comercial com chip conectado antes de disparar.'
+      };
+    }
+
+    if (!cfg.enabled) {
+      return {
+        dispatched: false,
+        reasonCode: 'PROSPECTING_DISABLED',
+        message:
+          'Marque e salve "Ativar Luna (Assistente Comercial Virtual da Doiseme)" antes de disparar para que a Luna responda aos leads.'
       };
     }
 
@@ -1895,15 +1906,39 @@ export const masterProspectingService = {
         return { handled: true, replied: false, reason: 'CONTACT_SUPPRESSED' };
       }
 
-      // Load full recent memory (up to 24 messages) so Luna conducts multi-turn consultative selling without repeating questions
+      // Load latest messages and isolate current B2B prospecting session so prior legacy barbershop messages never pollute Luna's memory
       const recentMsgs = await commRepository.listMessages(
         params.channel.organization_id,
         params.conversation.id,
-        30
+        60
       );
+      const leadAnchorMs = Number.isFinite(Date.parse(lead.createdAt))
+        ? Date.parse(lead.createdAt) - 120_000
+        : 0;
+      const firstB2bMsg = recentMsgs.find(
+        (m) => m.metadata_json && (m.metadata_json as Record<string, unknown>).b2b_prospecting === true
+      );
+      const sessionStartMs =
+        firstB2bMsg && Number.isFinite(Date.parse(firstB2bMsg.created_at))
+          ? Date.parse(firstB2bMsg.created_at) - 60_000
+          : leadAnchorMs;
+
       const history = recentMsgs
-        .filter((m) => m.id !== params.inboundMessage.id && m.body?.trim())
-        .slice(-16)
+        .filter((m) => {
+          if (m.id === params.inboundMessage.id || !m.body?.trim()) return false;
+          const meta =
+            m.metadata_json && typeof m.metadata_json === 'object'
+              ? (m.metadata_json as Record<string, unknown>)
+              : null;
+          if (m.direction === 'outbound' && m.actor_type === 'automation' && !meta?.b2b_prospecting) {
+            return false;
+          }
+          if (sessionStartMs > 0 && Number.isFinite(Date.parse(m.created_at))) {
+            return Date.parse(m.created_at) >= sessionStartMs;
+          }
+          return true;
+        })
+        .slice(-20)
         .map((m) => ({
           role: (m.direction === 'outbound' ? 'assistant' : 'user') as 'assistant' | 'user',
           text: m.body

@@ -991,6 +991,24 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       organizationId: b2bCommercialAdmin.organizationId
     });
 
+    await masterProspectingService.ingestLeads(
+      [{ businessName: 'Salão Teste Paused', phone: '41955559999', city: 'Curitiba' }],
+      'manual'
+    );
+    const pausedDispatch = await masterProspectingService.dispatchNextOutreach({
+      bypassCadenceCheck: true
+    });
+    assert.equal(pausedDispatch.dispatched, false);
+    assert.equal(pausedDispatch.reasonCode, 'PROSPECTING_DISABLED');
+
+    const inactiveBlocked = await communicationService.enqueueInactiveClientsReengagement({
+      organizationId: b2bCommercialAdmin.organizationId,
+      businessName: 'Barbearia Administração Teste',
+      clients: [{ id: 'client-1', name: 'João', phone: '41955558888', lastDate: '2026-10-01' }]
+    });
+    assert.equal(inactiveBlocked.ok, false);
+    assert.equal(inactiveBlocked.reason, 'DEDICATED_TO_B2B_PROSPECTING');
+
     await communicationService.processEvolutionWebhook({
       channelId: adminChannel.id,
       incomingSecret: adminSecret,
@@ -1154,6 +1172,177 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       'GEMINI_TEMPORARILY_UNAVAILABLE'
     );
   });
+
+  it('10. preserves latest B2B multi-turn memory even when conversation has 40+ older legacy barbershop messages', async () => {
+    const commercialSecret = 'whsec_b2b_mem_01';
+    const commercialChannel = await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'comm_b2b_mem_01',
+      phone: '41911110077',
+      secret: commercialSecret
+    });
+
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      ownerAlertWhatsapp: '41999990000',
+      engageAllInboundOnChannel: true
+    });
+
+    const leadPhone = '5541944441111';
+    const nowBase = Date.parse('2026-12-04T15:00:00.000Z');
+    const contact = await commRepository.upsertContact({
+      id: 'contact-mem-legacy',
+      organization_id: b2bCommercialAdmin.organizationId,
+      phone_e164: leadPhone,
+      name: 'Marcus Teste',
+      email: null,
+      client_id: null,
+      source_product: 'manual',
+      opt_in_status: 'unknown',
+      consent_source: null,
+      consent_at: null,
+      opted_out_at: null,
+      opt_out_reason: null,
+      suppressed: false,
+      suppressed_at: null,
+      metadata_json: {},
+      created_at: new Date(nowBase - 86_400_000).toISOString(),
+      updated_at: new Date(nowBase - 86_400_000).toISOString()
+    });
+    const conv = await commRepository.upsertConversation({
+      id: 'conv-mem-legacy',
+      organization_id: b2bCommercialAdmin.organizationId,
+      channel_id: commercialChannel.id,
+      contact_id: contact.id,
+      control_state: 'BOT_ACTIVE',
+      assigned_user_id: null,
+      human_paused_until: null,
+      takeover_reason: null,
+      source_product: 'manual',
+      last_inbound_at: null,
+      last_outbound_at: null,
+      last_message_at: null,
+      unread_count: 0,
+      created_at: new Date(nowBase - 86_400_000).toISOString(),
+      updated_at: new Date(nowBase - 86_400_000).toISOString()
+    });
+
+    // Seed 40 legacy barbershop messages (> old limit 30!)
+    for (let i = 1; i <= 40; i += 1) {
+      const ts = new Date(nowBase - (100 - i) * 60_000).toISOString();
+      await commRepository.insertMessageIdempotent({
+        id: `legacy-msg-${i}`,
+        organization_id: b2bCommercialAdmin.organizationId,
+        conversation_id: conv.id,
+        channel_id: commercialChannel.id,
+        contact_id: contact.id,
+        provider: 'evolution',
+        external_message_id: null,
+        direction: i % 2 === 1 ? 'inbound' : 'outbound',
+        message_type: 'text',
+        body: i % 2 === 1 ? `Oi barbearia ${i}` : `Seja bem-vindo a Doiseme Barber Shop ${i}`,
+        template_name: null,
+        template_category: null,
+        status: i % 2 === 1 ? 'received' : 'sent',
+        error_code: null,
+        error_message: null,
+        actor_type: i % 2 === 1 ? 'contact' : 'automation',
+        actor_user_id: null,
+        idempotency_key: `legacy-key-${i}`,
+        metadata_json: {},
+        created_at: ts,
+        updated_at: ts
+      });
+    }
+
+    setEvolutionAdapterFetchForTests(async (input) => {
+      if (String(input).includes('/message/sendText/')) {
+        return makeJsonResponse({ key: { id: `MEM_OUT_${Date.now()}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    const historiesSeen: Array<Array<{ role: 'assistant' | 'user'; text: string }>> = [];
+    setMasterProspectingAiGeneratorForTests(async (input) => {
+      historiesSeen.push(input.history);
+      if (input.latestUserMessage.includes('agenda virtual')) {
+        return {
+          reply: 'Entendi, você já usa uma agenda virtual. Tem algum ponto nela que te atrapalha hoje?',
+          stage: 'qualifying',
+          decisionMakerStatus: 'decision_maker',
+          handoffToOwner: false,
+          shouldPauseAutomation: false,
+          summaryForOwner: 'Usa agenda virtual.',
+          discoveredContactName: 'Marcus'
+        };
+      }
+      return {
+        reply: 'Sou a Luna, da Doiseme. Você cuida da agenda por aí?',
+        stage: 'qualifying',
+        decisionMakerStatus: 'decision_maker',
+        handoffToOwner: false,
+        shouldPauseAutomation: false,
+        summaryForOwner: 'Turno inicial.',
+        discoveredContactName: 'Marcus'
+      };
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: commercialChannel.id,
+      incomingSecret: commercialSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_b2b_mem_01',
+        data: {
+          key: { id: 'B2B_MEM_1', fromMe: false, remoteJid: `${leadPhone}@s.whatsapp.net` },
+          pushName: 'Marcus Teste',
+          message: { conversation: 'Sou sim' }
+        }
+      }
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: commercialChannel.id,
+      incomingSecret: commercialSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_b2b_mem_01',
+        data: {
+          key: { id: 'B2B_MEM_2', fromMe: false, remoteJid: `${leadPhone}@s.whatsapp.net` },
+          pushName: 'Marcus Teste',
+          message: { conversation: 'Tenho uma agenda virtual' }
+        }
+      }
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: commercialChannel.id,
+      incomingSecret: commercialSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_b2b_mem_01',
+        data: {
+          key: { id: 'B2B_MEM_3', fromMe: false, remoteJid: `${leadPhone}@s.whatsapp.net` },
+          pushName: 'Marcus Teste',
+          message: { conversation: 'As vezes dá conflito de horário' }
+        }
+      }
+    });
+
+    assert.equal(historiesSeen.length, 3);
+    const thirdTurnHistory = historiesSeen[2];
+    assert.ok(thirdTurnHistory.some((h) => h.role === 'user' && h.text === 'Tenho uma agenda virtual'));
+    assert.ok(
+      thirdTurnHistory.some(
+        (h) => h.role === 'assistant' && h.text.includes('já usa uma agenda virtual')
+      )
+    );
+    assert.equal(
+      thirdTurnHistory.some((h) => h.text.includes('Doiseme Barber Shop')),
+      false
+    );
+  });
 });
+
 
 

@@ -199,6 +199,7 @@ interface ProspectingStateResponse {
     channelName: string | null;
     phoneE164: string | null;
     riskAccepted: boolean;
+    webhookBaseUrl?: string | null;
   };
   daily: {
     dateStr: string;
@@ -1013,18 +1014,25 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           {/* Left: Channel, Scheduler, 5 Approaches & Playbook */}
           <div className="xl:col-span-7 space-y-6">
             <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
-                <label className="flex items-center gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={configDraft.enabled}
-                    onChange={(e) => setConfigDraft({ ...configDraft, enabled: e.target.checked })}
-                    className="w-4 h-4 rounded border-zinc-300"
-                  />
-                  <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                    Ativar Luna (Assistente Comercial Virtual da Doiseme) no WhatsApp selecionado
-                  </span>
-                </label>
+              <div className="space-y-2 pb-4 border-b border-zinc-100 dark:border-zinc-800">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label className="flex items-center gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={configDraft.enabled}
+                      onChange={(e) => setConfigDraft({ ...configDraft, enabled: e.target.checked })}
+                      className="w-4 h-4 rounded border-zinc-300"
+                    />
+                    <span className="text-sm font-bold text-zinc-900 dark:text-white">
+                      Ativar Luna (Assistente Comercial Virtual da Doiseme) no WhatsApp selecionado
+                    </span>
+                  </label>
+                </div>
+                {configDraft.organizationId && !configDraft.enabled && (
+                  <p className="text-xs text-amber-700 dark:text-amber-400">
+                    Luna está pausada no momento: o bot de barbearia continua bloqueado neste número, mas você precisa marcar e salvar esta opção para a Luna responder quando os leads retornarem.
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1072,10 +1080,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   {configDraft.organizationId && (
                     <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-relaxed">
                       {state?.config.organizationId === configDraft.organizationId
-                        ? 'Proteção ativa: enquanto este perfil estiver selecionado na Prospecção IA, o bot padrão de barbearia/agendamentos deste número fica automaticamente bloqueado (mesmo com a Luna pausada).'
+                        ? 'Proteção ativa: enquanto este perfil estiver selecionado na Prospecção IA, o bot padrão de barbearia/agendamentos e o reengajamento de inativos deste número ficam automaticamente bloqueados (mesmo com a Luna pausada).'
                         : 'Ao salvar este perfil na prospecção, o bot padrão de barbearia/agendamentos deste número será bloqueado automaticamente.'}
                     </p>
                   )}
+                  {state?.channelStatus.webhookBaseUrl &&
+                    typeof window !== 'undefined' &&
+                    state.channelStatus.webhookBaseUrl !== window.location.origin && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-400 leading-relaxed">
+                        Webhook WhatsApp configurado para: <span className="font-mono">{state.channelStatus.webhookBaseUrl}</span> — envie este código atualizado para o GitHub/Vercel para que as respostas no WhatsApp usem as travas e a Luna atualizadas.
+                      </p>
+                    )}
                 </div>
 
                 <div>

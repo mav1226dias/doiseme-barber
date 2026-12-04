@@ -16,6 +16,7 @@ import type {
   CommSettings
 } from '../types.js';
 import { isWithinQuietHours } from './botEngine.js';
+import { masterProspectingService } from './masterProspectingService.js';
 import { normalizePhoneE164 } from './providerCatalog.js';
 
 export const INACTIVE_DISPATCH_INTERVAL_MS = 60_000;
@@ -361,6 +362,20 @@ export async function enqueueInactiveClientsReengagement(params: {
   ip?: string | null;
   now?: Date;
 }): Promise<EnqueueInactiveBatchResult> {
+  if (await masterProspectingService.isOrganizationDedicatedToProspecting(params.organizationId)) {
+    return {
+      ok: false,
+      reason: 'DEDICATED_TO_B2B_PROSPECTING',
+      queuedCount: 0,
+      skippedCount: params.clients.length,
+      skippedReasons: { DEDICATED_TO_B2B_PROSPECTING: params.clients.length },
+      dispatchedFirst: false,
+      pendingCount: 0,
+      nextEligibleAt: null,
+      intervalMs: INACTIVE_DISPATCH_INTERVAL_MS
+    };
+  }
+
   const now = params.now || new Date();
   const nowMs = now.getTime();
   const settings = await getDefaultSettings(params.organizationId);
@@ -637,6 +652,18 @@ export async function processNextDueInactiveDispatch(params: {
       const bSched = Date.parse(b.next_retry_at || b.created_at) || 0;
       return aSched - bSched;
     });
+
+  if (await masterProspectingService.isOrganizationDedicatedToProspecting(params.organizationId)) {
+    return {
+      dispatched: false,
+      skippedReason: 'DEDICATED_TO_B2B_PROSPECTING',
+      errorMessage:
+        'Perfil selecionado exclusivamente para Prospecção IA; reengajamento de barbearia bloqueado.',
+      waitMs: 0,
+      nextEligibleAt: null,
+      pendingCount: pendingList.length
+    };
+  }
 
   const lastSentMs = getLastInactiveSentMs(events);
 

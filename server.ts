@@ -88,6 +88,7 @@ import {
   buildInactiveClientBookingMessage,
   normalizeInactiveWhatsAppConfig
 } from './src/modules/communication/core/communicationService.js';
+import { masterProspectingService } from './src/modules/communication/core/masterProspectingService.js';
 import {
   EVOLUTION_KEEPALIVE_DEFAULT_COOLDOWN_MS,
   EVOLUTION_KEEPALIVE_INTERVAL_MS,
@@ -11046,6 +11047,7 @@ async function startServer() {
     for (const shop of shops || []) {
       if (shop.is_blocked) continue;
       if (shop.expires_at && new Date(shop.expires_at) < new Date()) continue;
+      if (await masterProspectingService.isOrganizationDedicatedToProspecting(shop.id)) continue;
 
       try {
         const rawConfig = await getRawShopConfig(shop.id);

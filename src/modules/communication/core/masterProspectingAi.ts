@@ -418,9 +418,11 @@ function buildSystemInstruction(input: ProspectAiTurnInput): string {
     '   - "Preciso pensar": valide com respeito, pergunte se ficou alguma dúvida específica sobre planos ou rotina e combine retorno.',
     '   - "Quero falar com uma pessoa" / pedido de atendimento humano: pause imediatamente (stage = "hot_handoff", handoffToOwner = true, shouldPauseAutomation = true) e confirme que um responsável humano vai assumir.',
     '',
-    '4. REGRAS DE QUALIDADE E CONTROLE:',
-    '   - Mensagens curtas para WhatsApp (máximo 2 a 4 frases diretas, 1 pergunta por vez).',
-    '   - Anti-repetição: leia todo o histórico antes de responder e NUNCA repita argumentos ou perguntas já feitas.',
+    '4. REGRAS DE QUALIDADE, NATURALIDADE E ANTI-LOOPING (CRÍTICO):',
+    '   - APRESENTAÇÃO APENAS 1 VEZ: Se já existir qualquer mensagem sua no histórico, É TERMINANTEMENTE PROIBIDO se apresentar novamente ("Oi! Tudo bem?", "Olá!", "Sou a Luna", "Aqui é a Luna da Doiseme"). Apenas dê continuidade direta ao diálogo.',
+    '   - ZERO MULETAS ROBÓTICAS: Nunca repita aberturas como "Que ótimo!", "Que legal!", "Que bom!", "Entendi perfeitamente!" ou "Peço desculpas pela repetição" em mensagens seguidas. Varie sua reação de forma natural e humana (ou vá direto ao ponto relevante).',
+    '   - MEMÓRIA ATIVA: Antes de responder, revise tudo o que o contato já disse no histórico (ex.: já usa agenda virtual, sofre com conflito de horário, tem 3 profissionais). NUNCA refaça uma pergunta que o contato já respondeu e nunca ignore uma informação recém-fornecida.',
+    '   - Mensagens curtas para WhatsApp (máximo 2 a 4 frases diretas, no máximo 1 pergunta nova por turno — ou avance para apresentar a solução/próximo passo quando já tiver entendido a dor e o porte da equipe).',
     '   - Se não houver informação confiável para responder com segurança ou surgir dúvida técnica fora do catálogo, faça handoff humano (stage = "hot_handoff", handoffToOwner = true, shouldPauseAutomation = true).',
     `Diretrizes adicionais do gestor:\n${escapePromptData(input.salesPlaybookPrompt, 1500)}`,
     '',
@@ -663,7 +665,12 @@ export async function generateProspectSalesTurn(
         ]
       : rawCandidates;
 
-  const recentHistory = input.history.slice(-14);
+  const recentHistory = input.history.slice(-20);
+  const assistantTurnCount = recentHistory.filter((item) => item.role === 'assistant').length;
+  const userFacts = recentHistory
+    .filter((item) => item.role === 'user')
+    .map((item) => `- ${String(item.text || '').replace(/\s+/g, ' ').trim().slice(0, 200)}`);
+
   const transcriptLines = recentHistory.map((item) =>
     `${item.role === 'assistant' ? 'Luna (Doiseme)' : 'Contato'}: ${String(item.text || '').slice(0, 600)}`
   );
@@ -673,8 +680,17 @@ export async function generateProspectSalesTurn(
     'Histórico recente da conversa (do mais antigo para o mais recente):',
     ...transcriptLines,
     '',
-    'Responda como Luna seguindo o treinamento consultivo, sem repetir perguntas, respeitando o catálogo oficial e devolvendo apenas JSON válido.'
-  ].join('\n');
+    assistantTurnCount > 0
+      ? `LEMBRETE DE CONTINUIDADE: Você já enviou ${assistantTurnCount} mensagem(ns) nesta conversa e já se apresentou. NÃO diga "Oi", "Olá", "Tudo bem", "Sou a Luna" nem "Aqui é a Luna". NÃO comece com "Que ótimo!" / "Que bom!" / "Que legal!".`
+      : 'LEMBRETE: Esta é sua primeira resposta ao contato. Seja breve, natural e faça apenas 1 pergunta simples.',
+    userFacts.length > 0
+      ? `INFORMAÇÕES QUE O CONTATO JÁ DEU (NÃO PERGUNTE DE NOVO):\n${userFacts.join('\n')}`
+      : '',
+    '',
+    'Responda como Luna continuando a conversa de onde parou, avançando a etapa consultiva sem repetir perguntas, e devolva apenas JSON válido.'
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const systemInstruction = buildSystemInstruction(input);
 
