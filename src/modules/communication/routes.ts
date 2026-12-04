@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { CommDomainError } from './types.js';
 import { resolveVerifiedActor, type AuthenticatedCommActor } from './core/permissions.js';
 import { communicationService } from './core/communicationService.js';
+import { masterProspectingService } from './core/masterProspectingService.js';
 
 export interface CommunicationRouterDeps {
   authenticateToken: (req: Request, res: Response, next: NextFunction) => void;
@@ -144,6 +145,63 @@ const sendManualTemplateSchema = z.object({
   template_category: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
   body_parameters: z.array(z.string().trim().min(1).max(1024)).max(20).optional(),
   idempotency_key: z.string().trim().max(160).nullable().optional()
+});
+
+const masterProspectingConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  organizationId: z.string().trim().max(80).optional(),
+  ownerAlertWhatsapp: z.string().trim().max(32).optional(),
+  offerUrl: z.string().trim().max(300).optional(),
+  trialDays: z.number().int().min(1).max(60).optional(),
+  dailyOutreachLimit: z.number().int().min(1).max(60).optional(),
+  minDelayMinutes: z.number().int().min(1).max(60).optional(),
+  businessHoursStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  businessHoursEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  timezone: z.string().trim().min(2).max(60).optional(),
+  maxAiTurnsPerLead: z.number().int().min(2).max(15).optional(),
+  engageAllInboundOnChannel: z.boolean().optional(),
+  firstApproachTemplate: z.string().trim().min(5).max(1200).optional(),
+  salesPlaybookPrompt: z.string().trim().min(10).max(3000).optional()
+});
+
+const prospectLeadItemSchema = z.object({
+  businessName: z.string().trim().max(100),
+  phone: z.string().trim().max(32),
+  city: z.string().trim().max(80).optional(),
+  neighborhood: z.string().trim().max(80).optional(),
+  notes: z.string().trim().max(300).optional()
+});
+
+const ingestProspectLeadsSchema = z.object({
+  source: z.enum(['manus', 'manual', 'csv']).optional(),
+  leads: z.array(prospectLeadItemSchema).min(1).max(100)
+});
+
+const updateProspectLeadStatusSchema = z.object({
+  status: z.enum([
+    'queued',
+    'contacted',
+    'talking',
+    'hot_handoff',
+    'converted',
+    'opted_out',
+    'closed'
+  ])
+});
+
+const testProspectAiSchema = z.object({
+  businessName: z.string().trim().max(100).optional(),
+  city: z.string().trim().max(80).optional(),
+  message: z.string().trim().min(1).max(1000),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['assistant', 'user']),
+        text: z.string().trim().max(1000)
+      })
+    )
+    .max(10)
+    .optional()
 });
 
 function getClientIp(req: Request): string {
@@ -392,6 +450,52 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
       sendCommError(res, err);
     }
   });
+
+  // External Manus / Prospecting Lead Ingestion Webhook (authenticated via SHA-256 rotated token)
+  router.post(
+    '/comm/webhooks/b2b-prospecting/ingest',
+    webhookGlobalIpRateLimiter,
+    async (req, res) => {
+      try {
+        const rawHeader = req.headers['x-prospecting-token'];
+        const authHeader = req.headers.authorization;
+        let incomingToken =
+          typeof rawHeader === 'string'
+            ? rawHeader.trim()
+            : Array.isArray(rawHeader) && typeof rawHeader[0] === 'string'
+              ? rawHeader[0].trim()
+              : '';
+        if (!incomingToken && typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+          incomingToken = authHeader.slice(7).trim();
+        }
+
+        const tokenValid = await masterProspectingService.verifyIngestToken(incomingToken);
+        if (!tokenValid) {
+          deps.recordSecurityEvent?.('B2B_PROSPECTING_INGEST_UNAUTHORIZED', req);
+          throw new CommDomainError(
+            401,
+            'PROSPECTING_TOKEN_INVALID',
+            'Token de ingestão de leads inválido ou ausente.'
+          );
+        }
+
+        const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+        const normalizedPayload = Array.isArray((rawBody as any).leads)
+          ? rawBody
+          : { leads: [rawBody] };
+        const parsed = ingestProspectLeadsSchema.parse(normalizedPayload);
+        const result = await masterProspectingService.ingestLeads(parsed.leads, 'manus');
+        res.status(200).json({
+          accepted: true,
+          addedCount: result.addedCount,
+          duplicateCount: result.duplicateCount,
+          invalidCount: result.invalidCount
+        });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
 
   router.use('/comm', commRateLimiter, deps.authenticateToken);
 
@@ -1081,6 +1185,142 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
           files: includedFiles,
           sql: parts.join('\n\n-- =============================================================================\n\n')
         });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  // Master-only B2B Commercial Prospecting AI & Lead Queue
+  router.get(
+    '/admin/master/prospecting/state',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (_req, res) => {
+      try {
+        const state = await masterProspectingService.getPublicState();
+        res.json(state);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.put(
+    '/admin/master/prospecting/config',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const parsed = masterProspectingConfigSchema.parse(req.body || {});
+        const config = await masterProspectingService.updateConfig(parsed);
+        res.json({ config });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/master/prospecting/ingest-token/rotate',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (_req, res) => {
+      try {
+        const result = await masterProspectingService.rotateIngestToken();
+        res.json(result);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/master/prospecting/leads',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const parsed = ingestProspectLeadsSchema.parse(req.body || {});
+        const result = await masterProspectingService.ingestLeads(
+          parsed.leads,
+          parsed.source || 'manual'
+        );
+        res.status(201).json(result);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.patch(
+    '/admin/master/prospecting/leads/:leadId/status',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const parsed = updateProspectLeadStatusSchema.parse(req.body || {});
+        const lead = await masterProspectingService.updateLeadStatus(
+          String(req.params.leadId || ''),
+          parsed.status
+        );
+        res.json({ lead });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.delete(
+    '/admin/master/prospecting/leads/:leadId',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        await masterProspectingService.deleteLead(String(req.params.leadId || ''));
+        res.json({ success: true });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/master/prospecting/dispatch-next',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const leadId = typeof req.body?.leadId === 'string' ? req.body.leadId : null;
+        const bypassCadenceCheck = Boolean(req.body?.bypassCadenceCheck);
+        const outcome = await masterProspectingService.dispatchNextOutreach({
+          leadId,
+          bypassCadenceCheck
+        });
+        res.json(outcome);
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/master/prospecting/test-ai',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const parsed = testProspectAiSchema.parse(req.body || {});
+        const decision = await masterProspectingService.testSalesAgentSimulation(parsed);
+        res.json({ decision });
       } catch (err) {
         sendCommError(res, err);
       }

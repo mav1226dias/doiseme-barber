@@ -83,6 +83,7 @@ import {
   dispatchDigitalMenuOrderPhaseNotification,
   type OrderPhaseDispatchResult
 } from './botOrderNotifications.js';
+import { masterProspectingService } from './masterProspectingService.js';
 import {
   INACTIVE_DISPATCH_INTERVAL_MS,
   INACTIVE_PREPROGRAMMED_TEMPLATES,
@@ -3635,16 +3636,27 @@ export const communicationService = {
 
         let botReplied = false;
         if (msgCreated && direction === 'inbound' && persistedInboundMsg) {
-          const orgSettings = await commRepository.getSettings(channel.organization_id);
-          const botOutcome = await processInboundBotReply({
+          const b2bOutcome = await masterProspectingService.handleInboundMessageIfActive({
             channel: effectiveChannel,
             contact,
             conversation,
             inboundMessage: persistedInboundMsg,
-            settings: orgSettings,
             ip: params.ip
           });
-          botReplied = botOutcome.replied;
+          if (b2bOutcome.handled) {
+            botReplied = b2bOutcome.replied;
+          } else {
+            const orgSettings = await commRepository.getSettings(channel.organization_id);
+            const botOutcome = await processInboundBotReply({
+              channel: effectiveChannel,
+              contact,
+              conversation,
+              inboundMessage: persistedInboundMsg,
+              settings: orgSettings,
+              ip: params.ip
+            });
+            botReplied = botOutcome.replied;
+          }
         } else if (
           msgCreated &&
           direction === 'outbound' &&

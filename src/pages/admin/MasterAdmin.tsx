@@ -11,6 +11,7 @@ import { SEGMENTS, getSegment } from '../../lib/segments';
 import { useBusinessConfig } from '../../hooks/useBusinessConfig';
 import { SegmentIcon } from '../../components/SegmentIcon';
 import MasterAffiliatesTab from '../../components/MasterAffiliatesTab';
+import MasterProspectingTab from '../../components/MasterProspectingTab';
 import { getSessionAuth, getHomePathForRole, clearSessionStorage } from '../../lib/auth';
 
 const PLAN_OPTIONS = [
@@ -34,7 +35,7 @@ export default function MasterAdmin() {
   const initialSession = getSessionAuth();
   const isAuthorizedSession = initialSession.isAuthenticated && initialSession.role === 'master';
   const [masterVerified, setMasterVerified] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'admins' | 'sales' | 'affiliates' | 'settings'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'admins' | 'sales' | 'affiliates' | 'prospecting' | 'settings'>('overview');
   const [quickSwitchShopId, setQuickSwitchShopId] = useState<string>('');
   const [salesChannelsData, setSalesChannelsData] = useState<{
     summary: {
@@ -1463,6 +1464,18 @@ export default function MasterAdmin() {
             >
               <Handshake className="w-3.5 h-3.5" />
               Afiliados
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('prospecting')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'prospecting'
+                  ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-white shadow-sm'
+                  : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-white'
+              }`}
+            >
+              <Bot className="w-3.5 h-3.5" />
+              Prospecção IA
             </button>
             <button
               type="button"
@@ -3735,6 +3748,14 @@ export default function MasterAdmin() {
 
       {/* TAB 4: AFFILIATES & RECURRING COMMISSIONS */}
       {activeTab === 'affiliates' && <MasterAffiliatesTab />}
+
+      {/* TAB 5: B2B PROSPECTING AI (MASTER ONLY) */}
+      {activeTab === 'prospecting' && (
+        <MasterProspectingTab
+          shops={shops}
+          onImpersonateShop={(shop) => handleEnterDashboard(typeof shop === 'string' ? shop : shop.id)}
+        />
+      )}
 
       <div className="bg-amber-50 dark:bg-amber-900/10 p-6 rounded-2xl border border-amber-100 dark:border-amber-900/30 flex items-start gap-4">
         <div className="w-10 h-10 bg-amber-500/20 rounded-xl flex items-center justify-center text-amber-600 flex-shrink-0">
