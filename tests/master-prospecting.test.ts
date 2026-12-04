@@ -10,9 +10,12 @@ import {
   setRandomOutreachIntervalForTests
 } from '../src/modules/communication/core/masterProspectingService.js';
 import {
+  generateProspectSalesTurn,
   hasServerGeminiApiKey,
   mapGeminiSdkError,
+  resolveCandidateGeminiApiKeys,
   resolveServerGeminiApiKey,
+  setGeminiClientFactoryForTests,
   setMasterProspectingAiGeneratorForTests,
   type ProspectAiTurnInput
 } from '../src/modules/communication/core/masterProspectingAi.js';
@@ -46,7 +49,9 @@ const SAVED_ENV_KEYS = [
   'EVOLUTION_API_URL',
   'EVOLUTION_API_KEY',
   'COMM_WEBHOOK_PUBLIC_URL',
-  'GEMINI_API_KEY'
+  'GEMINI_API_KEY',
+  'GOOGLE_GEMINI_API_KEY',
+  'GEMINI_PROSPECTING_API_KEY'
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -96,9 +101,12 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     process.env.EVOLUTION_API_KEY = 'secret-evo-b2b-key-123456';
     process.env.COMM_WEBHOOK_PUBLIC_URL = 'https://doisemepro.vercel.app';
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_GEMINI_API_KEY;
+    delete process.env.GEMINI_PROSPECTING_API_KEY;
 
     setEvolutionAdapterFetchForTests(null);
     setMasterProspectingAiGeneratorForTests(null);
+    setGeminiClientFactoryForTests(null);
     setBotOrganizationContextLoaderForTests(null);
     setRandomOutreachIntervalForTests(null);
     setProspectingClockForTests(null);
@@ -108,6 +116,7 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
   afterEach(() => {
     setEvolutionAdapterFetchForTests(null);
     setMasterProspectingAiGeneratorForTests(null);
+    setGeminiClientFactoryForTests(null);
     setBotOrganizationContextLoaderForTests(null);
     setRandomOutreachIntervalForTests(null);
     setProspectingClockForTests(null);
@@ -549,7 +558,21 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       'primary_key_123'
     );
 
+    assert.equal(
+      resolveServerGeminiApiKey({
+        GOOGLE_GEMINI_API_KEY: '"quoted_secret_123" '
+      }),
+      'quoted_secret_123'
+    );
+
     assert.equal(mapGeminiSdkError({ status: 403, message: 'PERMISSION_DENIED' }).code, 'GEMINI_AUTH_FAILED');
+    assert.equal(
+      mapGeminiSdkError({
+        message:
+          '{"error":{"code":401,"message":"API key not valid.","status":"UNAUTHENTICATED","details":[{"reason":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}]}}'
+      }).code,
+      'GEMINI_AUTH_FAILED'
+    );
     assert.equal(mapGeminiSdkError({ status: 400, message: 'INVALID_ARGUMENT: test' }).code, 'GEMINI_BAD_REQUEST');
     assert.equal(mapGeminiSdkError(new Error('fetch failed')).code, 'GEMINI_NETWORK_ERROR');
   });
@@ -922,4 +945,215 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.equal(finalState.analytics.funnel.paymentsFormalized, 1);
     assert.equal(finalState.analytics.rates.goalReached, false); // Honest: < 20 conversations sample
   });
+
+  it('8. suppresses default barbearia/tenant bot completely while profile is selected for prospecting (even paused, non-lead, or self-chat) and restores it when deselected', async () => {
+    const adminSecret = 'whsec_admin_shield_01';
+    const adminChannel = await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'comm_admin_shield_01',
+      phone: '41911110099',
+      secret: adminSecret
+    });
+
+    await communicationService.updateSettings(b2bCommercialAdmin, {
+      quiet_hours_enabled: false,
+      timezone: 'America/Sao_Paulo'
+    });
+
+    setBotOrganizationContextLoaderForTests(async (orgId) => ({
+      organizationId: orgId,
+      businessName: 'Barbearia Administração Teste',
+      slug: 'admin-teste',
+      segment: 'barbershop',
+      address: 'Rua Teste, 50',
+      phone: '(41) 91111-0099',
+      mapsUrl: null,
+      bookingUrl: 'https://doisemepro.vercel.app/b/admin-teste',
+      storeUrl: null,
+      digitalMenuUrl: null,
+      services: [{ id: 's-corte', name: 'Corte Masculino', durationMinutes: 30, price: 45 }],
+      professionals: [{ id: 'p-1', name: 'Marcos' }],
+      openingHours: {}
+    }));
+
+    const sent: Array<{ number: string; text: string }> = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sent.push({ number: body.number, text: body.text });
+        return makeJsonResponse({ key: { id: `SHIELD_${sent.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    // Case A: Profile selected in Prospecção IA, but Luna is PAUSED (enabled: false)
+    await masterProspectingService.updateConfig({
+      enabled: false,
+      organizationId: b2bCommercialAdmin.organizationId
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: adminChannel.id,
+      incomingSecret: adminSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_admin_shield_01',
+        data: {
+          key: { id: 'SHIELD_MSG_1', fromMe: false, remoteJid: '5541955551111@s.whatsapp.net' },
+          pushName: 'Desconhecido 1',
+          message: { conversation: 'Oi, quero agendar um corte de cabelo' }
+        }
+      }
+    });
+    assert.equal(sent.length, 0);
+
+    // Case B: Profile selected and Luna enabled, engageAllInboundOnChannel = false, unknown contact
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      engageAllInboundOnChannel: false
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: adminChannel.id,
+      incomingSecret: adminSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_admin_shield_01',
+        data: {
+          key: { id: 'SHIELD_MSG_2', fromMe: false, remoteJid: '5541955552222@s.whatsapp.net' },
+          pushName: 'Desconhecido 2',
+          message: { conversation: 'Quero marcar horário amanhã' }
+        }
+      }
+    });
+    assert.equal(sent.length, 0);
+
+    // Case C: Self-chat slash command on selected prospecting profile MUST NOT run barbearia bot
+    await communicationService.processEvolutionWebhook({
+      channelId: adminChannel.id,
+      incomingSecret: adminSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_admin_shield_01',
+        data: {
+          key: { id: 'SHIELD_SELF_1', fromMe: true, remoteJid: '5541911110099@s.whatsapp.net' },
+          message: { conversation: '/ajuda' }
+        }
+      }
+    });
+    assert.equal(sent.length, 0);
+
+    // Case D: Once deselected from Prospecção IA (organizationId: ''), default barbearia bot resumes normally
+    await masterProspectingService.updateConfig({
+      enabled: false,
+      organizationId: ''
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: adminChannel.id,
+      incomingSecret: adminSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_admin_shield_01',
+        data: {
+          key: { id: 'SHIELD_MSG_3', fromMe: false, remoteJid: '5541955553333@s.whatsapp.net' },
+          pushName: 'Cliente Barbearia',
+          message: { conversation: 'Oi, quero agendar um corte' }
+        }
+      }
+    });
+    assert.ok(sent.length >= 1);
+  });
+
+  it('9. falls back across distinct configured Gemini API keys on 401 and falls back from 503 UNAVAILABLE to gemini-3.1-flash-lite', async () => {
+    process.env.GEMINI_API_KEY = 'AQ.invalid_platform_key_401';
+    process.env.GOOGLE_GEMINI_API_KEY = 'AQ.valid_secret_key_working';
+
+    assert.deepEqual(resolveCandidateGeminiApiKeys(), [
+      'AQ.invalid_platform_key_401',
+      'AQ.valid_secret_key_working'
+    ]);
+
+    const attemptedCalls: Array<{ apiKey: string; vertexai: boolean; model: string }> = [];
+    setGeminiClientFactoryForTests(({ apiKey, vertexai }) => {
+      return {
+        models: {
+          generateContent: async ({ model }: { model: string }) => {
+            attemptedCalls.push({ apiKey, vertexai, model });
+            if (apiKey === 'AQ.invalid_platform_key_401') {
+              const err: any = new Error(
+                '{"error":{"code":401,"message":"API key not valid.","status":"UNAUTHENTICATED","details":[{"reason":"ACCESS_TOKEN_TYPE_UNSUPPORTED"}]}}'
+              );
+              err.status = 401;
+              throw err;
+            }
+            if (model === 'gemini-4-hydrogen') {
+              const err: any = new Error(
+                '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}'
+              );
+              err.status = 503;
+              throw err;
+            }
+            return {
+              text: JSON.stringify({
+                reply: 'Oi! Sou a Luna, da Doiseme. Quem cuida dos agendamentos por aí?',
+                stage: 'qualifying',
+                decisionMakerStatus: 'unknown',
+                handoffToOwner: false,
+                shouldPauseAutomation: false,
+                summaryForOwner: 'Primeiro contato via fallback.'
+              })
+            };
+          }
+        }
+      } as any;
+    });
+
+    const decision1 = await generateProspectSalesTurn({
+      businessName: 'Salão Bela Vista',
+      businessType: 'salon',
+      city: 'Curitiba',
+      offerUrl: 'https://doisemepro.vercel.app/admin/register',
+      trialDays: 7,
+      salesPlaybookPrompt: 'Seja consultiva.',
+      history: [],
+      latestUserMessage: 'Oi, quem fala?'
+    });
+
+    assert.match(decision1.reply, /Luna/);
+    assert.ok(attemptedCalls.some((c) => c.apiKey === 'AQ.invalid_platform_key_401'));
+    assert.ok(
+      attemptedCalls.some(
+        (c) =>
+          c.apiKey === 'AQ.valid_secret_key_working' &&
+          c.vertexai === false &&
+          c.model === 'gemini-3.1-flash-lite'
+      )
+    );
+
+    // Next call remembers AQ.valid_secret_key_working directly (no repeated 401 on invalid key)
+    const callsBeforeSecond = attemptedCalls.length;
+    await generateProspectSalesTurn({
+      businessName: 'Salão Bela Vista',
+      businessType: 'salon',
+      city: 'Curitiba',
+      offerUrl: 'https://doisemepro.vercel.app/admin/register',
+      trialDays: 7,
+      salesPlaybookPrompt: 'Seja consultiva.',
+      history: [],
+      latestUserMessage: 'Quanto custa?'
+    });
+    const secondCalls = attemptedCalls.slice(callsBeforeSecond);
+    assert.equal(
+      secondCalls.some((c) => c.apiKey === 'AQ.invalid_platform_key_401'),
+      false
+    );
+
+    assert.equal(
+      mapGeminiSdkError({ status: 503, message: 'UNAVAILABLE: high demand' }).code,
+      'GEMINI_TEMPORARILY_UNAVAILABLE'
+    );
+  });
 });
+
+

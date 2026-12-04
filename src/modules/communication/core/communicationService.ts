@@ -3645,7 +3645,11 @@ export const communicationService = {
           });
           if (b2bOutcome.handled) {
             botReplied = b2bOutcome.replied;
-          } else {
+          } else if (
+            !(await masterProspectingService.isOrganizationDedicatedToProspecting(
+              channel.organization_id
+            ))
+          ) {
             const orgSettings = await commRepository.getSettings(channel.organization_id);
             const botOutcome = await processInboundBotReply({
               channel: effectiveChannel,
@@ -3718,41 +3722,47 @@ export const communicationService = {
           }
 
           if (isSelfChatMessage) {
-            const internalConfig = await getBotInternalAccessConfig(channel.organization_id);
-            if (internalConfig.enabled && internalConfig.allowSelfChatSlashCommands) {
-              if (looksLikeInternalTrigger) {
-                const orgSettings = await commRepository.getSettings(channel.organization_id);
-                const botOutcome = await processInboundBotReply({
-                  channel: effectiveChannel,
-                  contact: resolvedContact,
-                  conversation,
-                  inboundMessage: persistedInboundMsg,
-                  settings: orgSettings,
-                  ip: params.ip,
-                  internalAccessOverride: {
-                    mode: 'self_chat',
-                    role: 'manager',
-                    callerName: 'Canal da Empresa'
-                  }
+            const dedicatedToProspecting =
+              await masterProspectingService.isOrganizationDedicatedToProspecting(
+                channel.organization_id
+              );
+            if (!dedicatedToProspecting) {
+              const internalConfig = await getBotInternalAccessConfig(channel.organization_id);
+              if (internalConfig.enabled && internalConfig.allowSelfChatSlashCommands) {
+                if (looksLikeInternalTrigger) {
+                  const orgSettings = await commRepository.getSettings(channel.organization_id);
+                  const botOutcome = await processInboundBotReply({
+                    channel: effectiveChannel,
+                    contact: resolvedContact,
+                    conversation,
+                    inboundMessage: persistedInboundMsg,
+                    settings: orgSettings,
+                    ip: params.ip,
+                    internalAccessOverride: {
+                      mode: 'self_chat',
+                      role: 'manager',
+                      callerName: 'Canal da Empresa'
+                    }
+                  });
+                  botReplied = botOutcome.replied;
+                }
+              } else if (trimmedBody.startsWith('/')) {
+                await writeAudit({
+                  organizationId: channel.organization_id,
+                  actor: null,
+                  action: 'comm.bot.internal_slash_ignored',
+                  resourceType: 'comm_conversation',
+                  resourceId: conversation.id,
+                  status: 'denied',
+                  details: {
+                    channel_id: channel.id,
+                    reason_code: !internalConfig.enabled
+                      ? 'INTERNAL_MODE_DISABLED'
+                      : 'SELF_CHAT_DISABLED'
+                  },
+                  ip: params.ip
                 });
-                botReplied = botOutcome.replied;
               }
-            } else if (trimmedBody.startsWith('/')) {
-              await writeAudit({
-                organizationId: channel.organization_id,
-                actor: null,
-                action: 'comm.bot.internal_slash_ignored',
-                resourceType: 'comm_conversation',
-                resourceId: conversation.id,
-                status: 'denied',
-                details: {
-                  channel_id: channel.id,
-                  reason_code: !internalConfig.enabled
-                    ? 'INTERNAL_MODE_DISABLED'
-                    : 'SELF_CHAT_DISABLED'
-                },
-                ip: params.ip
-              });
             }
           } else if (trimmedBody.startsWith('/')) {
             await writeAudit({
@@ -4068,14 +4078,28 @@ export const communicationService = {
           });
 
           if (msgCreated) {
-            await processInboundBotReply({
+            const b2bOutcome = await masterProspectingService.handleInboundMessageIfActive({
               channel,
               contact,
               conversation,
               inboundMessage: persistedInboundMsg,
-              settings: orgSettings,
               ip: params.ip
             });
+            if (
+              !b2bOutcome.handled &&
+              !(await masterProspectingService.isOrganizationDedicatedToProspecting(
+                channel.organization_id
+              ))
+            ) {
+              await processInboundBotReply({
+                channel,
+                contact,
+                conversation,
+                inboundMessage: persistedInboundMsg,
+                settings: orgSettings,
+                ip: params.ip
+              });
+            }
           }
 
           processedCount += 1;

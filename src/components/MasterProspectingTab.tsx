@@ -1038,7 +1038,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       onChange={(e) => setConfigDraft({ ...configDraft, organizationId: e.target.value })}
                       className="flex-1 min-h-[44px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-base sm:text-sm bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
                     >
-                      <option value="">Selecione um perfil isolado para prospecção...</option>
+                      <option value="">Nenhum selecionado (liberar bot padrão dos perfis)</option>
                       {shops.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name} ({s.slug || s.id})
@@ -1067,6 +1067,13 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       {state.channelStatus.connected
                         ? `Canal Evolution pronto: ${state.channelStatus.channelName || 'WhatsApp'} (${formatBrPhone(state.channelStatus.phoneE164 || '')})`
                         : 'Nenhum canal Evolution conectado com termo aceito neste perfil.'}
+                    </p>
+                  )}
+                  {configDraft.organizationId && (
+                    <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                      {state?.config.organizationId === configDraft.organizationId
+                        ? 'Proteção ativa: enquanto este perfil estiver selecionado na Prospecção IA, o bot padrão de barbearia/agendamentos deste número fica automaticamente bloqueado (mesmo com a Luna pausada).'
+                        : 'Ao salvar este perfil na prospecção, o bot padrão de barbearia/agendamentos deste número será bloqueado automaticamente.'}
                     </p>
                   )}
                 </div>

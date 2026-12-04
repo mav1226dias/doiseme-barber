@@ -1776,8 +1776,20 @@ export const masterProspectingService = {
   },
 
   /**
+   * Returns true when this organization/profile is currently selected as the Master B2B prospecting channel.
+   * While selected here, the organization's default tenant/barbershop booking bot MUST NOT reply.
+   */
+  async isOrganizationDedicatedToProspecting(organizationId: string): Promise<boolean> {
+    if (!organizationId) return false;
+    const cfg = await this.getConfig();
+    return Boolean(cfg.organizationId && cfg.organizationId === organizationId);
+  },
+
+  /**
    * Intercepts inbound WhatsApp messages exclusively on the configured B2B commercial organization's channel.
    * Returns { handled: false } immediately for all other tenant accounts.
+   * While cfg.organizationId matches params.channel.organization_id, ALWAYS returns { handled: true }
+   * (even if paused or non-lead with engageAllInboundOnChannel=false) so the legacy/tenant barbearia bot never responds on this chip.
    */
   async handleInboundMessageIfActive(params: {
     channel: CommChannelRecord;
@@ -1787,8 +1799,12 @@ export const masterProspectingService = {
     ip?: string | null;
   }): Promise<{ handled: boolean; replied: boolean; reason?: string }> {
     const cfg = await this.getConfig();
-    if (!cfg.enabled || !cfg.organizationId || cfg.organizationId !== params.channel.organization_id) {
+    if (!cfg.organizationId || cfg.organizationId !== params.channel.organization_id) {
       return { handled: false, replied: false };
+    }
+
+    if (!cfg.enabled) {
+      return { handled: true, replied: false, reason: 'PROSPECTING_PAUSED_TENANT_BOT_SUPPRESSED' };
     }
 
     const bodyText = String(params.inboundMessage.body || '').trim();
@@ -1805,7 +1821,11 @@ export const masterProspectingService = {
 
       if (leadIdx < 0) {
         if (!cfg.engageAllInboundOnChannel) {
-          return { handled: false, replied: false };
+          return {
+            handled: true,
+            replied: false,
+            reason: 'NON_LEAD_IGNORED_TENANT_BOT_SUPPRESSED'
+          };
         }
         const contactName = params.contact.name?.trim() || 'Espaço Beleza Contato';
         const newLead = normalizeLeadRecord({

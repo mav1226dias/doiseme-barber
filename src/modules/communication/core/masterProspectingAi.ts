@@ -74,8 +74,15 @@ export function setMasterProspectingAiGeneratorForTests(
   testAiGeneratorOverride = fn;
 }
 
+function cleanEnvKeyValue(raw: string | undefined): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+}
+
 export function resolveServerGeminiApiKey(env: NodeJS.ProcessEnv = process.env): string {
-  return String(
+  return cleanEnvKeyValue(
     env.GEMINI_API_KEY ||
       env.GOOGLE_GEMINI_API_KEY ||
       env.GOOGLE_AI_API_KEY ||
@@ -83,11 +90,32 @@ export function resolveServerGeminiApiKey(env: NodeJS.ProcessEnv = process.env):
       env.GOOGLE_API_KEY ||
       env.GEMINI_KEY ||
       ''
-  ).trim();
+  );
+}
+
+export function resolveCandidateGeminiApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  const orderedRaw = [
+    env.GEMINI_PROSPECTING_API_KEY,
+    env.GEMINI_API_KEY,
+    env.GOOGLE_GEMINI_API_KEY,
+    env.GOOGLE_AI_API_KEY,
+    env.GOOGLE_API_KEY,
+    env.GEMINI_KEY
+  ];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of orderedRaw) {
+    const cleaned = cleanEnvKeyValue(raw);
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
 }
 
 export function hasServerGeminiApiKey(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(resolveServerGeminiApiKey(env));
+  return resolveCandidateGeminiApiKeys(env).length > 0;
 }
 
 const OPT_OUT_PATTERNS = [
@@ -130,32 +158,69 @@ export function isProspectOptOutText(raw: string): boolean {
   });
 }
 
-let cachedAiClient: GoogleGenAI | null = null;
-let cachedApiKey: string | null = null;
+const cachedAiClients = new Map<string, GoogleGenAI>();
+let lastVerifiedWorkingApiKey: string | null = null;
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = resolveServerGeminiApiKey();
-  if (!apiKey) {
-    const err: any = new Error(
-      'Chave do Gemini não configurada no servidor. Em Settings > Secrets do AI Studio, cadastre como GOOGLE_GEMINI_API_KEY (ou GEMINI_API_KEY na Vercel).'
-    );
-    err.code = 'GEMINI_API_KEY_MISSING';
-    err.statusCode = 503;
-    throw err;
+type GeminiClientFactoryForTests = (opts: { apiKey: string; vertexai: boolean }) => GoogleGenAI;
+let testClientFactoryOverride: GeminiClientFactoryForTests | null = null;
+
+export function setGeminiClientFactoryForTests(fn: GeminiClientFactoryForTests | null): void {
+  testClientFactoryOverride = fn;
+  cachedAiClients.clear();
+  lastVerifiedWorkingApiKey = null;
+}
+
+function getGeminiClientForKey(apiKey: string, vertexai = false): GoogleGenAI {
+  if (testClientFactoryOverride) {
+    return testClientFactoryOverride({ apiKey, vertexai });
   }
-
-  if (!cachedAiClient || cachedApiKey !== apiKey) {
-    cachedAiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build'
-        }
+  const cacheKey = `${vertexai ? 'vertex' : 'gl'}:${apiKey}`;
+  const existing = cachedAiClients.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+  if (cachedAiClients.size >= 12) {
+    cachedAiClients.clear();
+  }
+  const client = new GoogleGenAI({
+    ...(vertexai ? { vertexai: true } : {}),
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build'
       }
-    });
-    cachedApiKey = apiKey;
-  }
-  return cachedAiClient;
+    }
+  });
+  cachedAiClients.set(cacheKey, client);
+  return client;
+}
+
+function isGeminiAuthError(err: any): boolean {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const upperMsg = String(err?.message || '').toUpperCase();
+  return (
+    status === 401 ||
+    status === 403 ||
+    upperMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+    upperMsg.includes('UNAUTHENTICATED') ||
+    upperMsg.includes('"CODE":401') ||
+    upperMsg.includes('PERMISSION_DENIED') ||
+    upperMsg.includes('API_KEY_INVALID') ||
+    upperMsg.includes('API KEY NOT VALID')
+  );
+}
+
+function isGeminiModelFallbackWorthyError(err: any): boolean {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const upperMsg = String(err?.message || '').toUpperCase();
+  return (
+    status === 404 ||
+    status === 503 ||
+    upperMsg.includes('NOT_FOUND') ||
+    upperMsg.includes('UNAVAILABLE') ||
+    upperMsg.includes('HIGH DEMAND') ||
+    upperMsg.includes('OVERLOADED')
+  );
 }
 
 export function mapGeminiSdkError(err: any): {
@@ -167,7 +232,7 @@ export function mapGeminiSdkError(err: any): {
   const msg = String(err?.message || '');
   const upperMsg = msg.toUpperCase();
 
-  console.error('[PROSPECTING_GEMINI_ERROR]', {
+  console.warn('[PROSPECTING_GEMINI_ERROR]', {
     status: status || undefined,
     code: err?.code,
     name: err?.name,
@@ -182,9 +247,19 @@ export function mapGeminiSdkError(err: any): {
         'Chave do Gemini não configurada no servidor. Em Settings > Secrets do AI Studio, cadastre como GOOGLE_GEMINI_API_KEY (na Vercel pode usar GEMINI_API_KEY ou GOOGLE_GEMINI_API_KEY).'
     };
   }
+  if (upperMsg.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED')) {
+    return {
+      statusCode: 502,
+      code: 'GEMINI_AUTH_FAILED',
+      userMessage:
+        'Chave recusada pela API do Gemini (401 ACCESS_TOKEN_TYPE_UNSUPPORTED). Chaves iniciadas com "AQ." precisam da API "Generative Language API" liberada no Google Cloud Console (ou use uma chave padrão do Google AI Studio em aistudio.google.com/apikey) em GOOGLE_GEMINI_API_KEY.'
+    };
+  }
   if (
     status === 401 ||
     status === 403 ||
+    upperMsg.includes('UNAUTHENTICATED') ||
+    upperMsg.includes('"CODE":401') ||
     upperMsg.includes('PERMISSION_DENIED') ||
     upperMsg.includes('API_KEY_INVALID') ||
     upperMsg.includes('API KEY NOT VALID')
@@ -193,7 +268,7 @@ export function mapGeminiSdkError(err: any): {
       statusCode: 502,
       code: 'GEMINI_AUTH_FAILED',
       userMessage:
-        'Chave do Gemini recusada ou sem permissão (401/403). Confirme se a chave em GOOGLE_GEMINI_API_KEY está ativa no Google AI Studio e reinicie o servidor.'
+        'Chave do Gemini recusada ou sem permissão (401/403). Confirme se a chave em GOOGLE_GEMINI_API_KEY está ativa no Google AI Studio (aistudio.google.com/apikey) e reinicie o servidor.'
     };
   }
   if (status === 429 || upperMsg.includes('RESOURCE_EXHAUSTED') || upperMsg.includes('QUOTA')) {
@@ -202,6 +277,19 @@ export function mapGeminiSdkError(err: any): {
       code: 'GEMINI_RATE_LIMITED',
       userMessage:
         'Limite de requisições ou cota gratuita do Gemini atingido no momento (429). Aguarde alguns instantes e tente novamente.'
+    };
+  }
+  if (
+    status === 503 ||
+    upperMsg.includes('UNAVAILABLE') ||
+    upperMsg.includes('HIGH DEMAND') ||
+    upperMsg.includes('OVERLOADED')
+  ) {
+    return {
+      statusCode: 503,
+      code: 'GEMINI_TEMPORARILY_UNAVAILABLE',
+      userMessage:
+        'Os servidores do Gemini estão com pico temporário de demanda (503). Tente novamente em alguns segundos.'
     };
   }
   if (status === 404 || upperMsg.includes('NOT_FOUND')) {
@@ -557,7 +645,24 @@ export async function generateProspectSalesTurn(
     );
   }
 
-  const ai = getGeminiClient();
+  const rawCandidates = resolveCandidateGeminiApiKeys();
+  if (rawCandidates.length === 0) {
+    const err: any = new Error(
+      'Chave do Gemini não configurada no servidor. Em Settings > Secrets do AI Studio, cadastre como GOOGLE_GEMINI_API_KEY (ou GEMINI_API_KEY na Vercel).'
+    );
+    err.code = 'GEMINI_API_KEY_MISSING';
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const candidateKeys =
+    lastVerifiedWorkingApiKey && rawCandidates.includes(lastVerifiedWorkingApiKey)
+      ? [
+          lastVerifiedWorkingApiKey,
+          ...rawCandidates.filter((k) => k !== lastVerifiedWorkingApiKey)
+        ]
+      : rawCandidates;
+
   const recentHistory = input.history.slice(-14);
   const transcriptLines = recentHistory.map((item) =>
     `${item.role === 'assistant' ? 'Luna (Doiseme)' : 'Contato'}: ${String(item.text || '').slice(0, 600)}`
@@ -573,8 +678,12 @@ export async function generateProspectSalesTurn(
 
   const systemInstruction = buildSystemInstruction(input);
 
-  const runModel = async (model: string, includeThinkingLow: boolean) =>
-    ai.models.generateContent({
+  const runModel = async (
+    client: GoogleGenAI,
+    model: string,
+    includeThinkingLow: boolean
+  ) =>
+    client.models.generateContent({
       model,
       contents,
       config: {
@@ -585,22 +694,76 @@ export async function generateProspectSalesTurn(
       }
     });
 
-  let response;
-  try {
-    response = await runModel(PROSPECTING_GEMINI_MODEL, true);
-  } catch (primaryErr: any) {
-    const pStatus = Number(primaryErr?.status || primaryErr?.statusCode || 0);
-    const pMsg = String(primaryErr?.message || '').toUpperCase();
-    if (pStatus === 404 || pMsg.includes('NOT_FOUND')) {
-      response = await runModel(PROSPECTING_FALLBACK_MODEL, false);
-    } else if (
-      pStatus === 400 &&
-      (pMsg.includes('THINKING') || pMsg.includes('RESPONSE_SCHEMA') || pMsg.includes('CONFIG'))
-    ) {
-      response = await runModel(PROSPECTING_GEMINI_MODEL, false);
-    } else {
+  const executeWithModelFallback = async (client: GoogleGenAI) => {
+    try {
+      return await runModel(client, PROSPECTING_GEMINI_MODEL, true);
+    } catch (primaryErr: any) {
+      if (isGeminiModelFallbackWorthyError(primaryErr)) {
+        return await runModel(client, PROSPECTING_FALLBACK_MODEL, false);
+      }
+      const pStatus = Number(primaryErr?.status || primaryErr?.statusCode || 0);
+      const pMsg = String(primaryErr?.message || '').toUpperCase();
+      if (
+        pStatus === 400 &&
+        (pMsg.includes('THINKING') || pMsg.includes('RESPONSE_SCHEMA') || pMsg.includes('CONFIG'))
+      ) {
+        try {
+          return await runModel(client, PROSPECTING_GEMINI_MODEL, false);
+        } catch (retryErr: any) {
+          if (isGeminiModelFallbackWorthyError(retryErr)) {
+            return await runModel(client, PROSPECTING_FALLBACK_MODEL, false);
+          }
+          throw retryErr;
+        }
+      }
       throw primaryErr;
     }
+  };
+
+  let response: any = null;
+  let lastKeyError: any = null;
+
+  for (const apiKey of candidateKeys) {
+    try {
+      const glClient = getGeminiClientForKey(apiKey, false);
+      try {
+        response = await executeWithModelFallback(glClient);
+      } catch (glErr: any) {
+        const glMsgUpper = String(glErr?.message || '').toUpperCase();
+        // Vertex AI Express Mode keys start with "AQ." and may require vertexai: true
+        if (
+          apiKey.startsWith('AQ.') &&
+          (glMsgUpper.includes('ACCESS_TOKEN_TYPE_UNSUPPORTED') ||
+            glMsgUpper.includes('UNAUTHENTICATED'))
+        ) {
+          try {
+            const vertexClient = getGeminiClientForKey(apiKey, true);
+            response = await executeWithModelFallback(vertexClient);
+          } catch {
+            throw glErr;
+          }
+        } else {
+          throw glErr;
+        }
+      }
+
+      lastVerifiedWorkingApiKey = apiKey;
+      break;
+    } catch (candidateErr: any) {
+      lastKeyError = candidateErr;
+      if (lastVerifiedWorkingApiKey === apiKey) {
+        lastVerifiedWorkingApiKey = null;
+      }
+      // If this key failed authentication and there are other configured keys (e.g. GOOGLE_GEMINI_API_KEY), try the next one
+      if (isGeminiAuthError(candidateErr)) {
+        continue;
+      }
+      throw candidateErr;
+    }
+  }
+
+  if (!response) {
+    throw lastKeyError;
   }
 
   const rawText = (response.text ?? '').trim();
