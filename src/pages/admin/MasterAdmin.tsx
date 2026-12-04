@@ -16,9 +16,9 @@ import { getSessionAuth, getHomePathForRole, clearSessionStorage } from '../../l
 
 const PLAN_OPTIONS = [
   { id: 'trial', label: 'Teste Grátis (7 dias)', price: 0 },
-  { id: 'essencial', label: 'Agenda Individual — R$ 79,90 (Promo R$ 59,90)', price: 79.9 },
-  { id: 'profissional', label: 'Plano Pro — R$ 119,90 (Promo R$ 99,90)', price: 119.9 },
-  { id: 'premium', label: 'Plano Completo — R$ 139,90 (Promo R$ 119,90)', price: 139.9 }
+  { id: 'essencial', label: 'Agenda Individual — R$ 79,90', price: 79.9 },
+  { id: 'profissional', label: 'Plano Pro — R$ 119,90', price: 119.9 },
+  { id: 'premium', label: 'Plano Completo — R$ 139,90', price: 139.9 }
 ] as const;
 
 const formatBRL = (value: number) =>
@@ -2695,14 +2695,14 @@ export default function MasterAdmin() {
                 type="url"
                 value={mpLinksInput.solo}
                 onChange={(e) => setMpLinksInput({ ...mpLinksInput, solo: e.target.value })}
-                placeholder="Link Agenda Solo — R$ 59,90 (https://mpago.la/...)"
+                placeholder="Link Agenda Solo — R$ 79,90 (https://mpago.la/...)"
                 className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs font-mono outline-none focus:border-[#D4AF37]"
               />
               <input
                 type="url"
                 value={mpLinksInput.pro}
                 onChange={(e) => setMpLinksInput({ ...mpLinksInput, pro: e.target.value })}
-                placeholder="Link Plano PRO — R$ 99,90 (https://mpago.la/...)"
+                placeholder="Link Plano PRO — R$ 119,90 (https://mpago.la/...)"
                 className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs font-mono outline-none focus:border-[#D4AF37]"
               />
             </div>
@@ -3898,7 +3898,7 @@ export default function MasterAdmin() {
                           step="0.01"
                           value={planModalForm.payment_amount}
                           onChange={(e) => setPlanModalForm((prev) => ({ ...prev, payment_amount: e.target.value }))}
-                          placeholder="99.90"
+                          placeholder="119.90"
                           className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-lg px-2.5 py-2 text-xs tabular-nums outline-none"
                         />
                       </div>

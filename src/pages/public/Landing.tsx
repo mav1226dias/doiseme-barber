@@ -40,7 +40,7 @@ const DEFAULT_PLANS: PlanOption[] = [
     name: 'Plano Completo',
     subtitle: 'Máxima retenção de clientes, remarketing no WhatsApp e financeiro completo sem limites',
     monthlyPrice: 139.90,
-    annualPrice: 1197.00,
+    annualPrice: 1678.80,
     highlighted: true,
     badge: 'Mais Lucrativo · Recomendado',
     features: [
@@ -56,7 +56,7 @@ const DEFAULT_PLANS: PlanOption[] = [
     name: 'Plano Pro',
     subtitle: 'Controle de agenda, equipe e financeiro completo para até 4 profissionais',
     monthlyPrice: 119.90,
-    annualPrice: 1039.00,
+    annualPrice: 1438.80,
     highlighted: false,
     badge: 'Equipe até 4',
     features: [
@@ -71,7 +71,7 @@ const DEFAULT_PLANS: PlanOption[] = [
     name: 'Agenda Individual',
     subtitle: 'Organize atendimentos, fidelize clientes e controle seu caixa trabalhando sozinho',
     monthlyPrice: 79.90,
-    annualPrice: 659.00,
+    annualPrice: 958.80,
     highlighted: false,
     badge: '1 Profissional',
     features: [
@@ -120,7 +120,7 @@ export default function Landing() {
   }, []);
 
   const featuredPlan = plans.find((p) => p.id === 'premium') || plans[0];
-  const featuredAnnualMonthly = (featuredPlan?.annualPrice || 1197) / 12;
+  const featuredAnnualMonthly = (featuredPlan?.annualPrice || 1678.8) / 12;
 
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#0A0A0A] text-white font-sans antialiased selection:bg-[#D4AF37] selection:text-black">
@@ -340,7 +340,7 @@ export default function Landing() {
       {/* Section 03: Interactive ROI Simulator */}
       <SalesRoiCalculatorSection
         planMonthlyPrice={featuredAnnualMonthly}
-        planName="Plano Completo (no anual)"
+        planName="Plano Completo"
         ctaHref="#planos"
         ctaLabel="Ver planos e começar 7 dias grátis"
       />
@@ -353,7 +353,7 @@ export default function Landing() {
               Investimento que se paga nos primeiros dias
             </p>
             <h2 className="font-serif text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance">
-              Teste grátis por 7 dias. Economize até 33% no plano anual.
+              Teste grátis por 7 dias e escolha o plano ideal para o seu negócio.
             </h2>
           </div>
 
@@ -367,7 +367,7 @@ export default function Landing() {
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Anual (Até 33% off)
+              Anual (365 dias)
             </button>
             <button
               type="button"
@@ -387,17 +387,17 @@ export default function Landing() {
           <div className="mb-8 px-5 py-4 rounded-2xl border border-[#D4AF37]/40 bg-[#15130D] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <p className="text-sm font-bold text-white">
-                Você acessou anteriormente por um link de parceiro ({activeRefCode.toUpperCase()}).
+                Você acessou por um link de parceiro ({activeRefCode.toUpperCase()}).
               </p>
               <p className="text-xs text-zinc-300 mt-0.5">
-                Veja sua página de oferta exclusiva com R$ 20/mês OFF no mensal ou até R$ 681 off no anual.
+                Sua indicação ficará vinculada ao criar sua conta com 7 dias grátis.
               </p>
             </div>
             <Link
               to={`/r/${encodeURIComponent(activeRefCode)}`}
               className="inline-flex items-center justify-center gap-2 bg-[#D4AF37] text-black font-bold text-xs sm:text-sm px-4 py-2.5 rounded-xl hover:bg-[#e3c04f] transition-colors whitespace-nowrap shrink-0"
             >
-              Ver oferta promocional
+              Ver página do parceiro
               <ArrowRight className="w-4 h-4" />
             </Link>
           </div>
@@ -407,7 +407,6 @@ export default function Landing() {
           {plans.map((plan) => {
             const displayPrice =
               billingCycle === 'annual' ? plan.annualPrice / 12 : plan.monthlyPrice;
-            const annualSavings = Math.max(0, plan.monthlyPrice * 12 - plan.annualPrice);
             const dailyCost = displayPrice / 30;
             return (
               <div
@@ -432,11 +431,6 @@ export default function Landing() {
                   <p className="text-sm text-zinc-300">{plan.subtitle}</p>
 
                   <div className="pt-2 pb-4 border-b border-white/10">
-                    {billingCycle === 'annual' && (
-                      <p className="text-xs text-zinc-500 line-through tabular-nums">
-                        De R$ {formatBRL(plan.monthlyPrice)}/mês no mensal
-                      </p>
-                    )}
                     <div className="flex items-baseline gap-1.5 tabular-nums">
                       <span className="text-sm text-zinc-400">R$</span>
                       <span className="text-4xl font-bold text-white">
@@ -446,7 +440,7 @@ export default function Landing() {
                     </div>
                     {billingCycle === 'annual' ? (
                       <p className="text-xs text-[#D4AF37] mt-1 tabular-nums">
-                        Apenas R$ {formatBRL(dailyCost)}/dia · R$ {formatBRL(plan.annualPrice)}/ano (Economize R$ {formatBRL(annualSavings)})
+                        Apenas R$ {formatBRL(dailyCost)}/dia · R$ {formatBRL(plan.annualPrice)}/ano (Cobrança anual)
                       </p>
                     ) : (
                       <p className="text-xs text-zinc-400 mt-1 tabular-nums">

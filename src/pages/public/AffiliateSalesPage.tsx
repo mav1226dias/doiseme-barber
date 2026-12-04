@@ -54,10 +54,10 @@ const PROMO_FALLBACK_PLANS: SalesPlanOption[] = [
     name: 'Plano Completo',
     subtitle: 'Máxima retenção de clientes, remarketing no WhatsApp e financeiro completo sem limites',
     regularMonthlyPrice: 139.90,
-    regularAnnualPrice: 1197.00,
-    monthlyPrice: 119.90,
-    annualPrice: 997.00,
-    promoApplied: true,
+    regularAnnualPrice: 1678.80,
+    monthlyPrice: 139.90,
+    annualPrice: 1678.80,
+    promoApplied: false,
     highlighted: true,
     badge: 'Mais Lucrativo · Recomendado',
     features: [
@@ -73,10 +73,10 @@ const PROMO_FALLBACK_PLANS: SalesPlanOption[] = [
     name: 'Plano Pro',
     subtitle: 'Controle de agenda, equipe e financeiro completo para até 4 profissionais',
     regularMonthlyPrice: 119.90,
-    regularAnnualPrice: 1039.00,
-    monthlyPrice: 99.90,
-    annualPrice: 859.00,
-    promoApplied: true,
+    regularAnnualPrice: 1438.80,
+    monthlyPrice: 119.90,
+    annualPrice: 1438.80,
+    promoApplied: false,
     highlighted: false,
     badge: 'Equipe até 4',
     features: [
@@ -91,10 +91,10 @@ const PROMO_FALLBACK_PLANS: SalesPlanOption[] = [
     name: 'Agenda Individual',
     subtitle: 'Organize horários, fidelize clientes e controle seu caixa trabalhando sozinho',
     regularMonthlyPrice: 79.90,
-    regularAnnualPrice: 659.00,
-    monthlyPrice: 59.90,
-    annualPrice: 479.00,
-    promoApplied: true,
+    regularAnnualPrice: 958.80,
+    monthlyPrice: 79.90,
+    annualPrice: 958.80,
+    promoApplied: false,
     highlighted: false,
     badge: '1 Profissional',
     features: [
@@ -184,9 +184,8 @@ export default function AffiliateSalesPage() {
     return qs ? `/cadastro?${qs}` : '/cadastro';
   };
 
-  const promoApplied = Boolean(partner?.valid || normalizedCode);
   const featuredPlan = plans.find((p) => p.id === 'premium') || plans[0];
-  const featuredVipMonthly = (featuredPlan?.annualPrice || 997) / 12;
+  const featuredStandardMonthly = (featuredPlan?.annualPrice || 1678.8) / 12;
 
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#0A0A0A] text-white font-sans antialiased selection:bg-[#D4AF37] selection:text-black">
@@ -213,7 +212,7 @@ export default function AffiliateSalesPage() {
               Simulador
             </a>
             <a href="#oferta-planos" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
-              Oferta VIP
+              Planos
             </a>
             <Link to="/admin/login" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
               Entrar
@@ -225,7 +224,7 @@ export default function AffiliateSalesPage() {
               href="#oferta-planos"
               className="hidden sm:inline-flex items-center gap-2 bg-[#D4AF37] text-black font-bold text-sm px-4 py-2 rounded-lg hover:bg-[#e3c04f] transition-colors whitespace-nowrap shrink-0"
             >
-              Garantir oferta grátis
+              Testar 7 dias grátis
               <ArrowRight className="w-4 h-4" />
             </a>
             <button
@@ -251,7 +250,7 @@ export default function AffiliateSalesPage() {
               Simulador de Retorno
             </a>
             <a href="#oferta-planos" onClick={() => setMobileNavOpen(false)} className="block py-2 text-sm text-[#D4AF37] font-semibold">
-              Ver Oferta Promocional
+              Ver Planos e Preços
             </a>
             <Link to="/admin/login" onClick={() => setMobileNavOpen(false)} className="block py-2 text-sm text-zinc-300 hover:text-white">
               Já sou cliente · Entrar
@@ -286,7 +285,7 @@ export default function AffiliateSalesPage() {
                     Convite oficial de {partner.firstName}
                   </span>
                   <span className="text-zinc-600" aria-hidden="true">·</span>
-                  <span className="text-emerald-400">Condição VIP aplicada</span>
+                  <span className="text-emerald-400">Indicação oficial de parceiro</span>
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-[#D4AF37] font-semibold">
@@ -304,25 +303,23 @@ export default function AffiliateSalesPage() {
               </h1>
 
               <p className="text-sm sm:text-lg text-zinc-300 leading-relaxed max-w-2xl">
-                O <strong className="text-white">DoisemePRO</strong> resgata clientes inativos com remarketing no WhatsApp, atrai novos horários 24h por dia e mostra seu lucro líquido real no celular — por menos de <strong className="text-white">R$ 2,78 por dia</strong> neste convite VIP.
+                O <strong className="text-white">DoisemePRO</strong> resgata clientes inativos com remarketing no WhatsApp, atrai novos horários 24h por dia e mostra seu lucro líquido real no celular — custando menos que <strong className="text-white">2 atendimentos por mês</strong>.
               </p>
 
-              {/* Partner VIP Discount Spotlight */}
+              {/* Plans Spotlight */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-4 border-y border-white/10">
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[#D4AF37]">Plano Completo VIP (Retenção + Marketing + Caixa)</p>
+                  <p className="text-xs font-semibold text-[#D4AF37]">Plano Completo (Retenção + Marketing + Caixa)</p>
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 mt-1 tabular-nums">
-                    <span className="text-xs text-zinc-500 line-through">R$ 139,90/mês</span>
-                    <span className="text-lg font-bold text-white">R$ {formatBRL(featuredVipMonthly)}/mês</span>
-                    <span className="text-xs font-semibold text-emerald-400">(ou R$ 119,90 no mensal)</span>
+                    <span className="text-lg font-bold text-white">R$ {formatBRL(featuredStandardMonthly)}/mês</span>
+                    <span className="text-xs text-zinc-400">(ou R$ 139,90/mês)</span>
                   </div>
                 </div>
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-zinc-300">Plano Pro Equipe (até 4 profissionais)</p>
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 mt-1 tabular-nums">
-                    <span className="text-xs text-zinc-500 line-through">R$ 119,90/mês</span>
-                    <span className="text-lg font-bold text-white">R$ 71,58/mês</span>
-                    <span className="text-xs font-semibold text-emerald-400">(Economize até R$ 579)</span>
+                    <span className="text-lg font-bold text-white">R$ 119,90/mês</span>
+                    <span className="text-xs text-zinc-400">(Agenda Individual: R$ 79,90/mês)</span>
                   </div>
                 </div>
               </div>
@@ -332,7 +329,7 @@ export default function AffiliateSalesPage() {
                   href="#oferta-planos"
                   className="inline-flex items-center justify-center gap-2 bg-[#D4AF37] text-black font-bold text-sm sm:text-base px-5 sm:px-6 py-3.5 rounded-xl hover:bg-[#e3c04f] transition-colors text-center"
                 >
-                  <span>Ativar 7 dias grátis com desconto</span>
+                  <span>Ativar 7 dias grátis</span>
                   <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                 </a>
                 <a
@@ -385,7 +382,7 @@ export default function AffiliateSalesPage() {
             <div className="min-w-0">
               <p className="text-xl sm:text-3xl font-bold text-[#D4AF37] tabular-nums">1 a 2 clientes</p>
               <p className="text-xs sm:text-sm text-zinc-400 mt-1">
-                Recuperados no mês já pagam o Plano Completo VIP — todo o restante é lucro no bolso
+                Recuperados no mês já pagam o Plano Completo — todo o restante é lucro no bolso
               </p>
             </div>
             <div className="min-w-0">
@@ -395,9 +392,9 @@ export default function AffiliateSalesPage() {
               </p>
             </div>
             <div className="min-w-0">
-              <p className="text-xl sm:text-3xl font-bold text-emerald-400 tabular-nums">R$ 681 off</p>
+              <p className="text-xl sm:text-3xl font-bold text-emerald-400 tabular-nums">Caixa na mão</p>
               <p className="text-xs sm:text-sm text-zinc-400 mt-1">
-                De economia real no Plano Completo Anual garantindo sua conta por este convite
+                Faturamento, despesas, comissões e lucro líquido atualizados em tempo real
               </p>
             </div>
             <div className="min-w-0">
@@ -416,25 +413,25 @@ export default function AffiliateSalesPage() {
       {/* Section 02: 4 Profit Engines (Retention, Finance, Marketing/Remarketing, 24h Booking) */}
       <SalesGrowthPillarsSection />
 
-      {/* Section 03: Interactive ROI Simulator with Partner VIP Price */}
+      {/* Section 03: Interactive ROI Simulator */}
       <SalesRoiCalculatorSection
-        planMonthlyPrice={featuredVipMonthly}
-        planName="Plano Completo VIP (no anual)"
+        planMonthlyPrice={featuredStandardMonthly}
+        planName="Plano Completo"
         ctaHref="#oferta-planos"
-        ctaLabel="Ativar 7 dias grátis com condição VIP"
+        ctaLabel="Ativar 7 dias grátis agora"
       />
 
-      {/* Section 04: Promotional Pricing Section (Highest-Margin Plans FIRST) */}
+      {/* Section 04: Pricing Section (Highest-Margin Plans FIRST) */}
       <section id="oferta-planos" className="max-w-7xl mx-auto px-4 sm:px-6 py-16 sm:py-24 border-b border-white/10">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-8">
           <div className="space-y-3 max-w-2xl">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#D4AF37]">
               {partner
-                ? `Condição Promocional Exclusiva · Parceiro ${partner.firstName}`
-                : 'Tabela Promocional Liberada neste Convite'}
+                ? `Indicação Oficial · Parceiro ${partner.firstName}`
+                : 'Planos Oficiais DoisemePRO'}
             </p>
             <h2 className="font-serif text-2xl sm:text-4xl font-bold text-white tracking-tight text-balance">
-              Escolha seu plano, teste 7 dias grátis e trave o valor promocional nas renovações.
+              Escolha seu plano e comece hoje mesmo com 7 dias grátis para testar.
             </h2>
           </div>
 
@@ -448,8 +445,7 @@ export default function AffiliateSalesPage() {
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              <span className="sm:hidden">Anual (-50%)</span>
-              <span className="hidden sm:inline">Anual VIP (Até R$ 681 off)</span>
+              Anual (365 dias)
             </button>
             <button
               type="button"
@@ -460,31 +456,9 @@ export default function AffiliateSalesPage() {
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              <span className="sm:hidden">Mensal (-R$ 20)</span>
-              <span className="hidden sm:inline">Mensal (-R$ 20/mês)</span>
+              Mensal (30 dias)
             </button>
           </div>
-        </div>
-
-        {/* Comparison Notice */}
-        <div className="mb-8 sm:mb-10 p-4 sm:p-5 rounded-2xl border border-[#D4AF37]/30 bg-[#15130D] flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="space-y-1 min-w-0">
-            <p className="text-sm font-bold text-white">
-              {billingCycle === 'annual'
-                ? 'Vantagem máxima no Anual VIP: você une o desconto do parceiro à redução anual.'
-                : 'Vantagem no Mensal Promocional: R$ 20,00 mais barato todo mês sobre o valor oficial do site.'}
-            </p>
-            <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
-              {billingCycle === 'annual'
-                ? 'Comparado ao mensal padrão, o Plano Completo Anual reduz seu custo em até R$ 681,80 ao ano — menos de R$ 2,78 por dia para recuperar clientes e controlar todo o financeiro.'
-                : 'Você começa com 7 dias grátis, trava R$ 240,00/ano de desconto mesmo pagando mês a mês e pode cancelar quando quiser.'}
-            </p>
-          </div>
-          {promoApplied && (
-            <div className="text-xs font-semibold text-emerald-400 shrink-0">
-              Desconto vinculado ao seu cadastro
-            </div>
-          )}
         </div>
 
         {/* 3 Plan Cards */}
@@ -493,15 +467,9 @@ export default function AffiliateSalesPage() {
             const isTopProfitPlan = plan.id === 'premium';
             const isMidTeamPlan = plan.id === 'profissional';
 
-            const regularMonthly = plan.regularMonthlyPrice || plan.monthlyPrice + 20;
-            const regularAnnual = plan.regularAnnualPrice || plan.annualPrice + 180;
             const monthlyEquivalentAnnual = plan.annualPrice / 12;
             const displayPrice =
               billingCycle === 'annual' ? monthlyEquivalentAnnual : plan.monthlyPrice;
-
-            const monthlySavings = Math.max(0, regularMonthly - plan.monthlyPrice);
-            const annualVsRegularMonthlySavings = Math.max(0, regularMonthly * 12 - plan.annualPrice);
-            const annualExtraPartnerSavings = Math.max(0, regularAnnual - plan.annualPrice);
 
             return (
               <div
@@ -534,32 +502,6 @@ export default function AffiliateSalesPage() {
                   <div className="pt-3 pb-4 border-y border-white/10 space-y-1.5">
                     {billingCycle === 'annual' ? (
                       <>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400 tabular-nums">
-                          <span>Tabela padrão:</span>
-                          <span className="line-through text-zinc-500">R$ {formatBRL(regularMonthly)}/mês</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="line-through text-zinc-500">R$ {formatBRL(regularAnnual)}/ano</span>
-                        </div>
-                        <div className="flex flex-wrap items-baseline gap-1.5 tabular-nums pt-1">
-                          <span className="text-sm text-zinc-400">R$</span>
-                          <span className={`text-3xl sm:text-4xl font-bold ${isTopProfitPlan ? 'text-[#D4AF37]' : 'text-white'}`}>
-                            {formatBRL(displayPrice)}
-                          </span>
-                          <span className="text-sm text-zinc-400">/mês no anual</span>
-                        </div>
-                        <p className="text-xs sm:text-sm text-[#D4AF37] font-semibold tabular-nums">
-                          R$ {formatBRL(plan.annualPrice)}/ano · Economize R$ {formatBRL(annualVsRegularMonthlySavings)}
-                        </p>
-                        <p className="text-xs text-emerald-400 tabular-nums">
-                          Inclui R$ {formatBRL(annualExtraPartnerSavings)} de bônus extra neste link
-                        </p>
-                      </>
-                    ) : (
-                      <>
-                        <div className="flex flex-wrap items-center gap-x-2 text-xs text-zinc-400 tabular-nums">
-                          <span>Valor oficial:</span>
-                          <span className="line-through text-zinc-500">R$ {formatBRL(regularMonthly)}/mês</span>
-                        </div>
                         <div className="flex flex-wrap items-baseline gap-1.5 tabular-nums pt-1">
                           <span className="text-sm text-zinc-400">R$</span>
                           <span className={`text-3xl sm:text-4xl font-bold ${isTopProfitPlan ? 'text-[#D4AF37]' : 'text-white'}`}>
@@ -567,9 +509,19 @@ export default function AffiliateSalesPage() {
                           </span>
                           <span className="text-sm text-zinc-400">/mês</span>
                         </div>
-                        <p className="text-xs sm:text-sm text-emerald-400 font-semibold tabular-nums">
-                          Economia de R$ {formatBRL(monthlySavings)}/mês (R$ {formatBRL(monthlySavings * 12)}/ano)
+                        <p className="text-xs sm:text-sm text-[#D4AF37] font-semibold tabular-nums">
+                          Cobrança anual de R$ {formatBRL(plan.annualPrice)}/ano
                         </p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-baseline gap-1.5 tabular-nums pt-1">
+                          <span className="text-sm text-zinc-400">R$</span>
+                          <span className={`text-3xl sm:text-4xl font-bold ${isTopProfitPlan ? 'text-[#D4AF37]' : 'text-white'}`}>
+                            {formatBRL(displayPrice)}
+                          </span>
+                          <span className="text-sm text-zinc-400">/mês</span>
+                        </div>
                         <p className="text-xs text-zinc-400">
                           Sem fidelidade · Cancele quando quiser no painel
                         </p>
@@ -640,9 +592,9 @@ export default function AffiliateSalesPage() {
             </p>
           </div>
           <div className="bg-[#141414] border border-white/10 rounded-2xl p-6 space-y-2">
-            <h3 className="text-base font-bold text-white">O preço promocional continua nas renovações?</h3>
+            <h3 className="text-base font-bold text-white">Como funciona o suporte e implantação?</h3>
             <p className="text-sm text-zinc-400 leading-relaxed">
-              Sim. Criando sua conta por este link de parceiro, o desconto fica gravado no seu estabelecimento tanto nas assinaturas mensais quanto nas anuais.
+              Você cria sua conta com 7 dias grátis, configura serviços e horários em minutos e conta com suporte direto para tirar dúvidas.
             </p>
           </div>
           <div className="bg-[#141414] border border-white/10 rounded-2xl p-6 space-y-2">
@@ -664,7 +616,7 @@ export default function AffiliateSalesPage() {
             Pare de perder clientes e assuma o controle financeiro do seu negócio hoje.
           </h2>
           <p className="text-sm sm:text-base text-zinc-300 max-w-xl mx-auto">
-            Teste o Plano Completo grátis por 7 dias, sem compromisso e com condição promocional garantida.
+            Teste o Plano Completo grátis por 7 dias, sem compromisso e com acesso completo ao painel.
           </p>
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3 pt-1">
             <Link

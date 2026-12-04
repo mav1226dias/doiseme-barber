@@ -2277,27 +2277,27 @@ async function startServer() {
       id: 'essencial',
       name: 'Agenda Individual (Básico)',
       monthlyPrice: 79.9,
-      annualPrice: 659.0,
-      promoMonthlyPrice: 59.9,
-      promoAnnualPrice: 479.0,
+      annualPrice: 958.8,
+      promoMonthlyPrice: 79.9,
+      promoAnnualPrice: 958.8,
       maxActiveProfessionals: 1
     },
     profissional: {
       id: 'profissional',
       name: 'Plano Pro',
       monthlyPrice: 119.9,
-      annualPrice: 1039.0,
-      promoMonthlyPrice: 99.9,
-      promoAnnualPrice: 859.0,
+      annualPrice: 1438.8,
+      promoMonthlyPrice: 119.9,
+      promoAnnualPrice: 1438.8,
       maxActiveProfessionals: 4
     },
     premium: {
       id: 'premium',
       name: 'Plano Completo',
       monthlyPrice: 139.9,
-      annualPrice: 1197.0,
-      promoMonthlyPrice: 119.9,
-      promoAnnualPrice: 997.0,
+      annualPrice: 1678.8,
+      promoMonthlyPrice: 139.9,
+      promoAnnualPrice: 1678.8,
       maxActiveProfessionals: null
     }
   };
@@ -8639,9 +8639,9 @@ async function startServer() {
       name: 'Plano Completo',
       subtitle: 'Retenção ativa, marketing de retorno e caixa no bolso',
       monthlyPrice: 139.90,
-      annualPrice: 1197.00,
-      promoMonthlyPrice: 119.90,
-      promoAnnualPrice: 997.00,
+      annualPrice: 1678.80,
+      promoMonthlyPrice: 139.90,
+      promoAnnualPrice: 1678.80,
       highlighted: true,
       badge: 'Mais Lucrativo · Recomendado',
       features: [
@@ -8657,11 +8657,11 @@ async function startServer() {
       name: 'Plano Pro',
       subtitle: 'Caixa organizado, comissões automáticas e retorno recorrente',
       monthlyPrice: 119.90,
-      annualPrice: 1039.00,
-      promoMonthlyPrice: 99.90,
-      promoAnnualPrice: 859.00,
+      annualPrice: 1438.80,
+      promoMonthlyPrice: 119.90,
+      promoAnnualPrice: 1438.80,
       highlighted: false,
-      badge: 'Equipe 1 a 3',
+      badge: 'Equipe até 4',
       features: [
         'Controle financeiro na palma da mão (caixa diário e despesas)',
         'Cálculo automático de comissões para até 4 profissionais',
@@ -8674,9 +8674,9 @@ async function startServer() {
       name: 'Agenda Individual',
       subtitle: 'Pare de perder horários e clientes trabalhando sozinho',
       monthlyPrice: 79.90,
-      annualPrice: 659.00,
-      promoMonthlyPrice: 59.90,
-      promoAnnualPrice: 479.00,
+      annualPrice: 958.80,
+      promoMonthlyPrice: 79.90,
+      promoAnnualPrice: 958.80,
       highlighted: false,
       badge: '1 Profissional',
       features: [
@@ -8688,16 +8688,16 @@ async function startServer() {
     }
   ];
 
-  const buildPublicPlansList = (promoApplied: boolean) =>
+  const buildPublicPlansList = (_promoApplied = false) =>
     SAAS_PLANS.map((plan) => ({
       id: plan.id,
       name: plan.name,
       subtitle: plan.subtitle,
       regularMonthlyPrice: plan.monthlyPrice,
       regularAnnualPrice: plan.annualPrice,
-      monthlyPrice: promoApplied ? plan.promoMonthlyPrice : plan.monthlyPrice,
-      annualPrice: promoApplied ? plan.promoAnnualPrice : plan.annualPrice,
-      promoApplied,
+      monthlyPrice: plan.monthlyPrice,
+      annualPrice: plan.annualPrice,
+      promoApplied: false,
       highlighted: plan.highlighted,
       badge: plan.badge,
       features: plan.features
@@ -8712,7 +8712,7 @@ async function startServer() {
       const affiliate = await cloudNicheDb.getAffiliateById(referral.affiliate_id);
       const firstName = affiliate?.name ? String(affiliate.name).trim().split(/\s+/)[0] : null;
       return {
-        promoApplied: true,
+        promoApplied: false,
         partnerCode: referral.affiliate_code || affiliate?.code || null,
         partnerFirstName: firstName
       };
@@ -8998,14 +8998,12 @@ async function startServer() {
   api.get('/public/plans', async (req, res) => {
     try {
       const refRaw = typeof req.query.ref === 'string' ? req.query.ref : '';
-      let promoApplied = false;
       let partner: { code: string; firstName: string; niche: string | null } | null = null;
       if (refRaw) {
         const parsed = AffiliateCodeSchema.safeParse(refRaw);
         if (parsed.success) {
           const affiliate = await cloudNicheDb.getAffiliateByCode(parsed.data);
           if (affiliate && affiliate.active) {
-            promoApplied = true;
             partner = {
               code: affiliate.code,
               firstName: String(affiliate.name || '').trim().split(/\s+/)[0] || 'Parceiro',
@@ -9014,7 +9012,7 @@ async function startServer() {
           }
         }
       }
-      res.json({ plans: buildPublicPlansList(promoApplied), trialDays: 7, promoApplied, partner });
+      res.json({ plans: buildPublicPlansList(false), trialDays: 7, promoApplied: false, partner });
     } catch {
       res.json({ plans: buildPublicPlansList(false), trialDays: 7, promoApplied: false, partner: null });
     }
@@ -9311,14 +9309,14 @@ async function startServer() {
           return res.json({
             success: true,
             alreadyApplied: true,
-            promoApplied: true,
+            promoApplied: false,
             partnerCode: affiliate.code,
             partnerFirstName,
-            plans: buildPublicPlansList(true)
+            plans: buildPublicPlansList(false)
           });
         }
         return res.status(409).json({
-          error: `Sua conta já possui o código promocional ${String(existingReferral.affiliate_code || '').toUpperCase()} vinculado.`
+          error: `Sua conta já possui o código de indicação ${String(existingReferral.affiliate_code || '').toUpperCase()} vinculado.`
         });
       }
 
@@ -9359,10 +9357,10 @@ async function startServer() {
 
       return res.json({
         success: true,
-        promoApplied: true,
+        promoApplied: false,
         partnerCode: affiliate.code,
         partnerFirstName,
-        plans: buildPublicPlansList(true)
+        plans: buildPublicPlansList(false)
       });
     } catch (e: any) {
       console.error('[BILLING_APPLY_COUPON_ERR]', e);
@@ -9384,24 +9382,14 @@ async function startServer() {
         return res.status(400).json({ error: 'Plano selecionado inválido.' });
       }
 
-      const [mpToken, promoStatus] = await Promise.all([
-        getMpAccessToken(),
-        resolveShopPromoStatus(req.user.barbershopId)
-      ]);
+      const mpToken = await getMpAccessToken();
       if (!mpToken) {
         return res.status(400).json({
           error: 'Mercado Pago ainda não configurado no Painel Master. Utilize a opção de pagamento via PIX.'
         });
       }
 
-      const amount =
-        cycle === 'annual'
-          ? promoStatus.promoApplied
-            ? plan.promoAnnualPrice
-            : plan.annualPrice
-          : promoStatus.promoApplied
-            ? plan.promoMonthlyPrice
-            : plan.monthlyPrice;
+      const amount = cycle === 'annual' ? plan.annualPrice : plan.monthlyPrice;
       const daysAdded = cycle === 'annual' ? 365 : 30;
       const paymentId = `pay_${crypto.randomUUID()}`;
       const nowIso = new Date().toISOString();
@@ -9497,21 +9485,13 @@ async function startServer() {
         return res.status(400).json({ error: 'Plano selecionado inválido.' });
       }
 
-      const [mpToken, pixProfile, savedWhatsapp, promoStatus] = await Promise.all([
+      const [mpToken, pixProfile, savedWhatsapp] = await Promise.all([
         getMpAccessToken(),
         getPlatformPixProfile(),
-        cloudNicheDb.getPlatformSetting('support_whatsapp'),
-        resolveShopPromoStatus(req.user.barbershopId)
+        cloudNicheDb.getPlatformSetting('support_whatsapp')
       ]);
 
-      const amount =
-        cycle === 'annual'
-          ? promoStatus.promoApplied
-            ? plan.promoAnnualPrice
-            : plan.annualPrice
-          : promoStatus.promoApplied
-            ? plan.promoMonthlyPrice
-            : plan.monthlyPrice;
+      const amount = cycle === 'annual' ? plan.annualPrice : plan.monthlyPrice;
       const daysAdded = cycle === 'annual' ? 365 : 30;
       const paymentId = `pix_${crypto.randomUUID()}`;
       const nowIso = new Date().toISOString();
@@ -9665,9 +9645,8 @@ async function startServer() {
       }
 
       // App Payment Links have a fixed monthly price
-      const promoStatus = await resolveShopPromoStatus(req.user.barbershopId);
       const cycle = 'monthly';
-      const amount = promoStatus.promoApplied ? plan.promoMonthlyPrice : plan.monthlyPrice;
+      const amount = plan.monthlyPrice;
       const daysAdded = 30;
       const paymentId = `lnk_${crypto.randomUUID()}`;
       const nowIso = new Date().toISOString();

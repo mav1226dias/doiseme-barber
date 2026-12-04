@@ -370,7 +370,7 @@ export default function Register({ defaultSegment }: RegisterProps) {
                     Indicação verificada pelo parceiro <strong className="text-white">{partnerInfo.firstName}</strong>
                   </p>
                   <p className="text-emerald-400 mt-0.5">
-                    Condição promocional aplicada: R$ 20/mês OFF no mensal ou até R$ 681 off no anual após os 7 dias grátis.
+                    Sua conta iniciará com 7 dias grátis e ficará vinculada à indicação deste parceiro.
                   </p>
                 </div>
               </div>

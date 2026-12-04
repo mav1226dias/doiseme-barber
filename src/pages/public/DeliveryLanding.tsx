@@ -90,21 +90,21 @@ const DEFAULT_DELIVERY_PLANS: PlanOption[] = [
     id: 'premium',
     ...DELIVERY_PLAN_OVERRIDES.premium,
     monthlyPrice: 139.9,
-    annualPrice: 1197.0,
+    annualPrice: 1678.8,
     highlighted: true
   },
   {
     id: 'profissional',
     ...DELIVERY_PLAN_OVERRIDES.profissional,
     monthlyPrice: 119.9,
-    annualPrice: 1039.0,
+    annualPrice: 1438.8,
     highlighted: false
   },
   {
     id: 'essencial',
     ...DELIVERY_PLAN_OVERRIDES.essencial,
     monthlyPrice: 79.9,
-    annualPrice: 659.0,
+    annualPrice: 958.8,
     highlighted: false
   }
 ];
@@ -198,7 +198,7 @@ export default function DeliveryLanding() {
   }, []);
 
   const featuredPlan = plans.find((p) => p.id === 'premium') || plans[0];
-  const featuredMonthlyEquivalent = (featuredPlan?.annualPrice || 1197) / 12;
+  const featuredMonthlyEquivalent = (featuredPlan?.annualPrice || 1678.8) / 12;
 
   const grossDeliveryRevenue = monthlyOrders * avgTicket;
   const monthlyFeeBurned = grossDeliveryRevenue * (marketplaceFeePct / 100);
@@ -650,7 +650,7 @@ export default function DeliveryLanding() {
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
               <p className="text-xs text-zinc-400 tabular-nums">
-                Já descontando a mensalidade do plano Delivery Completo (R$ {formatBRL(featuredMonthlyEquivalent)}/mês no anual).
+                Já descontando a mensalidade do plano Delivery Completo (R$ {formatBRL(featuredMonthlyEquivalent)}/mês).
               </p>
               <Link
                 to="/delivery/cadastro"
@@ -687,7 +687,7 @@ export default function DeliveryLanding() {
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Anual (Até 33% off)
+              Anual (365 dias)
             </button>
             <button
               type="button"
@@ -710,14 +710,14 @@ export default function DeliveryLanding() {
                 Indicação de parceiro ativa ({activeRefCode.toUpperCase()}).
               </p>
               <p className="text-xs text-zinc-300 mt-0.5">
-                Sua conta Delivery recebe o desconto promocional exclusivo vinculado a este parceiro.
+                Sua conta Delivery será vinculada à indicação deste parceiro com 7 dias grátis para testar.
               </p>
             </div>
             <Link
               to={`/delivery/cadastro?ref=${encodeURIComponent(activeRefCode)}`}
               className="inline-flex items-center justify-center gap-2 bg-[#EA580C] text-white font-bold text-xs sm:text-sm px-4 py-2.5 rounded-xl hover:bg-[#F97316] transition-colors whitespace-nowrap shrink-0"
             >
-              Criar Cardápio com Desconto
+              Criar meu Cardápio
               <ArrowRight className="w-4 h-4" />
             </Link>
           </div>
@@ -727,7 +727,6 @@ export default function DeliveryLanding() {
           {plans.map((plan) => {
             const displayPrice =
               billingCycle === 'annual' ? plan.annualPrice / 12 : plan.monthlyPrice;
-            const annualSavings = Math.max(0, plan.monthlyPrice * 12 - plan.annualPrice);
             const dailyCost = displayPrice / 30;
             return (
               <div
@@ -754,11 +753,6 @@ export default function DeliveryLanding() {
                   <p className="text-sm text-zinc-300">{plan.subtitle}</p>
 
                   <div className="pt-2 pb-4 border-b border-white/10">
-                    {billingCycle === 'annual' && (
-                      <p className="text-xs text-zinc-500 line-through tabular-nums">
-                        De R$ {formatBRL(plan.monthlyPrice)}/mês no mensal
-                      </p>
-                    )}
                     <div className="flex items-baseline gap-1.5 tabular-nums">
                       <span className="text-sm text-zinc-400">R$</span>
                       <span className="text-4xl font-bold text-white">
@@ -768,8 +762,7 @@ export default function DeliveryLanding() {
                     </div>
                     {billingCycle === 'annual' ? (
                       <p className="text-xs text-[#FB923C] mt-1 tabular-nums">
-                        Apenas R$ {formatBRL(dailyCost)}/dia · R$ {formatBRL(plan.annualPrice)}/ano (Economize R${' '}
-                        {formatBRL(annualSavings)})
+                        Apenas R$ {formatBRL(dailyCost)}/dia · R$ {formatBRL(plan.annualPrice)}/ano (Cobrança anual)
                       </p>
                     ) : (
                       <p className="text-xs text-zinc-400 mt-1 tabular-nums">

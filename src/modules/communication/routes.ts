@@ -147,25 +147,39 @@ const sendManualTemplateSchema = z.object({
   idempotency_key: z.string().trim().max(160).nullable().optional()
 });
 
+const firstApproachVariationSchema = z.object({
+  index: z.number().int().min(1).max(5),
+  key: z.string().trim().min(1).max(60),
+  label: z.string().trim().min(1).max(80),
+  template: z.string().trim().min(10).max(1200),
+  enabled: z.boolean()
+});
+
 const masterProspectingConfigSchema = z.object({
   enabled: z.boolean().optional(),
   organizationId: z.string().trim().max(80).optional(),
   ownerAlertWhatsapp: z.string().trim().max(32).optional(),
   offerUrl: z.string().trim().max(300).optional(),
   trialDays: z.number().int().min(1).max(60).optional(),
-  dailyOutreachLimit: z.number().int().min(1).max(60).optional(),
+  dailyOutreachLimit: z.number().int().min(1).max(100).optional(),
   minDelayMinutes: z.number().int().min(1).max(60).optional(),
+  randomIntervalMinMinutes: z.number().int().min(1).max(15).optional(),
+  randomIntervalMaxMinutes: z.number().int().min(1).max(30).optional(),
   businessHoursStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
   businessHoursEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
   timezone: z.string().trim().min(2).max(60).optional(),
-  maxAiTurnsPerLead: z.number().int().min(2).max(15).optional(),
+  maxAiTurnsPerLead: z.number().int().min(0).max(999).optional(),
   engageAllInboundOnChannel: z.boolean().optional(),
+  approachSelectionMode: z.enum(['rotative', 'random']).optional(),
+  firstApproachVariations: z.array(firstApproachVariationSchema).min(1).max(5).optional(),
   firstApproachTemplate: z.string().trim().min(5).max(1200).optional(),
-  salesPlaybookPrompt: z.string().trim().min(10).max(3000).optional()
+  useCustomSingleTemplate: z.boolean().optional(),
+  salesPlaybookPrompt: z.string().trim().min(10).max(4000).optional()
 });
 
 const prospectLeadItemSchema = z.object({
   businessName: z.string().trim().max(100),
+  businessType: z.string().trim().max(40).optional(),
   phone: z.string().trim().max(32),
   city: z.string().trim().max(80).optional(),
   neighborhood: z.string().trim().max(80).optional(),
@@ -182,6 +196,7 @@ const updateProspectLeadStatusSchema = z.object({
     'queued',
     'contacted',
     'talking',
+    'sale_accepted',
     'hot_handoff',
     'converted',
     'opted_out',
@@ -191,16 +206,19 @@ const updateProspectLeadStatusSchema = z.object({
 
 const testProspectAiSchema = z.object({
   businessName: z.string().trim().max(100).optional(),
+  businessType: z.string().trim().max(40).optional(),
   city: z.string().trim().max(80).optional(),
+  notes: z.string().trim().max(300).optional(),
+  decisionMakerStatus: z.enum(['unknown', 'gatekeeper', 'decision_maker']).optional(),
   message: z.string().trim().min(1).max(1000),
   history: z
     .array(
       z.object({
         role: z.enum(['assistant', 'user']),
-        text: z.string().trim().max(1000)
+        text: z.string().trim().max(1200)
       })
     )
-    .max(10)
+    .max(20)
     .optional()
 });
 

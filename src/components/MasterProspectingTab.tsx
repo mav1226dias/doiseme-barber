@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BarChart3,
   Bot,
   Check,
+  Clock,
   Copy,
   ExternalLink,
   Flame,
@@ -13,12 +15,32 @@ import {
   RefreshCw,
   Save,
   Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   UserCheck
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+type BeautyBusinessType = 'salon' | 'aesthetics' | 'lash' | 'nails' | 'beauty_general';
+type ProspectLeadStatus =
+  | 'queued'
+  | 'contacted'
+  | 'talking'
+  | 'sale_accepted'
+  | 'hot_handoff'
+  | 'converted'
+  | 'opted_out'
+  | 'closed';
+
+interface FirstApproachVariation {
+  index: 1 | 2 | 3 | 4 | 5;
+  key: string;
+  label: string;
+  template: string;
+  enabled: boolean;
+}
 
 interface ProspectingConfig {
   enabled: boolean;
@@ -28,12 +50,19 @@ interface ProspectingConfig {
   trialDays: number;
   dailyOutreachLimit: number;
   minDelayMinutes: number;
+  randomIntervalMinMinutes: number;
+  randomIntervalMaxMinutes: number;
   businessHoursStart: string;
   businessHoursEnd: string;
   timezone: string;
   maxAiTurnsPerLead: number;
   engageAllInboundOnChannel: boolean;
+  approachSelectionMode: 'rotative' | 'random';
+  firstApproachVariations: FirstApproachVariation[];
   firstApproachTemplate: string;
+  useCustomSingleTemplate: boolean;
+  maxDiscountPercent: number;
+  targetConversionRatePct: number;
   salesPlaybookPrompt: string;
   ingestTokenLast4: string | null;
   hasIngestToken: boolean;
@@ -44,13 +73,26 @@ interface ProspectingConfig {
 interface ProspectingLead {
   id: string;
   businessName: string;
+  businessType: BeautyBusinessType;
   city: string;
   neighborhood: string;
   phoneE164: string;
   source: 'manus' | 'manual' | 'csv' | 'inbound';
   notes: string;
-  status: 'queued' | 'contacted' | 'talking' | 'hot_handoff' | 'converted' | 'opted_out' | 'closed';
+  status: ProspectLeadStatus;
   aiTurnsCount: number;
+  approachIndex: number | null;
+  approachKey: string | null;
+  firstMessageSent: string | null;
+  decisionMakerStatus: 'unknown' | 'gatekeeper' | 'decision_maker';
+  contactRole: string | null;
+  identifiedNeed: string | null;
+  chosenPlanId: 'essencial' | 'profissional' | 'premium' | null;
+  billingCycle: 'monthly' | 'annual' | null;
+  regularPrice: number | null;
+  discountPercent: number | null;
+  finalPrice: number | null;
+  agreedNextStep: string | null;
   ownerAlertSentAt: string | null;
   lastContactedAt: string | null;
   lastInboundAt: string | null;
@@ -59,6 +101,93 @@ interface ProspectingLead {
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+interface DispatchLogEntry {
+  id: string;
+  leadId: string | null;
+  businessName: string | null;
+  approachIndex: number | null;
+  plannedAt: string;
+  actualSentAt: string | null;
+  intervalMs: number | null;
+  nextAllowedAt: string | null;
+  result: 'sent' | 'blocked' | 'failed';
+  reasonCode: string;
+  detail: string;
+}
+
+interface ProspectingAnalytics {
+  targetConversionRatePct: number;
+  funnel: {
+    leadsReceived: number;
+    eligibleLeads: number;
+    conversationsStarted: number;
+    responsesReceived: number;
+    decisionMakersReached: number;
+    qualifiedLeads: number;
+    salesAccepted: number;
+    paymentsFormalized: number;
+  };
+  rates: {
+    responseRatePct: number;
+    decisionMakerRatePct: number;
+    acceptanceRatePct: number;
+    formalizedConversionRatePct: number;
+    goalReached: boolean;
+    minimumSampleForGoalMet: boolean;
+  };
+  bySource: Array<{
+    key: string;
+    label: string;
+    total: number;
+    started: number;
+    responses: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byBusinessType: Array<{
+    key: BeautyBusinessType;
+    label: string;
+    total: number;
+    started: number;
+    responses: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byApproach: Array<{
+    approachIndex: number;
+    label: string;
+    sent: number;
+    responses: number;
+    responseRatePct: number;
+    decisionMakersReached: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byPlan: Array<{
+    planId: string;
+    planName: string;
+    count: number;
+    avgDiscountPct: number;
+    totalFinalValue: number;
+  }>;
+  byDiscountBand: Array<{
+    band: string;
+    count: number;
+    acceptedCount: number;
+    convertedCount: number;
+  }>;
+}
+
+interface CommercialPlanSpec {
+  id: 'essencial' | 'profissional' | 'premium';
+  name: string;
+  audience: string;
+  monthlyPrice: number;
+  annualPrice: number;
+  maxProfessionalsLabel: string;
+  verifiedFeatures: string[];
 }
 
 interface ProspectingStateResponse {
@@ -76,15 +205,30 @@ interface ProspectingStateResponse {
     sentCount: number;
     lastSentAt: string | null;
   };
+  scheduler: {
+    inFlight: boolean;
+    inFlightStartedAt: string | null;
+    lastStartedAt: string | null;
+    nextAllowedAt: string | null;
+    plannedAt: string | null;
+    lastIntervalMs: number | null;
+    withinBusinessHours: boolean;
+    rotationCursor: number;
+    recentDispatchLogs: DispatchLogEntry[];
+  };
   counts: {
     total: number;
     queued: number;
     contacted: number;
     talking: number;
+    saleAccepted: number;
     hotHandoff: number;
     converted: number;
     optedOut: number;
+    closed: number;
   };
+  analytics: ProspectingAnalytics;
+  plansCatalog: Record<'essencial' | 'profissional' | 'premium', CommercialPlanSpec>;
   leads: ProspectingLead[];
 }
 
@@ -93,17 +237,53 @@ interface Props {
   onImpersonateShop?: (shop: any) => void;
 }
 
+const BUSINESS_TYPE_OPTIONS: Array<{ value: BeautyBusinessType; label: string }> = [
+  { value: 'salon', label: 'Salão de beleza / cabeleireiros' },
+  { value: 'aesthetics', label: 'Clínica / espaço de estética' },
+  { value: 'lash', label: 'Lash designer / cílios' },
+  { value: 'nails', label: 'Manicure / nail designer' },
+  { value: 'beauty_general', label: 'Beleza (geral)' }
+];
+
+function getBusinessTypeShortLabel(type: BeautyBusinessType): string {
+  switch (type) {
+    case 'salon':
+      return 'Salão';
+    case 'aesthetics':
+      return 'Estética';
+    case 'lash':
+      return 'Lash';
+    case 'nails':
+      return 'Nails';
+    default:
+      return 'Beleza';
+  }
+}
+
 function formatBrPhone(raw: string): string {
   const digits = String(raw || '').replace(/\D/g, '');
-  const local = digits.startsWith('55') && (digits.length === 12 || digits.length === 13)
-    ? digits.slice(2)
-    : digits;
+  const local =
+    digits.startsWith('55') && (digits.length === 12 || digits.length === 13)
+      ? digits.slice(2)
+      : digits;
   if (local.length === 11) return `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`;
   if (local.length === 10) return `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
   return digits;
 }
 
-function getLeadStatusMeta(status: ProspectingLead['status']): {
+function formatBrl(val: number | null | undefined): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+  return `R$ ${val.toFixed(2).replace('.', ',')}`;
+}
+
+function formatDateTimeShort(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function getLeadStatusMeta(status: ProspectLeadStatus): {
   label: string;
   textClass: string;
 } {
@@ -113,11 +293,13 @@ function getLeadStatusMeta(status: ProspectingLead['status']): {
     case 'contacted':
       return { label: '1ª msg enviada', textClass: 'text-sky-700 dark:text-sky-400' };
     case 'talking':
-      return { label: 'Em conversa IA', textClass: 'text-amber-700 dark:text-[#D4AF37]' };
+      return { label: 'Em conversa (Luna)', textClass: 'text-amber-700 dark:text-[#D4AF37]' };
+    case 'sale_accepted':
+      return { label: 'Venda Aceita', textClass: 'text-emerald-700 dark:text-emerald-400' };
     case 'hot_handoff':
-      return { label: 'Quente (Handoff)', textClass: 'text-orange-600 dark:text-orange-400' };
+      return { label: 'Handoff Humano', textClass: 'text-orange-600 dark:text-orange-400' };
     case 'converted':
-      return { label: 'Convertido', textClass: 'text-emerald-700 dark:text-emerald-400' };
+      return { label: 'Pagamento Formalizado', textClass: 'text-emerald-800 dark:text-emerald-300' };
     case 'opted_out':
       return { label: 'Opt-out', textClass: 'text-red-600 dark:text-red-400' };
     case 'closed':
@@ -131,6 +313,11 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
   const [savingConfig, setSavingConfig] = useState(false);
   const [configDraft, setConfigDraft] = useState<ProspectingConfig | null>(null);
 
+  // Analytics subtab
+  const [analyticsView, setAnalyticsView] = useState<
+    'approach' | 'businessType' | 'source' | 'plans'
+  >('approach');
+
   // Manus token & bulk import
   const [rotatingToken, setRotatingToken] = useState(false);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
@@ -138,6 +325,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
   const [bulkText, setBulkText] = useState('');
   const [singleLead, setSingleLead] = useState({
     businessName: '',
+    businessType: 'salon' as BeautyBusinessType,
     phone: '',
     city: '',
     neighborhood: '',
@@ -147,20 +335,37 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
 
   // Dispatch & Filter
   const [dispatching, setDispatching] = useState(false);
-  const [leadFilter, setLeadFilter] = useState<'all' | ProspectingLead['status']>('all');
+  const [leadFilter, setLeadFilter] = useState<'all' | ProspectLeadStatus>('all');
 
   // Simulator
-  const [simBusinessName, setSimBusinessName] = useState('Barbearia Corte Fino');
+  const [simBusinessName, setSimBusinessName] = useState('Studio Bella Beleza');
+  const [simBusinessType, setSimBusinessType] = useState<BeautyBusinessType>('salon');
   const [simCity, setSimCity] = useState('Curitiba');
-  const [simMessage, setSimMessage] = useState('Oi! Como funciona esse sistema e quanto custa?');
-  const [simHistory, setSimHistory] = useState<Array<{ role: 'assistant' | 'user'; text: string }>>([]);
+  const [simDmStatus, setSimDmStatus] = useState<'unknown' | 'gatekeeper' | 'decision_maker'>(
+    'unknown'
+  );
+  const [simMessage, setSimMessage] = useState(
+    'Oi! Sou a dona do salão, como funciona a Doiseme e quanto custa?'
+  );
+  const [simHistory, setSimHistory] = useState<
+    Array<{ role: 'assistant' | 'user'; text: string }>
+  >([]);
   const [simulating, setSimulating] = useState(false);
+  const [simError, setSimError] = useState<string | null>(null);
   const [lastSimDecision, setLastSimDecision] = useState<{
     reply: string;
     stage: string;
+    decisionMakerStatus?: string;
     handoffToOwner: boolean;
+    shouldPauseAutomation?: boolean;
+    identifiedNeed?: string | null;
+    chosenPlanId?: string | null;
+    discountPercent?: number;
+    agreedNextStep?: string | null;
     summaryForOwner: string;
-    discoveredContactName: string | null;
+    validationWarning?: string | null;
+    validatedOffer?: any;
+    previewOwnerSummary?: string;
   } | null>(null);
 
   const loadState = useCallback(async () => {
@@ -207,12 +412,14 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           offerUrl: payload.offerUrl,
           trialDays: Number(payload.trialDays),
           dailyOutreachLimit: Number(payload.dailyOutreachLimit),
-          minDelayMinutes: Number(payload.minDelayMinutes),
+          randomIntervalMinMinutes: Number(payload.randomIntervalMinMinutes || 1),
+          randomIntervalMaxMinutes: Number(payload.randomIntervalMaxMinutes || 5),
           businessHoursStart: payload.businessHoursStart,
           businessHoursEnd: payload.businessHoursEnd,
-          maxAiTurnsPerLead: Number(payload.maxAiTurnsPerLead),
           engageAllInboundOnChannel: payload.engageAllInboundOnChannel,
-          firstApproachTemplate: payload.firstApproachTemplate,
+          approachSelectionMode: payload.approachSelectionMode,
+          firstApproachVariations: payload.firstApproachVariations,
+          useCustomSingleTemplate: false,
           salesPlaybookPrompt: payload.salesPlaybookPrompt
         })
       });
@@ -221,7 +428,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         toast.error(data.error || 'Erro ao salvar configurações.');
         return;
       }
-      toast.success('Configurações da Prospecção IA salvas!');
+      toast.success('Configurações da Luna salvas!');
       await loadState();
     } catch {
       toast.error('Erro de conexão ao salvar configurações.');
@@ -270,19 +477,19 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
   const manusPromptTemplate = useMemo(() => {
     const tokenPlaceholder = revealedToken || '<COLE_SEU_TOKEN_DO_PAINEL_MASTER>';
     return [
-      'Pesquise barbearias reais no Google Maps / Instagram da minha cidade alvo que ainda não tenham link de agendamento profissional na bio ou que estejam buscando mais clientes.',
-      'Para cada barbearia encontrada com WhatsApp válido, envie um POST JSON (em lotes de até 25 leads) para:',
+      'Pesquise negócios reais de beleza feminina (salões de beleza e cabeleireiros, clínicas e espaços de estética, lash designers / extensão de cílios, manicures e nail designers) no Google Maps / Instagram da cidade alvo que não tenham link de agendamento profissional na bio ou precisem organizar agenda/retornos.',
+      'Para cada estabelecimento com WhatsApp válido, envie um POST JSON (em lotes de até 25 leads) para:',
       `URL: ${ingestUrl}`,
       `Header: x-prospecting-token: ${tokenPlaceholder}`,
-      'Body JSON: { "leads": [{ "businessName": "Nome da Barbearia", "phone": "55DDD9XXXXXXXX", "city": "Cidade", "neighborhood": "Bairro", "notes": "Nota Maps / observação rápida" }] }',
-      'Não invente telefones e envie apenas números reais de atendimento da barbearia.'
+      'Body JSON: { "leads": [{ "businessName": "Nome do Espaço", "businessType": "salon | aesthetics | lash | nails", "phone": "55DDD9XXXXXXXX", "city": "Cidade", "neighborhood": "Bairro", "notes": "Observação verificada (sem inventar)" }] }',
+      'Não invente telefones, avaliações ou informações não confirmadas.'
     ].join('\n');
   }, [ingestUrl, revealedToken]);
 
   const handleAddSingleLead = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!singleLead.businessName.trim() || !singleLead.phone.trim()) {
-      toast.error('Informe nome da barbearia e WhatsApp.');
+      toast.error('Informe nome do estabelecimento e WhatsApp.');
       return;
     }
     setAddingLeads(true);
@@ -306,13 +513,18 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
       }
       if (data.addedCount === 0) {
         toast.warning(
-          data.duplicateCount > 0
-            ? 'Este número já existe na lista.'
-            : 'Número de WhatsApp inválido.'
+          data.duplicateCount > 0 ? 'Este número já existe na lista.' : 'Número de WhatsApp inválido.'
         );
       } else {
-        toast.success('Barbearia adicionada na fila!');
-        setSingleLead({ businessName: '', phone: '', city: '', neighborhood: '', notes: '' });
+        toast.success('Negócio de beleza adicionado na fila!');
+        setSingleLead({
+          businessName: '',
+          businessType: 'salon',
+          phone: '',
+          city: '',
+          neighborhood: '',
+          notes: ''
+        });
       }
       await loadState();
     } catch {
@@ -339,7 +551,8 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         phone: parts[1] || '',
         city: parts[2] || '',
         neighborhood: parts[3] || '',
-        notes: parts[4] || ''
+        businessType: parts[4] || undefined,
+        notes: parts[5] || ''
       };
     });
 
@@ -383,8 +596,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
-          leadId: leadId || undefined,
-          bypassCadenceCheck: Boolean(leadId)
+          leadId: leadId || undefined
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -393,7 +605,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         return;
       }
       if (data.dispatched) {
-        toast.success(data.message || 'Mensagem enviada!');
+        toast.success(data.message || 'Abordagem enviada pela Luna!');
       } else {
         toast.warning(data.message || 'Nenhum envio realizado.');
       }
@@ -405,17 +617,20 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
     }
   };
 
-  const handleUpdateLeadStatus = async (leadId: string, status: ProspectingLead['status']) => {
+  const handleUpdateLeadStatus = async (leadId: string, status: ProspectLeadStatus) => {
     const token = localStorage.getItem('token');
     try {
-      const res = await fetch(`/api/admin/master/prospecting/leads/${encodeURIComponent(leadId)}/status`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({ status })
-      });
+      const res = await fetch(
+        `/api/admin/master/prospecting/leads/${encodeURIComponent(leadId)}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ status })
+        }
+      );
       if (!res.ok) {
         toast.error('Erro ao atualizar status.');
         return;
@@ -449,6 +664,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
     e.preventDefault();
     if (!simMessage.trim()) return;
     setSimulating(true);
+    setSimError(null);
     const token = localStorage.getItem('token');
     try {
       const res = await fetch('/api/admin/master/prospecting/test-ai', {
@@ -459,17 +675,24 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         },
         body: JSON.stringify({
           businessName: simBusinessName,
+          businessType: simBusinessType,
           city: simCity,
+          decisionMakerStatus: simDmStatus,
           message: simMessage,
           history: simHistory
         })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.decision) {
-        toast.error(data.error || 'Erro ao consultar IA Gemini.');
+        const msg = data.error || `Erro ao consultar IA Gemini (HTTP ${res.status}).`;
+        setSimError(msg);
+        toast.error(msg);
         return;
       }
       setLastSimDecision(data.decision);
+      if (data.decision.decisionMakerStatus) {
+        setSimDmStatus(data.decision.decisionMakerStatus);
+      }
       setSimHistory((prev) => [
         ...prev,
         { role: 'user', text: simMessage },
@@ -477,10 +700,23 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
       ]);
       setSimMessage('');
     } catch {
-      toast.error('Erro de rede ao testar IA.');
+      const msg = 'Erro de rede ao testar IA.';
+      setSimError(msg);
+      toast.error(msg);
     } finally {
       setSimulating(false);
     }
+  };
+
+  const updateVariation = (
+    idx: number,
+    patch: Partial<FirstApproachVariation>
+  ) => {
+    if (!configDraft) return;
+    const nextVars = configDraft.firstApproachVariations.map((v) =>
+      v.index === idx ? { ...v, ...patch } : v
+    );
+    setConfigDraft({ ...configDraft, firstApproachVariations: nextVars });
   };
 
   const filteredLeads = useMemo(() => {
@@ -497,25 +733,28 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
   if (loading && !configDraft) {
     return (
       <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-8 text-center text-sm text-zinc-500 dark:text-zinc-400">
-        Carregando módulo de Prospecção IA (B2B)...
+        Carregando Prospecção IA · Luna (Linha de Beleza Feminina)...
       </div>
     );
   }
 
+  const analytics = state?.analytics;
+  const scheduler = state?.scheduler;
+
   return (
     <div className="space-y-6">
-      {/* KPI Strip */}
+      {/* Header & Top KPIs */}
       <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl overflow-hidden">
         <div className="p-5 border-b border-zinc-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <Bot className="w-5 h-5 text-[#B69121] dark:text-[#D4AF37]" />
               <h2 className="text-lg font-bold text-zinc-900 dark:text-white font-serif">
-                Prospecção Comercial IA (B2B · Exclusivo Master)
+                Prospecção IA · Luna — Linha de Beleza Feminina
               </h2>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              Receba listas do Manus, faça o primeiro contato em cadência segura e deixe o Gemini qualificar o dono da barbearia até chamar você no WhatsApp.
+              Venda consultiva para salões de beleza, estética, lash designers e manicures/nail designers com 5 abordagens iniciais, cadência aleatória de 1–5 min e desconto progressivo validado até 30%.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -539,26 +778,32 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-zinc-100 dark:divide-zinc-800 bg-zinc-50/40 dark:bg-zinc-950/30">
+        <div className="grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-zinc-100 dark:divide-zinc-800 bg-zinc-50/40 dark:bg-zinc-950/30">
           <div className="p-4">
             <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Na fila de envio</div>
             <div className="text-xl font-bold tabular-nums text-zinc-900 dark:text-white mt-0.5">
               {state?.counts.queued || 0}
             </div>
           </div>
-          <div className="p-4 border-l border-zinc-100 dark:border-zinc-800 lg:border-l-0">
-            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Em conversa (IA)</div>
+          <div className="p-4">
+            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Em conversa (Luna)</div>
             <div className="text-xl font-bold tabular-nums text-amber-700 dark:text-[#D4AF37] mt-0.5">
               {(state?.counts.contacted || 0) + (state?.counts.talking || 0)}
             </div>
           </div>
           <div className="p-4">
-            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Quentes (Handoff Master)</div>
+            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Vendas Aceitas</div>
+            <div className="text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+              {state?.counts.saleAccepted || 0}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Handoff Humano</div>
             <div className="text-xl font-bold tabular-nums text-orange-600 dark:text-orange-400 mt-0.5">
               {state?.counts.hotHandoff || 0}
             </div>
           </div>
-          <div className="p-4 border-l border-zinc-100 dark:border-zinc-800 lg:border-l-0">
+          <div className="p-4 col-span-2 lg:col-span-1">
             <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">Disparos hoje / Limite</div>
             <div className="text-xl font-bold tabular-nums text-zinc-900 dark:text-white mt-0.5">
               {state?.daily.sentCount || 0} / {configDraft?.dailyOutreachLimit || 20}
@@ -567,9 +812,205 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         </div>
       </section>
 
+      {/* Funnel & 25% Conversion Goal Analytics */}
+      {analytics && (
+        <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37]" />
+              <h3 className="text-base font-bold text-zinc-900 dark:text-white font-serif">
+                Funil Comercial &amp; Meta de Conversão ({analytics.targetConversionRatePct}%)
+              </h3>
+            </div>
+            <div className="text-xs text-zinc-500 dark:text-zinc-400">
+              Conversão formalizada atual:{' '}
+              <span className="font-bold tabular-nums text-zinc-900 dark:text-white">
+                {analytics.rates.formalizedConversionRatePct}%
+              </span>{' '}
+              (aceite comercial: {analytics.rates.acceptanceRatePct}% · meta referência:{' '}
+              {analytics.targetConversionRatePct}%
+              {!analytics.rates.minimumSampleForGoalMet ? ' · amostra insuficiente (<20 conversas)' : ''})
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs">
+            {[
+              { label: 'Leads recebidos', value: analytics.funnel.leadsReceived },
+              { label: 'Elegíveis', value: analytics.funnel.eligibleLeads },
+              { label: 'Conversas iniciadas', value: analytics.funnel.conversationsStarted },
+              { label: 'Respostas recebidas', value: analytics.funnel.responsesReceived },
+              { label: 'Decisores alcançados', value: analytics.funnel.decisionMakersReached },
+              { label: 'Qualificados', value: analytics.funnel.qualifiedLeads },
+              { label: 'Vendas aceitas', value: analytics.funnel.salesAccepted },
+              { label: 'Pagtos formalizados', value: analytics.funnel.paymentsFormalized }
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/40 p-3"
+              >
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-tight">
+                  {item.label}
+                </div>
+                <div className="text-lg font-bold tabular-nums text-zinc-900 dark:text-white mt-1">
+                  {item.value}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'approach', label: 'Por Abordagem (1–5)' },
+                  { id: 'businessType', label: 'Por Nicho de Beleza' },
+                  { id: 'source', label: 'Por Origem' },
+                  { id: 'plans', label: 'Por Plano & Desconto' }
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAnalyticsView(tab.id)}
+                  className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                    analyticsView === tab.id
+                      ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                      : 'bg-zinc-100 dark:bg-zinc-800/70 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {analyticsView === 'approach' && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
+                      <th className="py-2 pr-3 font-semibold">Abordagem</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Enviadas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Respostas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Taxa resp.</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Decisores</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Aceites</th>
+                      <th className="py-2 pl-2 font-semibold tabular-nums">Convertidos</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                    {analytics.byApproach.map((row) => (
+                      <tr key={row.approachIndex}>
+                        <td className="py-2 pr-3 font-medium text-zinc-800 dark:text-zinc-200">{row.label}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.sent}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.responses}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.responseRatePct}%</td>
+                        <td className="py-2 px-2 tabular-nums">{row.decisionMakersReached}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.salesAccepted}</td>
+                        <td className="py-2 pl-2 tabular-nums">{row.converted}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {analyticsView === 'businessType' && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
+                      <th className="py-2 pr-3 font-semibold">Segmento</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Leads</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Iniciadas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Respostas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Vendas Aceitas</th>
+                      <th className="py-2 pl-2 font-semibold tabular-nums">Formalizados</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                    {analytics.byBusinessType.map((row) => (
+                      <tr key={row.key}>
+                        <td className="py-2 pr-3 font-medium text-zinc-800 dark:text-zinc-200">{row.label}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.total}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.started}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.responses}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.salesAccepted}</td>
+                        <td className="py-2 pl-2 tabular-nums">{row.converted}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {analyticsView === 'source' && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead>
+                    <tr className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500">
+                      <th className="py-2 pr-3 font-semibold">Origem</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Leads</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Iniciadas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Respostas</th>
+                      <th className="py-2 px-2 font-semibold tabular-nums">Vendas Aceitas</th>
+                      <th className="py-2 pl-2 font-semibold tabular-nums">Formalizados</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                    {analytics.bySource.map((row) => (
+                      <tr key={row.key}>
+                        <td className="py-2 pr-3 font-medium text-zinc-800 dark:text-zinc-200">{row.label}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.total}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.started}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.responses}</td>
+                        <td className="py-2 px-2 tabular-nums">{row.salesAccepted}</td>
+                        <td className="py-2 pl-2 tabular-nums">{row.converted}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {analyticsView === 'plans' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-zinc-700 dark:text-zinc-300">Por Plano</div>
+                  {analytics.byPlan.map((p) => (
+                    <div
+                      key={p.planId}
+                      className="flex items-center justify-between py-1.5 border-b border-zinc-100 dark:border-zinc-800"
+                    >
+                      <span>{p.planName}</span>
+                      <span className="tabular-nums text-zinc-600 dark:text-zinc-400">
+                        {p.count} negociação(ões) · desc. médio {p.avgDiscountPct}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-zinc-700 dark:text-zinc-300">Por Faixa de Desconto</div>
+                  {analytics.byDiscountBand.map((b) => (
+                    <div
+                      key={b.band}
+                      className="flex items-center justify-between py-1.5 border-b border-zinc-100 dark:border-zinc-800"
+                    >
+                      <span>{b.band}</span>
+                      <span className="tabular-nums text-zinc-600 dark:text-zinc-400">
+                        {b.count} oferta(s) · {b.acceptedCount} aceite(s) · {b.convertedCount} pago(s)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {configDraft && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Channel, Cadence & AI Playbook */}
+          {/* Left: Channel, Scheduler, 5 Approaches & Playbook */}
           <div className="xl:col-span-7 space-y-6">
             <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-zinc-100 dark:border-zinc-800">
@@ -581,7 +1022,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                     className="w-4 h-4 rounded border-zinc-300"
                   />
                   <span className="text-sm font-bold text-zinc-900 dark:text-white">
-                    Ativar Agente Vendedor B2B no WhatsApp selecionado
+                    Ativar Luna (Assistente Comercial Virtual da Doiseme) no WhatsApp selecionado
                   </span>
                 </label>
               </div>
@@ -625,19 +1066,21 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                     >
                       {state.channelStatus.connected
                         ? `Canal Evolution pronto: ${state.channelStatus.channelName || 'WhatsApp'} (${formatBrPhone(state.channelStatus.phoneE164 || '')})`
-                        : 'Nenhum canal Evolution conectado com termo aceito neste perfil. Use um chip secundário exclusivo na Central de Comunicação dele.'}
+                        : 'Nenhum canal Evolution conectado com termo aceito neste perfil.'}
                     </p>
                   )}
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1.5">
-                    Seu WhatsApp para Alertas de Lead Quente *
+                    WhatsApp do Responsável Humano (Alertas &amp; Fechamento) *
                   </label>
                   <input
                     type="tel"
                     value={configDraft.ownerAlertWhatsapp}
-                    onChange={(e) => setConfigDraft({ ...configDraft, ownerAlertWhatsapp: e.target.value })}
+                    onChange={(e) =>
+                      setConfigDraft({ ...configDraft, ownerAlertWhatsapp: e.target.value })
+                    }
                     placeholder="5511999998888"
                     className="w-full min-h-[44px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-base sm:text-sm bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white font-mono tabular-nums outline-none focus:border-[#D4AF37]"
                   />
@@ -645,7 +1088,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
 
                 <div>
                   <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1.5">
-                    Link de Cadastro / Oferta
+                    Link Oficial de Cadastro / Sistema
                   </label>
                   <input
                     type="url"
@@ -657,11 +1100,11 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </div>
               </div>
 
-              {/* Safety Cadence Controls */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+              {/* Random 1-5 min interval & Business hours */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Dias grátis (oferta)
+                    Teste grátis (dias)
                   </label>
                   <input
                     type="number"
@@ -674,12 +1117,12 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Limite diário envios
+                    Limite diário
                   </label>
                   <input
                     type="number"
                     min={1}
-                    max={60}
+                    max={100}
                     value={configDraft.dailyOutreachLimit}
                     onChange={(e) =>
                       setConfigDraft({ ...configDraft, dailyOutreachLimit: Number(e.target.value) })
@@ -694,55 +1137,82 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   <input
                     type="number"
                     min={1}
-                    max={60}
-                    value={configDraft.minDelayMinutes}
+                    max={15}
+                    value={configDraft.randomIntervalMinMinutes}
                     onChange={(e) =>
-                      setConfigDraft({ ...configDraft, minDelayMinutes: Number(e.target.value) })
+                      setConfigDraft({
+                        ...configDraft,
+                        randomIntervalMinMinutes: Number(e.target.value)
+                      })
                     }
                     className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
                   />
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Janela início
-                  </label>
-                  <input
-                    type="time"
-                    value={configDraft.businessHoursStart}
-                    onChange={(e) =>
-                      setConfigDraft({ ...configDraft, businessHoursStart: e.target.value })
-                    }
-                    className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Janela fim
-                  </label>
-                  <input
-                    type="time"
-                    value={configDraft.businessHoursEnd}
-                    onChange={(e) =>
-                      setConfigDraft({ ...configDraft, businessHoursEnd: e.target.value })
-                    }
-                    className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Máx. turnos IA / lead
+                    Intervalo máx. (min)
                   </label>
                   <input
                     type="number"
-                    min={2}
-                    max={15}
-                    value={configDraft.maxAiTurnsPerLead}
+                    min={1}
+                    max={30}
+                    value={configDraft.randomIntervalMaxMinutes}
                     onChange={(e) =>
-                      setConfigDraft({ ...configDraft, maxAiTurnsPerLead: Number(e.target.value) })
+                      setConfigDraft({
+                        ...configDraft,
+                        randomIntervalMaxMinutes: Number(e.target.value)
+                      })
                     }
                     className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
                   />
                 </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                    Janela ({configDraft.businessHoursStart}–{configDraft.businessHoursEnd})
+                  </label>
+                  <div className="flex gap-1">
+                    <input
+                      type="time"
+                      value={configDraft.businessHoursStart}
+                      onChange={(e) =>
+                        setConfigDraft({ ...configDraft, businessHoursStart: e.target.value })
+                      }
+                      className="w-1/2 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-1.5 py-1.5 text-xs bg-white dark:bg-zinc-950 tabular-nums"
+                    />
+                    <input
+                      type="time"
+                      value={configDraft.businessHoursEnd}
+                      onChange={(e) =>
+                        setConfigDraft({ ...configDraft, businessHoursEnd: e.target.value })
+                      }
+                      className="w-1/2 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-1.5 py-1.5 text-xs bg-white dark:bg-zinc-950 tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 p-3 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-[#B69121] dark:text-[#D4AF37]" />
+                    Agendador Backend (entre inícios de novas conversas)
+                  </span>
+                  <span className="text-[11px] text-zinc-500 tabular-nums">
+                    {scheduler?.withinBusinessHours ? 'Dentro da janela comercial' : 'Fora da janela comercial'}
+                    {scheduler?.inFlight ? ' · Disparo em andamento' : ''}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-zinc-600 dark:text-zinc-400 tabular-nums">
+                  <span>Último início: {formatDateTimeShort(scheduler?.lastStartedAt)}</span>
+                  <span>Próximo liberado: {formatDateTimeShort(scheduler?.nextAllowedAt)}</span>
+                  <span>
+                    Último intervalo:{' '}
+                    {scheduler?.lastIntervalMs ? `${Math.round(scheduler.lastIntervalMs / 1000)}s` : '—'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Conversas já em andamento não sofrem pausa de turnos nem limite fixo de mensagens — Luna conduz até fechamento, pedido humano, recusa ou opt-out.
+                </p>
               </div>
 
               <label className="flex items-start gap-2.5 text-xs text-zinc-600 dark:text-zinc-400 cursor-pointer">
@@ -755,32 +1225,67 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   className="mt-0.5 rounded border-zinc-300"
                 />
                 <span>
-                  Atender também novas barbearias que chamarem diretamente nesse número comercial (substitui o bot padrão de agendamentos nesse perfil).
+                  Atender com a Luna também novos negócios de beleza que chamarem diretamente nesse número comercial.
                 </span>
               </label>
 
-              <div className="space-y-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Mensagem de 1ª Abordagem (0 tokens de IA)
-                  </label>
-                  <span className="text-[11px] text-zinc-400 font-mono">
-                    {'{barbearia}'} · {'{cidade}'} · {'{bairro}'}
-                  </span>
+              {/* 5 First-Approach Variations */}
+              <div className="space-y-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-zinc-800 dark:text-zinc-200">
+                      5 Mensagens de 1ª Abordagem (Luna · Seleção Rotativa / Aleatória)
+                    </h4>
+                    <p className="text-[11px] text-zinc-500">
+                      Adapta automaticamente contexto pertinente ao nicho do lead (salão, estética, cílios ou unhas). Placeholders: {'{estabelecimento}'}, {'{cidade}'}, {'{bairro}'}.
+                    </p>
+                  </div>
+                  <select
+                    value={configDraft.approachSelectionMode}
+                    onChange={(e) =>
+                      setConfigDraft({
+                        ...configDraft,
+                        approachSelectionMode: e.target.value === 'random' ? 'random' : 'rotative'
+                      })
+                    }
+                    className="min-h-[34px] border border-zinc-200 dark:border-zinc-700 rounded-lg px-2.5 py-1 text-xs bg-white dark:bg-zinc-950"
+                  >
+                    <option value="rotative">Modo Rotativo (1 → 5)</option>
+                    <option value="random">Modo Aleatório</option>
+                  </select>
                 </div>
-                <textarea
-                  rows={3}
-                  value={configDraft.firstApproachTemplate}
-                  onChange={(e) =>
-                    setConfigDraft({ ...configDraft, firstApproachTemplate: e.target.value })
-                  }
-                  className="w-full border border-zinc-200 dark:border-zinc-700 rounded-xl p-3 text-sm bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
-                />
+
+                <div className="space-y-2.5">
+                  {configDraft.firstApproachVariations.map((v) => (
+                    <div
+                      key={v.key}
+                      className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 space-y-1.5 bg-zinc-50/40 dark:bg-zinc-950/30"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 text-xs font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={v.enabled}
+                            onChange={(e) => updateVariation(v.index, { enabled: e.target.checked })}
+                            className="rounded border-zinc-300"
+                          />
+                          <span>{v.label}</span>
+                        </label>
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={v.template}
+                        onChange={(e) => updateVariation(v.index, { template: e.target.value })}
+                        className="w-full border border-zinc-200 dark:border-zinc-700 rounded-lg p-2 text-xs bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
                 <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                  Playbook / Roteiro do Consultor IA (Gemini Flash)
+                  Playbook Adicional da Luna (Diretrizes do Gestor · Gemini)
                 </label>
                 <textarea
                   rows={5}
@@ -788,16 +1293,58 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   onChange={(e) =>
                     setConfigDraft({ ...configDraft, salesPlaybookPrompt: e.target.value })
                   }
-                  className="w-full border border-zinc-200 dark:border-zinc-700 rounded-xl p-3 text-sm bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                  className="w-full border border-zinc-200 dark:border-zinc-700 rounded-xl p-3 text-xs bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
                 />
               </div>
             </section>
           </div>
 
-          {/* Right: Manus Integration + Gemini AI Live Simulator */}
+          {/* Right: Catalog Policy, Manus, Simulator & Dispatch Logs */}
           <div className="xl:col-span-5 space-y-6">
+            {/* Verified Pricing & Discount Guard */}
+            {state?.plansCatalog && (
+              <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37]" />
+                    <h3 className="text-sm font-bold text-zinc-900 dark:text-white font-serif">
+                      Tabela Oficial &amp; Trava de Desconto (Máx. 30%)
+                    </h3>
+                  </div>
+                </div>
+                <div className="space-y-2 text-xs">
+                  {(['essencial', 'profissional', 'premium'] as const).map((pid) => {
+                    const p = state.plansCatalog[pid];
+                    if (!p) return null;
+                    return (
+                      <div
+                        key={pid}
+                        className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 p-2.5 flex items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="font-bold text-zinc-900 dark:text-white">{p.name}</div>
+                          <div className="text-[11px] text-zinc-500">{p.maxProfessionalsLabel}</div>
+                        </div>
+                        <div className="text-right tabular-nums">
+                          <div className="font-bold text-zinc-900 dark:text-white">
+                            {formatBrl(p.monthlyPrice)}/mês
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            ou {formatBrl(p.annualPrice)}/ano
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  Luna inicia no preço cheio (0%), negocia progressivamente após objeção real de preço e o backend bloqueia qualquer oferta acima de 30% ou plano não autorizado.
+                </p>
+              </section>
+            )}
+
             {/* Manus Ingestion Card */}
-            <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-4">
+            <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <KeyRound className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37]" />
@@ -818,10 +1365,6 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       : 'Gerar Token Manus'}
                 </button>
               </div>
-
-              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                Em vez de clicar no navegador, o Manus pesquisa barbearias da cidade e envia o JSON direto para sua fila segura.
-              </p>
 
               <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
@@ -866,17 +1409,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 className="w-full min-h-[42px] rounded-xl border border-[#D4AF37]/50 bg-[#D4AF37]/10 text-zinc-900 dark:text-[#D4AF37] text-xs font-bold hover:bg-[#D4AF37]/20 inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Sparkles className="w-4 h-4" />
-                <span>Copiar Instruções Prontas para o Manus</span>
+                <span>Copiar Prompt Manus (Beleza Feminina)</span>
               </button>
             </section>
 
-            {/* Gemini AI Simulator */}
-            <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 sm:p-6 space-y-4">
+            {/* Luna AI Simulator */}
+            <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <MessageSquare className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37]" />
                   <h3 className="text-base font-bold text-zinc-900 dark:text-white font-serif">
-                    Simular Conversa com a IA
+                    Simular Conversa com a Luna
                   </h3>
                 </div>
                 {simHistory.length > 0 && (
@@ -885,6 +1428,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                     onClick={() => {
                       setSimHistory([]);
                       setLastSimDecision(null);
+                      setSimDmStatus('unknown');
                     }}
                     className="text-xs font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white"
                   >
@@ -893,14 +1437,25 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <input
                   type="text"
                   value={simBusinessName}
                   onChange={(e) => setSimBusinessName(e.target.value)}
-                  placeholder="Nome barbearia"
+                  placeholder="Nome do espaço"
                   className="min-h-[38px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-xs bg-white dark:bg-zinc-950"
                 />
+                <select
+                  value={simBusinessType}
+                  onChange={(e) => setSimBusinessType(e.target.value as BeautyBusinessType)}
+                  className="min-h-[38px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-950"
+                >
+                  {BUSINESS_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="text"
                   value={simCity}
@@ -911,7 +1466,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               </div>
 
               {simHistory.length > 0 && (
-                <div className="max-h-52 overflow-y-auto space-y-2 rounded-xl border border-zinc-100 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/50 p-3 text-xs">
+                <div className="max-h-56 overflow-y-auto space-y-2 rounded-xl border border-zinc-100 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/50 p-3 text-xs">
                   {simHistory.map((m, idx) => (
                     <div
                       key={idx}
@@ -922,7 +1477,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       }`}
                     >
                       <div className="text-[10px] font-semibold opacity-70 mb-0.5">
-                        {m.role === 'user' ? 'Dono simulado' : 'IA Vendedora'}
+                        {m.role === 'user' ? 'Contato simulado' : 'Luna (Doiseme)'}
                       </div>
                       <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
                     </div>
@@ -931,9 +1486,11 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               )}
 
               {lastSimDecision && (
-                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 text-xs space-y-1 bg-zinc-50/70 dark:bg-zinc-950/60">
+                <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 p-3 text-xs space-y-1.5 bg-zinc-50/70 dark:bg-zinc-950/60">
                   <div className="flex flex-wrap items-center gap-2 font-semibold">
                     <span>Estágio: {lastSimDecision.stage}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Decisor: {lastSimDecision.decisionMakerStatus || 'unknown'}</span>
                     <span aria-hidden="true">·</span>
                     <span
                       className={
@@ -942,12 +1499,28 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                           : 'text-zinc-600 dark:text-zinc-400'
                       }
                     >
-                      Handoff WhatsApp Master: {lastSimDecision.handoffToOwner ? 'SIM (dispararia alerta)' : 'Não ainda'}
+                      Handoff: {lastSimDecision.handoffToOwner ? 'SIM' : 'Não'}
                     </span>
                   </div>
+                  {lastSimDecision.validatedOffer && lastSimDecision.validatedOffer.valid && (
+                    <div className="text-emerald-700 dark:text-emerald-400 font-medium">
+                      {lastSimDecision.validatedOffer.conditionsSummary}
+                    </div>
+                  )}
                   <p className="text-zinc-500 dark:text-zinc-400">
                     Resumo: {lastSimDecision.summaryForOwner}
                   </p>
+                  {lastSimDecision.previewOwnerSummary && (
+                    <pre className="mt-1 p-2 rounded-lg bg-zinc-100 dark:bg-zinc-900 text-[11px] whitespace-pre-wrap text-zinc-700 dark:text-zinc-300 font-sans">
+                      {lastSimDecision.previewOwnerSummary}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {simError && (
+                <div className="rounded-xl border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/30 p-3 text-xs text-red-700 dark:text-red-300">
+                  {simError}
                 </div>
               )}
 
@@ -956,7 +1529,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   type="text"
                   value={simMessage}
                   onChange={(e) => setSimMessage(e.target.value)}
-                  placeholder="Ex.: Sim, quero testar na minha barbearia"
+                  placeholder="Ex.: Achei caro / Já uso sistema / Quero fechar o Plano Pro"
                   className="flex-1 min-h-[42px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-sm bg-white dark:bg-zinc-950 outline-none focus:border-[#D4AF37]"
                 />
                 <button
@@ -969,6 +1542,34 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </button>
               </form>
             </section>
+
+            {/* Recent Scheduler Dispatch Logs */}
+            {scheduler && scheduler.recentDispatchLogs.length > 0 && (
+              <section className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-2.5">
+                <h3 className="text-sm font-bold text-zinc-900 dark:text-white font-serif">
+                  Últimos Disparos &amp; Agendamentos
+                </h3>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto text-[11px]">
+                  {scheduler.recentDispatchLogs.slice(0, 8).map((log) => (
+                    <div
+                      key={log.id}
+                      className="rounded-lg border border-zinc-100 dark:border-zinc-800 p-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-zinc-800 dark:text-zinc-200 truncate">
+                          {log.businessName || 'Lead'} {log.approachIndex ? `· Abordagem #${log.approachIndex}` : ''}
+                        </div>
+                        <div className="text-zinc-500 truncate">{log.detail}</div>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums text-zinc-500">
+                        <div>{log.result.toUpperCase()}</div>
+                        <div>{formatDateTimeShort(log.actualSentAt || log.plannedAt)}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
         </div>
       )}
@@ -978,10 +1579,10 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         <div className="p-5 border-b border-zinc-100 dark:border-zinc-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-zinc-900 dark:text-white font-serif">
-              Fila de Barbearias &amp; Handoffs ({filteredLeads.length})
+              Fila de Negócios de Beleza &amp; Fechamentos ({filteredLeads.length})
             </h3>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Adicione contatos manualmente, importe uma lista ou conecte o Manus para alimentar a fila.
+              Cadastre manualmente, importe em lote ou receba do Manus. Disparos respeitam janela comercial e intervalo aleatório de 1–5 min.
             </p>
           </div>
 
@@ -1015,22 +1616,35 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
             type="text"
             value={singleLead.businessName}
             onChange={(e) => setSingleLead({ ...singleLead, businessName: e.target.value })}
-            placeholder="Nome da Barbearia *"
+            placeholder="Nome do espaço *"
             className="lg:col-span-3 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-900"
           />
+          <select
+            value={singleLead.businessType}
+            onChange={(e) =>
+              setSingleLead({ ...singleLead, businessType: e.target.value as BeautyBusinessType })
+            }
+            className="lg:col-span-2 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-900"
+          >
+            {BUSINESS_TYPE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
           <input
             type="tel"
             value={singleLead.phone}
             onChange={(e) => setSingleLead({ ...singleLead, phone: e.target.value })}
             placeholder="WhatsApp (DDD + número) *"
-            className="lg:col-span-3 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-900 font-mono tabular-nums"
+            className="lg:col-span-2 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-900 font-mono tabular-nums"
           />
           <input
             type="text"
             value={singleLead.city}
             onChange={(e) => setSingleLead({ ...singleLead, city: e.target.value })}
             placeholder="Cidade"
-            className="lg:col-span-2 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-900"
+            className="lg:col-span-1 min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-900"
           />
           <input
             type="text"
@@ -1052,13 +1666,15 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         {showBulkImport && (
           <div className="p-4 sm:p-5 border-b border-zinc-100 dark:border-zinc-800 space-y-3 bg-amber-50/30 dark:bg-zinc-950/60">
             <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-              Cole 1 barbearia por linha: <span className="font-mono">Nome ; WhatsApp ; Cidade ; Bairro ; Observação</span>
+              Cole 1 negócio por linha: <span className="font-mono">Nome ; WhatsApp ; Cidade ; Bairro ; Segmento (salon/aesthetics/lash/nails) ; Obs</span>
             </label>
             <textarea
               rows={4}
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
-              placeholder={'Barbearia Dom Pedro ; 41999998888 ; Curitiba ; Centro ; Sem link na bio\nStudio Alfa Barber ; 11988887777 ; São Paulo ; Pinheiros ; 4.9 estrelas Maps'}
+              placeholder={
+                'Salão Flor de Lis ; 41999998888 ; Curitiba ; Centro ; salon ; 4 profissionais\nStudio Ana Lash ; 11988887777 ; São Paulo ; Pinheiros ; lash ; Sem link na bio'
+              }
               className="w-full border border-zinc-200 dark:border-zinc-700 rounded-xl p-3 text-xs font-mono bg-white dark:bg-zinc-900"
             />
             <div className="flex items-center justify-end gap-2">
@@ -1088,10 +1704,12 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               { id: 'all', label: 'Todos' },
               { id: 'queued', label: 'Na fila' },
               { id: 'contacted', label: 'Contatados' },
-              { id: 'talking', label: 'Em conversa IA' },
-              { id: 'hot_handoff', label: 'Quentes (Handoff)' },
-              { id: 'converted', label: 'Convertidos' },
-              { id: 'opted_out', label: 'Opt-out' }
+              { id: 'talking', label: 'Em conversa (Luna)' },
+              { id: 'sale_accepted', label: 'Vendas Aceitas' },
+              { id: 'hot_handoff', label: 'Handoff Humano' },
+              { id: 'converted', label: 'Pagtos Formalizados' },
+              { id: 'opted_out', label: 'Opt-out' },
+              { id: 'closed', label: 'Encerrados' }
             ] as const
           ).map((tab) => (
             <button
@@ -1129,14 +1747,20 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       <span className="font-bold text-sm text-zinc-900 dark:text-white truncate">
                         {lead.businessName}
                       </span>
+                      <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                        · {getBusinessTypeShortLabel(lead.businessType)}
+                      </span>
                       <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
                       <span className={`text-xs font-semibold inline-flex items-center gap-1 ${statusMeta.textClass}`}>
-                        {lead.status === 'hot_handoff' && <Flame className="w-3.5 h-3.5" />}
+                        {(lead.status === 'hot_handoff' || lead.status === 'sale_accepted') && (
+                          <Flame className="w-3.5 h-3.5" />
+                        )}
                         {statusMeta.label}
                       </span>
                       <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
                       <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-                        {lead.aiTurnsCount} turnos IA
+                        {lead.aiTurnsCount} turnos
+                        {lead.approachIndex ? ` · Abordagem #${lead.approachIndex}` : ''}
                       </span>
                     </div>
 
@@ -1154,14 +1778,27 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                       {lead.discoveredContactName && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span>Contato: {lead.discoveredContactName}</span>
+                          <span>
+                            Contato: {lead.discoveredContactName}
+                            {lead.contactRole ? ` (${lead.contactRole})` : ''}
+                          </span>
                         </>
                       )}
                     </div>
 
-                    {(lead.summary || lead.notes) && (
+                    {lead.chosenPlanId && (
+                      <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        Plano: {lead.chosenPlanId} · Normal {formatBrl(lead.regularPrice)} · Desc.{' '}
+                        {lead.discountPercent ?? 0}% · Final {formatBrl(lead.finalPrice)}/
+                        {lead.billingCycle === 'annual' ? 'ano' : 'mês'}
+                      </div>
+                    )}
+
+                    {(lead.identifiedNeed || lead.summary || lead.notes) && (
                       <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                        {lead.summary ? `Resumo IA: ${lead.summary}` : lead.notes}
+                        {lead.identifiedNeed ? `Necessidade: ${lead.identifiedNeed} · ` : ''}
+                        {lead.summary ? `Resumo: ${lead.summary}` : lead.notes}
+                        {lead.agreedNextStep ? ` · Próximo passo: ${lead.agreedNextStep}` : ''}
                       </p>
                     )}
                   </div>
@@ -1194,17 +1831,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                         className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 inline-flex items-center gap-1"
                       >
                         <Check className="w-3 h-3" />
-                        <span>Convertido</span>
+                        <span>Formalizar Pago</span>
                       </button>
                     )}
-                    {lead.status === 'hot_handoff' && (
+                    {(lead.status === 'hot_handoff' || lead.status === 'sale_accepted') && (
                       <button
                         type="button"
                         onClick={() => void handleUpdateLeadStatus(lead.id, 'talking')}
                         className="min-h-[36px] px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 inline-flex items-center gap-1"
                       >
                         <UserCheck className="w-3 h-3" />
-                        <span>Reativar IA</span>
+                        <span>Reativar Luna</span>
                       </button>
                     )}
                     <button

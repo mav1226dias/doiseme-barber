@@ -43,7 +43,7 @@ const DEFAULT_PLANS: KiwifyPlanOption[] = [
     name: 'Plano Completo',
     subtitle: 'Máxima retenção de clientes, remarketing no WhatsApp e financeiro completo sem limites',
     monthlyPrice: 139.90,
-    annualPrice: 1197.00,
+    annualPrice: 1678.80,
     highlighted: true,
     badge: 'Mais Vendido · Completo',
     features: [
@@ -59,7 +59,7 @@ const DEFAULT_PLANS: KiwifyPlanOption[] = [
     name: 'Plano Pro',
     subtitle: 'Controle de agenda, equipe e financeiro completo para até 4 profissionais',
     monthlyPrice: 119.90,
-    annualPrice: 1039.00,
+    annualPrice: 1438.80,
     highlighted: false,
     badge: 'Equipe até 4',
     features: [
@@ -74,7 +74,7 @@ const DEFAULT_PLANS: KiwifyPlanOption[] = [
     name: 'Agenda Individual',
     subtitle: 'Organize atendimentos, fidelize clientes e controle o caixa trabalhando sozinho',
     monthlyPrice: 79.90,
-    annualPrice: 659.00,
+    annualPrice: 958.80,
     highlighted: false,
     badge: '1 Profissional',
     features: [
@@ -166,7 +166,7 @@ export default function KiwifySalesPage({ defaultChannel = 'kiwify' }: { default
   };
 
   const featuredPlan = plans.find((p) => p.id === 'premium') || plans[0];
-  const featuredAnnualMonthly = (featuredPlan?.annualPrice || 1197) / 12;
+  const featuredAnnualMonthly = (featuredPlan?.annualPrice || 1678.8) / 12;
 
   return (
     <div className="min-h-screen w-full overflow-x-clip bg-[#0A0A0A] text-white font-sans antialiased selection:bg-[#D4AF37] selection:text-black">
@@ -358,7 +358,7 @@ export default function KiwifySalesPage({ defaultChannel = 'kiwify' }: { default
       {/* Section 03: Interactive ROI Simulator (Price vs Recovered & New Revenue) */}
       <SalesRoiCalculatorSection
         planMonthlyPrice={featuredAnnualMonthly}
-        planName="Plano Completo (no anual)"
+        planName="Plano Completo"
         ctaHref="#planos"
         ctaLabel="Escolher meu plano e começar hoje"
       />
@@ -385,7 +385,7 @@ export default function KiwifySalesPage({ defaultChannel = 'kiwify' }: { default
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              Anual (Economize até 28%)
+              Anual (365 dias)
             </button>
             <button
               type="button"
@@ -407,7 +407,6 @@ export default function KiwifySalesPage({ defaultChannel = 'kiwify' }: { default
             const isMidPlan = plan.id === 'profissional';
             const monthlyEquivalent = plan.annualPrice / 12;
             const displayPrice = billingCycle === 'annual' ? monthlyEquivalent : plan.monthlyPrice;
-            const annualSavings = Math.max(0, plan.monthlyPrice * 12 - plan.annualPrice);
             const dailyEquivalent = displayPrice / 30;
             const { externalUrl, fallbackTo } = getCheckoutHref(plan.id, billingCycle);
 
@@ -446,10 +445,7 @@ export default function KiwifySalesPage({ defaultChannel = 'kiwify' }: { default
                           <span className="text-sm text-zinc-400">/mês</span>
                         </div>
                         <p className="text-xs sm:text-sm text-[#D4AF37] font-semibold tabular-nums">
-                          Apenas R$ {formatBRL(dailyEquivalent)}/dia · R$ {formatBRL(plan.annualPrice)} à vista no ano
-                        </p>
-                        <p className="text-xs text-emerald-400 tabular-nums">
-                          Economia de R$ {formatBRL(annualSavings)} comparado ao mensal
+                          Apenas R$ {formatBRL(dailyEquivalent)}/dia · R$ {formatBRL(plan.annualPrice)} no plano anual
                         </p>
                       </>
                     ) : (

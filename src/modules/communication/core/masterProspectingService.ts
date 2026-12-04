@@ -14,20 +14,44 @@ import { CommDomainError } from '../types.js';
 import {
   generateProspectSalesTurn,
   hasServerGeminiApiKey,
+  isProspectOptOutText,
   mapGeminiSdkError,
   type ProspectAiTurnDecision
 } from './masterProspectingAi.js';
+import {
+  BEAUTY_BUSINESS_LABELS,
+  DEFAULT_LUNA_APPROACH_VARIATIONS,
+  DEFAULT_RANDOM_INTERVAL_MAX_MINUTES,
+  DEFAULT_RANDOM_INTERVAL_MIN_MINUTES,
+  DOISEME_COMMERCIAL_PLANS,
+  MAX_DISCOUNT_PERCENT,
+  TARGET_CONVERSION_RATE_PCT,
+  formatBrlCurrency,
+  normalizeBusinessType,
+  renderApproachMessageForLead,
+  validateCommercialOffer,
+  type ApproachSelectionMode,
+  type BeautyBusinessType,
+  type BillingCycle,
+  type CommercialPlanId,
+  type DecisionMakerStatus,
+  type FirstApproachVariation
+} from './masterProspectingCatalog.js';
 
 const PLATFORM_ORG_KV_KEY = '__master_platform__';
 const CONFIG_KEY = 'master_b2b_prospecting_config';
 const LEADS_KEY = 'master_b2b_prospecting_leads';
 const STATS_KEY = 'master_b2b_prospecting_daily';
+const SCHEDULER_KEY = 'master_b2b_prospecting_scheduler';
 const MAX_LEADS_STORED = 500;
+const MAX_DISPATCH_LOGS = 80;
+const STALE_IN_FLIGHT_MS = 120_000;
 
 export type ProspectLeadStatus =
   | 'queued'
   | 'contacted'
   | 'talking'
+  | 'sale_accepted'
   | 'hot_handoff'
   | 'converted'
   | 'opted_out'
@@ -41,12 +65,20 @@ export interface MasterProspectingConfig {
   trialDays: number;
   dailyOutreachLimit: number;
   minDelayMinutes: number;
+  randomIntervalMinMinutes: number;
+  randomIntervalMaxMinutes: number;
   businessHoursStart: string;
   businessHoursEnd: string;
   timezone: string;
+  /** Deprecated legacy field retained for backward schema compatibility; never caps AI conversation turns. */
   maxAiTurnsPerLead: number;
   engageAllInboundOnChannel: boolean;
+  approachSelectionMode: ApproachSelectionMode;
+  firstApproachVariations: FirstApproachVariation[];
   firstApproachTemplate: string;
+  useCustomSingleTemplate: boolean;
+  maxDiscountPercent: number;
+  targetConversionRatePct: number;
   salesPlaybookPrompt: string;
   ingestTokenHash: string | null;
   ingestTokenLast4: string | null;
@@ -62,6 +94,7 @@ export interface MasterProspectingPublicConfig
 export interface MasterProspectingLead {
   id: string;
   businessName: string;
+  businessType: BeautyBusinessType;
   city: string;
   neighborhood: string;
   phoneE164: string;
@@ -69,14 +102,122 @@ export interface MasterProspectingLead {
   notes: string;
   status: ProspectLeadStatus;
   aiTurnsCount: number;
+  approachIndex: number | null;
+  approachKey: string | null;
+  firstMessageSent: string | null;
+  decisionMakerStatus: DecisionMakerStatus;
+  contactRole: string | null;
+  identifiedNeed: string | null;
+  chosenPlanId: CommercialPlanId | null;
+  billingCycle: BillingCycle | null;
+  regularPrice: number | null;
+  discountPercent: number | null;
+  finalPrice: number | null;
+  agreedNextStep: string | null;
   ownerAlertSentAt: string | null;
   lastContactedAt: string | null;
   lastInboundAt: string | null;
+  responseReceivedAt: string | null;
+  decisionMakerReachedAt: string | null;
+  qualifiedAt: string | null;
+  saleAcceptedAt: string | null;
+  paymentFormalizedAt: string | null;
+  suppressedBeforeOutreach?: boolean;
   summary: string | null;
   discoveredContactName: string | null;
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface DispatchLogEntry {
+  id: string;
+  leadId: string | null;
+  businessName: string | null;
+  approachIndex: number | null;
+  plannedAt: string;
+  actualSentAt: string | null;
+  intervalMs: number | null;
+  nextAllowedAt: string | null;
+  result: 'sent' | 'blocked' | 'failed';
+  reasonCode: string;
+  detail: string;
+}
+
+export interface OutreachSchedulerState {
+  inFlight: boolean;
+  inFlightLockId: string | null;
+  inFlightStartedAt: string | null;
+  lastStartedAt: string | null;
+  lastCompletedAt: string | null;
+  nextAllowedAt: string | null;
+  plannedAt: string | null;
+  lastIntervalMs: number | null;
+  rotationCursor: number;
+  dispatchLogs: DispatchLogEntry[];
+}
+
+export interface ProspectingAnalytics {
+  targetConversionRatePct: number;
+  funnel: {
+    leadsReceived: number;
+    eligibleLeads: number;
+    conversationsStarted: number;
+    responsesReceived: number;
+    decisionMakersReached: number;
+    qualifiedLeads: number;
+    salesAccepted: number;
+    paymentsFormalized: number;
+  };
+  rates: {
+    responseRatePct: number;
+    decisionMakerRatePct: number;
+    acceptanceRatePct: number;
+    formalizedConversionRatePct: number;
+    goalReached: boolean;
+    minimumSampleForGoalMet: boolean;
+  };
+  bySource: Array<{
+    key: string;
+    label: string;
+    total: number;
+    started: number;
+    responses: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byBusinessType: Array<{
+    key: BeautyBusinessType;
+    label: string;
+    total: number;
+    started: number;
+    responses: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byApproach: Array<{
+    approachIndex: number;
+    label: string;
+    sent: number;
+    responses: number;
+    responseRatePct: number;
+    decisionMakersReached: number;
+    salesAccepted: number;
+    converted: number;
+  }>;
+  byPlan: Array<{
+    planId: CommercialPlanId;
+    planName: string;
+    count: number;
+    avgDiscountPct: number;
+    totalFinalValue: number;
+  }>;
+  byDiscountBand: Array<{
+    band: string;
+    count: number;
+    acceptedCount: number;
+    convertedCount: number;
+  }>;
 }
 
 interface DailyOutreachTracker {
@@ -85,16 +226,39 @@ interface DailyOutreachTracker {
   lastSentAt: string | null;
 }
 
-const DEFAULT_FIRST_APPROACH_TEMPLATE =
-  'Olá! Tudo bem? Vi a *{barbearia}* aqui no mapa de {cidade} e curti muito o trabalho de vocês.\n\nHoje os clientes de vocês já agendam sozinhos por um link no WhatsApp ou vocês ainda anotam os horários na conversa/caderno?';
+const DEFAULT_FIRST_APPROACH_TEMPLATE = DEFAULT_LUNA_APPROACH_VARIATIONS[0].template;
 
 const DEFAULT_SALES_PLAYBOOK = [
-  'Objetivo: descobrir se está falando com o dono ou gerente da barbearia, entender como controlam agendamentos e retorno de clientes hoje, mostrar que o Doiseme Pro resolve faltas e clientes sumidos com bot no WhatsApp + link 24h, e convidar para um teste grátis.',
-  'Diferenciais principais: 1) Bot no próprio WhatsApp da barbearia que agenda sozinho 24h; 2) Alerta automático de clientes inativos para chamar de volta no WhatsApp em 1 clique; 3) Controle de agenda por barbeiro, comissões e financeiro simples.',
-  'Não negocie preço complexo nem envie textão: se perguntarem valor ou pedirem para ver/testar, diga que tem planos acessíveis a partir de R$ 59,90/mês com teste grátis e chame o especialista humano (handoffToOwner = true) para liberar na hora e ajudar a cadastrar.'
+  'Você é a Luna, assistente comercial virtual da Doiseme para negócios de beleza feminina (salões de beleza, clínicas de estética, lash designers e manicures/nail designers).',
+  '1) Se não estiver falando com a(o) proprietária(o) ou responsável pela decisão, seja educada, pergunte quem cuida da agenda e ferramentas e peça encaminhamento ou melhor horário — não faça pitch para recepcionistas/funcionários sem autonomia.',
+  '2) Com o responsável, conduza venda consultiva natural (1 pergunta por vez): entenda como organiza agenda, equipe/sozinha, faltas, remarcações e retorno de clientes. Apresente apenas recursos verificados da Doiseme alinhados à dor real.',
+  '3) Planos autorizados: Agenda Individual (R$ 79,90/mês | R$ 958,80/ano · 1 profissional), Plano Pro (R$ 119,90/mês | R$ 1.438,80/ano · até 4 profissionais), Plano Completo (R$ 139,90/mês | R$ 1.678,80/ano · ilimitado + remarketing + pacotes + financeiro completo). Teste grátis de 7 dias quando aplicável.',
+  '4) Política de desconto progressivo: comece pelo preço cheio (0%). Apenas após objeção real de preço, negocie progressivamente (10%, 15%, 20% até o máximo absoluto de 30%). Sempre informe valor normal, desconto (%), valor final e periodicidade, e explique que o responsável humano formalizará o pagamento e o cadastro.'
 ].join('\n');
 
 let leadsWriteChain: Promise<unknown> = Promise.resolve();
+let testIntervalOverride: ((minMs: number, maxMs: number) => number | null) | null = null;
+let testClockOverride: (() => number) | null = null;
+
+/** Test hook to control random 1-5 min outreach interval deterministically in automated tests. */
+export function setRandomOutreachIntervalForTests(
+  fn: ((minMs: number, maxMs: number) => number | null) | null
+): void {
+  testIntervalOverride = fn;
+}
+
+/** Test hook to inspect cadence/business-hours scheduling deterministically across simulated restarts. */
+export function setProspectingClockForTests(fn: (() => number) | null): void {
+  testClockOverride = fn;
+}
+
+function nowMs(): number {
+  return testClockOverride ? testClockOverride() : Date.now();
+}
+
+function nowDate(): Date {
+  return new Date(nowMs());
+}
 
 function enqueueLeadsMutation<T>(fn: () => Promise<T>): Promise<T> {
   const next = leadsWriteChain.then(fn, fn);
@@ -140,7 +304,7 @@ function normalizeBrE164(raw: unknown): string {
   return normalizePhoneE164(digits);
 }
 
-function getLocalClockInTz(timezone: string, now = new Date()): { dateStr: string; hhmm: string } {
+function getLocalClockInTz(timezone: string, now = nowDate()): { dateStr: string; hhmm: string } {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: timezone || 'America/Sao_Paulo',
@@ -166,7 +330,7 @@ function isWithinBusinessHours(
   startHhMm: string,
   endHhMm: string,
   timezone: string,
-  now = new Date()
+  now = nowDate()
 ): boolean {
   const { hhmm } = getLocalClockInTz(timezone, now);
   if (!/^\d{2}:\d{2}$/.test(startHhMm) || !/^\d{2}:\d{2}$/.test(endHhMm)) return true;
@@ -193,27 +357,84 @@ function getDefaultOfferUrl(): string {
   return 'https://doisemepro.vercel.app/admin/register';
 }
 
+function normalizeApproachVariations(raw: unknown): FirstApproachVariation[] {
+  const inputArr = Array.isArray(raw) ? raw : [];
+  return DEFAULT_LUNA_APPROACH_VARIATIONS.map((def) => {
+    const match = inputArr.find(
+      (item: any) =>
+        item &&
+        (Number(item.index) === def.index ||
+          (typeof item.key === 'string' && item.key === def.key))
+    ) as Partial<FirstApproachVariation> | undefined;
+
+    const template =
+      match && typeof match.template === 'string' && match.template.trim().length >= 10
+        ? match.template.trim().slice(0, 1200)
+        : def.template;
+
+    const label =
+      match && typeof match.label === 'string' && match.label.trim().length >= 3
+        ? match.label.trim().slice(0, 80)
+        : def.label;
+
+    const enabled =
+      match && typeof match.enabled === 'boolean' ? match.enabled : def.enabled;
+
+    return {
+      index: def.index,
+      key: def.key,
+      label,
+      template,
+      enabled
+    };
+  });
+}
+
 function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterProspectingConfig {
   const r = raw || {};
+  const minInterval = clampInt(
+    r.randomIntervalMinMinutes ?? DEFAULT_RANDOM_INTERVAL_MIN_MINUTES,
+    1,
+    15,
+    DEFAULT_RANDOM_INTERVAL_MIN_MINUTES
+  );
+  const maxIntervalRaw = clampInt(
+    r.randomIntervalMaxMinutes ?? DEFAULT_RANDOM_INTERVAL_MAX_MINUTES,
+    1,
+    30,
+    DEFAULT_RANDOM_INTERVAL_MAX_MINUTES
+  );
+  const maxInterval = Math.max(minInterval, maxIntervalRaw);
+  const variations = normalizeApproachVariations(r.firstApproachVariations);
+  const firstTemplate =
+    String(r.firstApproachTemplate || '').trim().slice(0, 1200) ||
+    variations[0]?.template ||
+    DEFAULT_FIRST_APPROACH_TEMPLATE;
+
   return {
     enabled: Boolean(r.enabled),
     organizationId: String(r.organizationId || '').trim().slice(0, 80),
     ownerAlertWhatsapp: normalizeBrE164(r.ownerAlertWhatsapp),
     offerUrl: String(r.offerUrl || '').trim().slice(0, 300) || getDefaultOfferUrl(),
     trialDays: clampInt(r.trialDays, 1, 60, 7),
-    dailyOutreachLimit: clampInt(r.dailyOutreachLimit, 1, 60, 20),
+    dailyOutreachLimit: clampInt(r.dailyOutreachLimit, 1, 100, 20),
     minDelayMinutes: clampInt(r.minDelayMinutes, 1, 60, 3),
+    randomIntervalMinMinutes: minInterval,
+    randomIntervalMaxMinutes: maxInterval,
     businessHoursStart: normalizeHhMm(r.businessHoursStart, '09:00'),
     businessHoursEnd: normalizeHhMm(r.businessHoursEnd, '19:00'),
     timezone: String(r.timezone || 'America/Sao_Paulo').trim().slice(0, 60) || 'America/Sao_Paulo',
-    maxAiTurnsPerLead: clampInt(r.maxAiTurnsPerLead, 2, 15, 6),
+    maxAiTurnsPerLead: clampInt(r.maxAiTurnsPerLead, 0, 999, 0),
     engageAllInboundOnChannel:
       r.engageAllInboundOnChannel === undefined ? true : Boolean(r.engageAllInboundOnChannel),
-    firstApproachTemplate:
-      String(r.firstApproachTemplate || '').trim().slice(0, 1200) ||
-      DEFAULT_FIRST_APPROACH_TEMPLATE,
+    approachSelectionMode: r.approachSelectionMode === 'random' ? 'random' : 'rotative',
+    firstApproachVariations: variations,
+    firstApproachTemplate: firstTemplate,
+    useCustomSingleTemplate: Boolean(r.useCustomSingleTemplate),
+    maxDiscountPercent: MAX_DISCOUNT_PERCENT,
+    targetConversionRatePct: TARGET_CONVERSION_RATE_PCT,
     salesPlaybookPrompt:
-      String(r.salesPlaybookPrompt || '').trim().slice(0, 3000) || DEFAULT_SALES_PLAYBOOK,
+      String(r.salesPlaybookPrompt || '').trim().slice(0, 4000) || DEFAULT_SALES_PLAYBOOK,
     ingestTokenHash:
       typeof r.ingestTokenHash === 'string' && /^[a-f0-9]{64}$/i.test(r.ingestTokenHash)
         ? r.ingestTokenHash
@@ -222,7 +443,7 @@ function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterPr
       typeof r.ingestTokenLast4 === 'string' && r.ingestTokenLast4.trim()
         ? r.ingestTokenLast4.trim().slice(-4)
         : null,
-    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString()
+    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : nowDate().toISOString()
   };
 }
 
@@ -235,18 +456,69 @@ function toPublicConfig(cfg: MasterProspectingConfig): MasterProspectingPublicCo
   };
 }
 
-function renderFirstApproachMessage(
-  template: string,
-  lead: Pick<MasterProspectingLead, 'businessName' | 'city' | 'neighborhood'>
-): string {
-  const cityLabel = lead.city || 'sua região';
-  const neighborhoodLabel = lead.neighborhood || cityLabel;
-  return template
-    .replace(/\{barbearia\}/gi, lead.businessName || 'sua barbearia')
-    .replace(/\{cidade\}/gi, cityLabel)
-    .replace(/\{bairro\}/gi, neighborhoodLabel)
-    .trim()
-    .slice(0, 1500);
+function normalizeLeadRecord(raw: any): MasterProspectingLead {
+  const businessType = normalizeBusinessType(raw?.businessType, raw?.businessName, raw?.notes);
+  return {
+    id: String(raw?.id || crypto.randomUUID()),
+    businessName: String(raw?.businessName || 'Negócio de Beleza'),
+    businessType,
+    city: String(raw?.city || ''),
+    neighborhood: String(raw?.neighborhood || ''),
+    phoneE164: String(raw?.phoneE164 || ''),
+    source:
+      raw?.source === 'manus' || raw?.source === 'csv' || raw?.source === 'inbound'
+        ? raw.source
+        : 'manual',
+    notes: String(raw?.notes || ''),
+    status: raw?.status || 'queued',
+    aiTurnsCount: Math.max(0, Number(raw?.aiTurnsCount || 0)),
+    approachIndex:
+      typeof raw?.approachIndex === 'number' && raw.approachIndex >= 1 && raw.approachIndex <= 5
+        ? raw.approachIndex
+        : null,
+    approachKey: typeof raw?.approachKey === 'string' ? raw.approachKey : null,
+    firstMessageSent: typeof raw?.firstMessageSent === 'string' ? raw.firstMessageSent : null,
+    decisionMakerStatus:
+      raw?.decisionMakerStatus === 'gatekeeper' || raw?.decisionMakerStatus === 'decision_maker'
+        ? raw.decisionMakerStatus
+        : 'unknown',
+    contactRole: typeof raw?.contactRole === 'string' ? raw.contactRole : null,
+    identifiedNeed: typeof raw?.identifiedNeed === 'string' ? raw.identifiedNeed : null,
+    chosenPlanId:
+      raw?.chosenPlanId === 'essencial' ||
+      raw?.chosenPlanId === 'profissional' ||
+      raw?.chosenPlanId === 'premium'
+        ? raw.chosenPlanId
+        : null,
+    billingCycle:
+      raw?.billingCycle === 'annual' || raw?.billingCycle === 'monthly' ? raw.billingCycle : null,
+    regularPrice: typeof raw?.regularPrice === 'number' ? raw.regularPrice : null,
+    discountPercent: typeof raw?.discountPercent === 'number' ? raw.discountPercent : null,
+    finalPrice: typeof raw?.finalPrice === 'number' ? raw.finalPrice : null,
+    agreedNextStep: typeof raw?.agreedNextStep === 'string' ? raw.agreedNextStep : null,
+    ownerAlertSentAt: typeof raw?.ownerAlertSentAt === 'string' ? raw.ownerAlertSentAt : null,
+    lastContactedAt: typeof raw?.lastContactedAt === 'string' ? raw.lastContactedAt : null,
+    lastInboundAt: typeof raw?.lastInboundAt === 'string' ? raw.lastInboundAt : null,
+    responseReceivedAt:
+      typeof raw?.responseReceivedAt === 'string'
+        ? raw.responseReceivedAt
+        : typeof raw?.lastInboundAt === 'string'
+          ? raw.lastInboundAt
+          : null,
+    decisionMakerReachedAt:
+      typeof raw?.decisionMakerReachedAt === 'string' ? raw.decisionMakerReachedAt : null,
+    qualifiedAt: typeof raw?.qualifiedAt === 'string' ? raw.qualifiedAt : null,
+    saleAcceptedAt: typeof raw?.saleAcceptedAt === 'string' ? raw.saleAcceptedAt : null,
+    paymentFormalizedAt:
+      typeof raw?.paymentFormalizedAt === 'string' ? raw.paymentFormalizedAt : null,
+    suppressedBeforeOutreach: Boolean(raw?.suppressedBeforeOutreach),
+    summary: typeof raw?.summary === 'string' ? raw.summary : null,
+    discoveredContactName:
+      typeof raw?.discoveredContactName === 'string' ? raw.discoveredContactName : null,
+    conversationId: typeof raw?.conversationId === 'string' ? raw.conversationId : null,
+    createdAt: typeof raw?.createdAt === 'string' ? raw.createdAt : nowDate().toISOString(),
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : nowDate().toISOString()
+  };
 }
 
 function formatBrPhoneDisplay(e164: string): string {
@@ -278,8 +550,8 @@ async function resolveActiveEvolutionChannel(
 }
 
 async function readLeadsUnsafe(): Promise<MasterProspectingLead[]> {
-  const raw = await readPlatformJson<MasterProspectingLead[]>(LEADS_KEY);
-  return Array.isArray(raw) ? raw : [];
+  const raw = await readPlatformJson<any[]>(LEADS_KEY);
+  return Array.isArray(raw) ? raw.map(normalizeLeadRecord) : [];
 }
 
 async function writeLeadsUnsafe(leads: MasterProspectingLead[]): Promise<void> {
@@ -310,37 +582,170 @@ async function incrementDailyTracker(timezone: string, sentAtIso: string): Promi
   return next;
 }
 
+function defaultSchedulerState(): OutreachSchedulerState {
+  return {
+    inFlight: false,
+    inFlightLockId: null,
+    inFlightStartedAt: null,
+    lastStartedAt: null,
+    lastCompletedAt: null,
+    nextAllowedAt: null,
+    plannedAt: null,
+    lastIntervalMs: null,
+    rotationCursor: 0,
+    dispatchLogs: []
+  };
+}
+
+async function readSchedulerUnsafe(): Promise<OutreachSchedulerState> {
+  const raw = await readPlatformJson<Partial<OutreachSchedulerState>>(SCHEDULER_KEY);
+  if (!raw || typeof raw !== 'object') return defaultSchedulerState();
+  const staleInFlight =
+    Boolean(raw.inFlight) &&
+    typeof raw.inFlightStartedAt === 'string' &&
+    nowMs() - Date.parse(raw.inFlightStartedAt) > STALE_IN_FLIGHT_MS;
+
+  return {
+    inFlight: staleInFlight ? false : Boolean(raw.inFlight),
+    inFlightLockId: staleInFlight ? null : typeof raw.inFlightLockId === 'string' ? raw.inFlightLockId : null,
+    inFlightStartedAt: staleInFlight ? null : typeof raw.inFlightStartedAt === 'string' ? raw.inFlightStartedAt : null,
+    lastStartedAt: typeof raw.lastStartedAt === 'string' ? raw.lastStartedAt : null,
+    lastCompletedAt: typeof raw.lastCompletedAt === 'string' ? raw.lastCompletedAt : null,
+    nextAllowedAt: typeof raw.nextAllowedAt === 'string' ? raw.nextAllowedAt : null,
+    plannedAt: typeof raw.plannedAt === 'string' ? raw.plannedAt : null,
+    lastIntervalMs: typeof raw.lastIntervalMs === 'number' ? raw.lastIntervalMs : null,
+    rotationCursor: Math.max(0, Math.floor(Number(raw.rotationCursor || 0))),
+    dispatchLogs: Array.isArray(raw.dispatchLogs) ? raw.dispatchLogs.slice(0, MAX_DISPATCH_LOGS) : []
+  };
+}
+
+async function writeSchedulerUnsafe(state: OutreachSchedulerState): Promise<void> {
+  await writePlatformJson(SCHEDULER_KEY, {
+    ...state,
+    dispatchLogs: state.dispatchLogs.slice(0, MAX_DISPATCH_LOGS)
+  });
+}
+
+function pickRandomIntervalMs(minMinutes: number, maxMinutes: number): number {
+  const minMs = Math.max(60_000, minMinutes * 60_000);
+  const maxMs = Math.max(minMs, maxMinutes * 60_000);
+  if (testIntervalOverride) {
+    const custom = testIntervalOverride(minMs, maxMs);
+    if (typeof custom === 'number' && Number.isFinite(custom)) {
+      return Math.max(minMs, Math.min(maxMs, Math.round(custom)));
+    }
+  }
+  if (minMs === maxMs) return minMs;
+  return crypto.randomInt(minMs, maxMs + 1);
+}
+
+function pickApproachForLead(
+  cfg: MasterProspectingConfig,
+  scheduler: OutreachSchedulerState
+): {
+  variation: FirstApproachVariation | null;
+  template: string;
+  nextRotationCursor: number;
+} {
+  if (cfg.useCustomSingleTemplate && cfg.firstApproachTemplate.trim()) {
+    return {
+      variation: null,
+      template: cfg.firstApproachTemplate,
+      nextRotationCursor: scheduler.rotationCursor
+    };
+  }
+
+  const enabledVariations = cfg.firstApproachVariations.filter((v) => v.enabled);
+  const pool =
+    enabledVariations.length > 0 ? enabledVariations : DEFAULT_LUNA_APPROACH_VARIATIONS;
+
+  if (cfg.approachSelectionMode === 'random') {
+    const idx = pool.length === 1 ? 0 : crypto.randomInt(0, pool.length);
+    return {
+      variation: pool[idx],
+      template: pool[idx].template,
+      nextRotationCursor: scheduler.rotationCursor + 1
+    };
+  }
+
+  const idx = scheduler.rotationCursor % pool.length;
+  return {
+    variation: pool[idx],
+    template: pool[idx].template,
+    nextRotationCursor: scheduler.rotationCursor + 1
+  };
+}
+
+export function buildOwnerCommercialSummaryMessage(params: {
+  lead: MasterProspectingLead;
+  latestMessage: string;
+  summary: string;
+  saleAccepted?: boolean;
+}): string {
+  const { lead } = params;
+  const cleanWaDigits = lead.phoneE164.replace(/\D/g, '');
+  const location = [lead.neighborhood, lead.city].filter(Boolean).join(' · ') || 'Não informada';
+  const contactName = lead.discoveredContactName || 'Não identificado';
+  const contactRole = lead.contactRole || (lead.decisionMakerStatus === 'decision_maker' ? 'Responsável / Proprietário' : 'Não informada');
+  const contactLine = `${contactName} (${contactRole}) · ${formatBrPhoneDisplay(lead.phoneE164)}`;
+
+  const planSpec = lead.chosenPlanId ? DOISEME_COMMERCIAL_PLANS[lead.chosenPlanId] : null;
+  const periodLabel = lead.billingCycle === 'annual' ? 'ano' : 'mês';
+  const planLine = planSpec
+    ? `${planSpec.name} (${lead.billingCycle === 'annual' ? 'Anual' : 'Mensal'})`
+    : 'A definir no atendimento humano';
+
+  const priceLine =
+    typeof lead.regularPrice === 'number' && typeof lead.finalPrice === 'number'
+      ? `Normal: ${formatBrlCurrency(lead.regularPrice)}/${periodLabel} · Desconto: ${lead.discountPercent ?? 0}% · Final: ${formatBrlCurrency(lead.finalPrice)}/${periodLabel}`
+      : 'Sem valor fechado ainda (conferir condição no contato)';
+
+  const acceptedLine = params.saleAccepted
+    ? 'Venda aceita pelo responsável (aguardando formalização de pagamento e auxílio no cadastro)'
+    : 'Atendimento humano solicitado / lead qualificado para continuação';
+
+  const headerTitle = params.saleAccepted
+    ? '🔥 *LEAD QUENTE — VENDA ACEITA (LUNA DOISEME)*'
+    : '🔥 *LEAD QUENTE — HANDOFF COMERCIAL (LUNA DOISEME)*';
+
+  return [
+    headerTitle,
+    '',
+    `✨ *Estabelecimento:* ${lead.businessName} (${BEAUTY_BUSINESS_LABELS[lead.businessType]})`,
+    `📍 *Cidade/Bairro:* ${location}`,
+    `👤 *Contato e Função:* ${contactLine}`,
+    `🎯 *Necessidade identificada:* ${lead.identifiedNeed || 'Não detalhada'}`,
+    `📦 *Plano escolhido:* ${planLine}`,
+    `💰 *Valores e condição:* ${priceLine}`,
+    `✅ *Status / Aceite:* ${acceptedLine}`,
+    `➡️ *Próximo passo combinado:* ${lead.agreedNextStep || 'Assumir no WhatsApp e formalizar cadastro/pagamento'}`,
+    `🧠 *Resumo comercial:* ${params.summary}`,
+    `💬 *Última msg recebida:* "${String(params.latestMessage || '').trim().slice(0, 320)}"`,
+    `🔗 *Chamar no WhatsApp:* https://wa.me/${cleanWaDigits}`,
+    '',
+    '_A automação da Luna foi pausada nesta conversa para o responsável humano assumir._'
+  ].join('\n');
+}
+
 async function sendOwnerHotLeadAlert(params: {
   channel: CommChannelRecord;
   config: MasterProspectingConfig;
   lead: MasterProspectingLead;
   latestMessage: string;
   summary: string;
-}): Promise<{ sent: boolean; error?: string }> {
+  saleAccepted?: boolean;
+}): Promise<{ sent: boolean; error?: string; alertBody: string }> {
+  const alertBody = buildOwnerCommercialSummaryMessage({
+    lead: params.lead,
+    latestMessage: params.latestMessage,
+    summary: params.summary,
+    saleAccepted: params.saleAccepted
+  });
+
   const ownerPhone = normalizeBrE164(params.config.ownerAlertWhatsapp);
   if (!ownerPhone) {
-    return { sent: false, error: 'OWNER_ALERT_WHATSAPP_NOT_CONFIGURED' };
+    return { sent: false, error: 'OWNER_ALERT_WHATSAPP_NOT_CONFIGURED', alertBody };
   }
-
-  const cleanWaDigits = params.lead.phoneE164.replace(/\D/g, '');
-  const location = [params.lead.neighborhood, params.lead.city].filter(Boolean).join(' · ') || 'Não informada';
-  const contactLine = params.lead.discoveredContactName
-    ? `${params.lead.discoveredContactName} (${formatBrPhoneDisplay(params.lead.phoneE164)})`
-    : formatBrPhoneDisplay(params.lead.phoneE164);
-
-  const alertBody = [
-    '🔥 *LEAD QUENTE — PROSPECÇÃO B2B*',
-    '',
-    `💈 *Barbearia:* ${params.lead.businessName}`,
-    `📍 *Região:* ${location}`,
-    `👤 *Contato:* ${contactLine}`,
-    `🔗 *Chamar no WhatsApp:* https://wa.me/${cleanWaDigits}`,
-    '',
-    `🧠 *Resumo da IA:* ${params.summary}`,
-    `💬 *Última msg recebida:* "${String(params.latestMessage || '').trim().slice(0, 280)}"`,
-    '',
-    '_A IA foi pausada nessa conversa para você assumir e fechar o cadastro!_'
-  ].join('\n');
 
   const adapter = getProviderAdapter(params.channel.provider);
   markBotOutboundSent(params.channel.id, alertBody);
@@ -349,12 +754,193 @@ async function sendOwnerHotLeadAlert(params: {
       channel: params.channel,
       toPhoneE164: ownerPhone,
       body: alertBody,
-      idempotencyKey: `b2b:alert:${params.lead.id}:${Date.now()}`
+      idempotencyKey: `b2b:alert:${params.lead.id}:${nowMs()}`
     });
-    return { sent: Boolean(res.ok), error: res.ok ? undefined : res.userMessage };
+    return { sent: Boolean(res.ok), error: res.ok ? undefined : res.userMessage, alertBody };
   } catch (err: any) {
-    return { sent: false, error: String(err?.message || 'Erro ao enviar alerta no WhatsApp.') };
+    return {
+      sent: false,
+      error: String(err?.message || 'Erro ao enviar alerta no WhatsApp.'),
+      alertBody
+    };
   }
+}
+
+export function computeProspectingAnalytics(
+  leads: MasterProspectingLead[]
+): ProspectingAnalytics {
+  const round1 = (num: number) => Math.round(num * 10) / 10;
+  const pct = (num: number, den: number) => (den > 0 ? round1((num / den) * 100) : 0);
+
+  const leadsReceived = leads.length;
+  const eligibleLeads = leads.filter((l) => !l.suppressedBeforeOutreach).length;
+  const conversationsStarted = leads.filter(
+    (l) => Boolean(l.lastContactedAt) || l.source === 'inbound'
+  ).length;
+  const responsesReceived = leads.filter(
+    (l) => Boolean(l.responseReceivedAt) || Boolean(l.lastInboundAt)
+  ).length;
+  const decisionMakersReached = leads.filter(
+    (l) =>
+      l.decisionMakerStatus === 'decision_maker' ||
+      Boolean(l.decisionMakerReachedAt) ||
+      l.status === 'sale_accepted' ||
+      l.status === 'hot_handoff' ||
+      l.status === 'converted'
+  ).length;
+  const qualifiedLeads = leads.filter(
+    (l) =>
+      Boolean(l.qualifiedAt) ||
+      Boolean(l.identifiedNeed) ||
+      l.status === 'sale_accepted' ||
+      l.status === 'hot_handoff' ||
+      l.status === 'converted'
+  ).length;
+  const salesAccepted = leads.filter(
+    (l) =>
+      l.status === 'sale_accepted' ||
+      Boolean(l.saleAcceptedAt) ||
+      l.status === 'converted'
+  ).length;
+  const paymentsFormalized = leads.filter(
+    (l) => l.status === 'converted' || Boolean(l.paymentFormalizedAt)
+  ).length;
+
+  const responseRatePct = pct(responsesReceived, conversationsStarted);
+  const decisionMakerRatePct = pct(decisionMakersReached, conversationsStarted);
+  const acceptanceRatePct = pct(salesAccepted, conversationsStarted);
+  const formalizedConversionRatePct = pct(paymentsFormalized, conversationsStarted);
+  const minimumSampleForGoalMet = conversationsStarted >= 20;
+
+  const isStarted = (l: MasterProspectingLead) => Boolean(l.lastContactedAt) || l.source === 'inbound';
+  const hasResponse = (l: MasterProspectingLead) =>
+    Boolean(l.responseReceivedAt) || Boolean(l.lastInboundAt);
+  const isAccepted = (l: MasterProspectingLead) =>
+    l.status === 'sale_accepted' || Boolean(l.saleAcceptedAt) || l.status === 'converted';
+  const isConverted = (l: MasterProspectingLead) =>
+    l.status === 'converted' || Boolean(l.paymentFormalizedAt);
+
+  const sourceLabels: Array<{ key: MasterProspectingLead['source']; label: string }> = [
+    { key: 'manus', label: 'Manus' },
+    { key: 'manual', label: 'Manual' },
+    { key: 'csv', label: 'Importação em lote' },
+    { key: 'inbound', label: 'Receptivo WhatsApp' }
+  ];
+  const bySource = sourceLabels.map((s) => {
+    const subset = leads.filter((l) => l.source === s.key);
+    return {
+      key: s.key,
+      label: s.label,
+      total: subset.length,
+      started: subset.filter(isStarted).length,
+      responses: subset.filter(hasResponse).length,
+      salesAccepted: subset.filter(isAccepted).length,
+      converted: subset.filter(isConverted).length
+    };
+  });
+
+  const businessTypes: BeautyBusinessType[] = [
+    'salon',
+    'aesthetics',
+    'lash',
+    'nails',
+    'beauty_general'
+  ];
+  const byBusinessType = businessTypes.map((bt) => {
+    const subset = leads.filter((l) => l.businessType === bt);
+    return {
+      key: bt,
+      label: BEAUTY_BUSINESS_LABELS[bt],
+      total: subset.length,
+      started: subset.filter(isStarted).length,
+      responses: subset.filter(hasResponse).length,
+      salesAccepted: subset.filter(isAccepted).length,
+      converted: subset.filter(isConverted).length
+    };
+  });
+
+  const byApproach = DEFAULT_LUNA_APPROACH_VARIATIONS.map((v) => {
+    const subset = leads.filter((l) => l.approachIndex === v.index);
+    const sent = subset.length;
+    const responses = subset.filter(hasResponse).length;
+    return {
+      approachIndex: v.index,
+      label: v.label,
+      sent,
+      responses,
+      responseRatePct: pct(responses, sent),
+      decisionMakersReached: subset.filter(
+        (l) =>
+          l.decisionMakerStatus === 'decision_maker' ||
+          Boolean(l.decisionMakerReachedAt) ||
+          isAccepted(l)
+      ).length,
+      salesAccepted: subset.filter(isAccepted).length,
+      converted: subset.filter(isConverted).length
+    };
+  });
+
+  const planIds: CommercialPlanId[] = ['essencial', 'profissional', 'premium'];
+  const byPlan = planIds.map((planId) => {
+    const subset = leads.filter((l) => l.chosenPlanId === planId);
+    const count = subset.length;
+    const discountSum = subset.reduce((acc, l) => acc + Number(l.discountPercent || 0), 0);
+    const totalFinalValue = round1(
+      subset.reduce((acc, l) => acc + Number(l.finalPrice || 0), 0)
+    );
+    return {
+      planId,
+      planName: DOISEME_COMMERCIAL_PLANS[planId].name,
+      count,
+      avgDiscountPct: count > 0 ? round1(discountSum / count) : 0,
+      totalFinalValue
+    };
+  });
+
+  const bands: Array<{ band: string; match: (d: number) => boolean }> = [
+    { band: '0% (integral)', match: (d) => d === 0 },
+    { band: '1% a 10%', match: (d) => d > 0 && d <= 10 },
+    { band: '11% a 20%', match: (d) => d > 10 && d <= 20 },
+    { band: '21% a 30%', match: (d) => d > 20 && d <= 30 }
+  ];
+  const leadsWithOffer = leads.filter((l) => l.chosenPlanId !== null || typeof l.discountPercent === 'number');
+  const byDiscountBand = bands.map((b) => {
+    const subset = leadsWithOffer.filter((l) => b.match(Number(l.discountPercent || 0)));
+    return {
+      band: b.band,
+      count: subset.length,
+      acceptedCount: subset.filter(isAccepted).length,
+      convertedCount: subset.filter(isConverted).length
+    };
+  });
+
+  return {
+    targetConversionRatePct: TARGET_CONVERSION_RATE_PCT,
+    funnel: {
+      leadsReceived,
+      eligibleLeads,
+      conversationsStarted,
+      responsesReceived,
+      decisionMakersReached,
+      qualifiedLeads,
+      salesAccepted,
+      paymentsFormalized
+    },
+    rates: {
+      responseRatePct,
+      decisionMakerRatePct,
+      acceptanceRatePct,
+      formalizedConversionRatePct,
+      goalReached:
+        minimumSampleForGoalMet && formalizedConversionRatePct >= TARGET_CONVERSION_RATE_PCT,
+      minimumSampleForGoalMet
+    },
+    bySource,
+    byBusinessType,
+    byApproach,
+    byPlan,
+    byDiscountBand
+  };
 }
 
 export const masterProspectingService = {
@@ -374,21 +960,37 @@ export const masterProspectingService = {
       riskAccepted: boolean;
     };
     daily: DailyOutreachTracker;
+    scheduler: {
+      inFlight: boolean;
+      inFlightStartedAt: string | null;
+      lastStartedAt: string | null;
+      nextAllowedAt: string | null;
+      plannedAt: string | null;
+      lastIntervalMs: number | null;
+      withinBusinessHours: boolean;
+      rotationCursor: number;
+      recentDispatchLogs: DispatchLogEntry[];
+    };
     counts: {
       total: number;
       queued: number;
       contacted: number;
       talking: number;
+      saleAccepted: number;
       hotHandoff: number;
       converted: number;
       optedOut: number;
+      closed: number;
     };
+    analytics: ProspectingAnalytics;
+    plansCatalog: typeof DOISEME_COMMERCIAL_PLANS;
     leads: MasterProspectingLead[];
   }> {
     const cfg = await this.getConfig();
-    const [leads, daily, channels] = await Promise.all([
+    const [leads, daily, scheduler, channels] = await Promise.all([
       readLeadsUnsafe(),
       readDailyTracker(cfg.timezone),
+      readSchedulerUnsafe(),
       cfg.organizationId ? commRepository.listChannels(cfg.organizationId) : Promise.resolve([])
     ]);
 
@@ -402,36 +1004,86 @@ export const masterProspectingService = {
       queued: leads.filter((l) => l.status === 'queued').length,
       contacted: leads.filter((l) => l.status === 'contacted').length,
       talking: leads.filter((l) => l.status === 'talking').length,
+      saleAccepted: leads.filter((l) => l.status === 'sale_accepted').length,
       hotHandoff: leads.filter((l) => l.status === 'hot_handoff').length,
       converted: leads.filter((l) => l.status === 'converted').length,
-      optedOut: leads.filter((l) => l.status === 'opted_out').length
+      optedOut: leads.filter((l) => l.status === 'opted_out').length,
+      closed: leads.filter((l) => l.status === 'closed').length
     };
 
     return {
       config: toPublicConfig(cfg),
       channelStatus: {
         configuredOrg: Boolean(cfg.organizationId),
-        connected: Boolean(evoChannel && evoChannel.status === 'connected' && evoChannel.risk_ack_accepted_at),
+        connected: Boolean(
+          evoChannel && evoChannel.status === 'connected' && evoChannel.risk_ack_accepted_at
+        ),
         channelId: evoChannel?.id || null,
         channelName: evoChannel?.display_name || null,
         phoneE164: evoChannel?.phone_e164 || null,
         riskAccepted: Boolean(evoChannel?.risk_ack_accepted_at)
       },
       daily,
+      scheduler: {
+        inFlight: scheduler.inFlight,
+        inFlightStartedAt: scheduler.inFlightStartedAt,
+        lastStartedAt: scheduler.lastStartedAt,
+        nextAllowedAt: scheduler.nextAllowedAt,
+        plannedAt: scheduler.plannedAt,
+        lastIntervalMs: scheduler.lastIntervalMs,
+        withinBusinessHours: isWithinBusinessHours(
+          cfg.businessHoursStart,
+          cfg.businessHoursEnd,
+          cfg.timezone
+        ),
+        rotationCursor: scheduler.rotationCursor,
+        recentDispatchLogs: scheduler.dispatchLogs.slice(0, 20)
+      },
       counts,
+      analytics: computeProspectingAnalytics(leads),
+      plansCatalog: DOISEME_COMMERCIAL_PLANS,
       leads
     };
   },
 
-  async updateConfig(input: Partial<MasterProspectingConfig>): Promise<MasterProspectingPublicConfig> {
+  async updateConfig(
+    input: Omit<Partial<MasterProspectingConfig>, 'firstApproachVariations'> & {
+      firstApproachVariations?: Array<{
+        index?: number;
+        key?: string;
+        label?: string;
+        template?: string;
+        enabled?: boolean;
+      }>;
+    }
+  ): Promise<MasterProspectingPublicConfig> {
     const existing = await this.getConfig();
+    const explicitlyPassedSingleTemplate =
+      typeof input.firstApproachTemplate === 'string' &&
+      input.firstApproachTemplate.trim().length > 0 &&
+      input.firstApproachTemplate.trim() !== existing.firstApproachTemplate &&
+      !Array.isArray(input.firstApproachVariations);
+
+    const clearedSingleTemplateOverride = Array.isArray(input.firstApproachVariations);
+
     const next = normalizeConfig({
       ...existing,
       ...input,
+      useCustomSingleTemplate:
+        input.useCustomSingleTemplate !== undefined
+          ? Boolean(input.useCustomSingleTemplate)
+          : clearedSingleTemplateOverride
+            ? false
+            : explicitlyPassedSingleTemplate
+              ? true
+              : existing.useCustomSingleTemplate,
+      maxDiscountPercent: MAX_DISCOUNT_PERCENT,
+      targetConversionRatePct: TARGET_CONVERSION_RATE_PCT,
       ingestTokenHash: existing.ingestTokenHash,
       ingestTokenLast4: existing.ingestTokenLast4,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowDate().toISOString()
     });
+
     if (next.enabled && !next.organizationId) {
       throw new CommDomainError(
         400,
@@ -451,7 +1103,7 @@ export const masterProspectingService = {
       ...existing,
       ingestTokenHash,
       ingestTokenLast4: token.slice(-4),
-      updatedAt: new Date().toISOString()
+      updatedAt: nowDate().toISOString()
     };
     await writePlatformJson(CONFIG_KEY, next);
     return { token, config: toPublicConfig(next) };
@@ -472,6 +1124,7 @@ export const masterProspectingService = {
   async ingestLeads(
     rawItems: Array<{
       businessName?: string;
+      businessType?: BeautyBusinessType | string;
       phone?: string;
       city?: string;
       neighborhood?: string;
@@ -500,7 +1153,7 @@ export const masterProspectingService = {
       let addedCount = 0;
       let duplicateCount = 0;
       let invalidCount = 0;
-      const now = new Date().toISOString();
+      const now = nowDate().toISOString();
       const addedList: MasterProspectingLead[] = [];
 
       for (const item of rawItems) {
@@ -521,19 +1174,41 @@ export const masterProspectingService = {
           continue;
         }
 
+        const cleanNotes = String(item?.notes || '').trim().slice(0, 300);
+        const businessType = normalizeBusinessType(item?.businessType, businessName, cleanNotes);
+
         addedList.push({
           id: crypto.randomUUID(),
           businessName,
+          businessType,
           city: String(item?.city || '').trim().slice(0, 80),
           neighborhood: String(item?.neighborhood || '').trim().slice(0, 80),
           phoneE164,
           source,
-          notes: String(item?.notes || '').trim().slice(0, 300),
+          notes: cleanNotes,
           status: 'queued',
           aiTurnsCount: 0,
+          approachIndex: null,
+          approachKey: null,
+          firstMessageSent: null,
+          decisionMakerStatus: 'unknown',
+          contactRole: null,
+          identifiedNeed: null,
+          chosenPlanId: null,
+          billingCycle: null,
+          regularPrice: null,
+          discountPercent: null,
+          finalPrice: null,
+          agreedNextStep: null,
           ownerAlertSentAt: null,
           lastContactedAt: null,
           lastInboundAt: null,
+          responseReceivedAt: null,
+          decisionMakerReachedAt: null,
+          qualifiedAt: null,
+          saleAcceptedAt: null,
+          paymentFormalizedAt: null,
+          suppressedBeforeOutreach: false,
           summary: null,
           discoveredContactName: null,
           conversationId: null,
@@ -565,10 +1240,18 @@ export const masterProspectingService = {
       if (idx < 0) {
         throw new CommDomainError(404, 'LEAD_NOT_FOUND', 'Lead não encontrado.');
       }
+      const existing = leads[idx];
+      const now = nowDate().toISOString();
       const updated: MasterProspectingLead = {
-        ...leads[idx],
+        ...existing,
         status,
-        updatedAt: new Date().toISOString()
+        saleAcceptedAt:
+          status === 'sale_accepted' || status === 'converted'
+            ? existing.saleAcceptedAt || now
+            : existing.saleAcceptedAt,
+        paymentFormalizedAt:
+          status === 'converted' ? existing.paymentFormalizedAt || now : existing.paymentFormalizedAt,
+        updatedAt: now
       };
       leads[idx] = updated;
       await writeLeadsUnsafe(leads);
@@ -586,31 +1269,93 @@ export const masterProspectingService = {
 
   async testSalesAgentSimulation(input: {
     businessName?: string;
+    businessType?: BeautyBusinessType | string;
     city?: string;
+    notes?: string;
     message: string;
+    decisionMakerStatus?: DecisionMakerStatus;
     history?: Array<{ role: 'assistant' | 'user'; text: string }>;
-  }): Promise<ProspectAiTurnDecision> {
+  }): Promise<
+    ProspectAiTurnDecision & {
+      validatedOffer: ReturnType<typeof validateCommercialOffer> | null;
+      previewOwnerSummary?: string;
+    }
+  > {
     const cleanMsg = String(input.message || '').trim();
     if (!cleanMsg) {
       throw new CommDomainError(400, 'EMPTY_MESSAGE', 'Digite uma mensagem simulada para testar a IA.');
     }
     const cfg = await this.getConfig();
+    const businessName = String(input.businessName || 'Studio Bella Beauty').trim() || 'Studio Bella Beauty';
+    const businessType = normalizeBusinessType(input.businessType, businessName, input.notes);
+    const city = String(input.city || 'Curitiba').trim() || 'Curitiba';
+    const notes = String(input.notes || 'Sem link de agendamento online na bio do Instagram.').trim();
+
+    let decision: ProspectAiTurnDecision;
     try {
-      return await generateProspectSalesTurn({
-        businessName: String(input.businessName || 'Barbearia Exemplo').trim() || 'Barbearia Exemplo',
-        city: String(input.city || 'Curitiba').trim() || 'Curitiba',
+      decision = await generateProspectSalesTurn({
+        businessName,
+        businessType,
+        city,
         neighborhood: 'Centro',
-        notes: 'Avaliação 4.8 no Google Maps, sem link de agendamento na bio.',
+        notes,
         offerUrl: cfg.offerUrl,
         trialDays: cfg.trialDays,
+        maxDiscountPercent: cfg.maxDiscountPercent,
         salesPlaybookPrompt: cfg.salesPlaybookPrompt,
-        history: Array.isArray(input.history) ? input.history.slice(-8) : [],
+        decisionMakerStatus: input.decisionMakerStatus || 'unknown',
+        history: Array.isArray(input.history) ? input.history.slice(-14) : [],
         latestUserMessage: cleanMsg
       });
     } catch (err: any) {
       const mapped = mapGeminiSdkError(err);
       throw new CommDomainError(mapped.statusCode, mapped.code, mapped.userMessage);
     }
+
+    const validatedOffer = decision.chosenPlanId
+      ? validateCommercialOffer({
+          planId: decision.chosenPlanId,
+          billingCycle: decision.billingCycle || 'monthly',
+          discountPercent: decision.discountPercent ?? 0,
+          maxDiscountPercent: cfg.maxDiscountPercent
+        })
+      : null;
+
+    let previewOwnerSummary: string | undefined;
+    if (decision.handoffToOwner) {
+      const mockLead = normalizeLeadRecord({
+        id: 'sim-preview',
+        businessName,
+        businessType,
+        city,
+        neighborhood: 'Centro',
+        phoneE164: '+5541999998888',
+        source: 'manual',
+        decisionMakerStatus: decision.decisionMakerStatus || 'unknown',
+        contactRole: decision.contactRole || null,
+        identifiedNeed: decision.identifiedNeed || null,
+        chosenPlanId: validatedOffer && validatedOffer.valid ? validatedOffer.planId : null,
+        billingCycle: validatedOffer && validatedOffer.valid ? validatedOffer.billingCycle : null,
+        regularPrice: validatedOffer && validatedOffer.valid ? validatedOffer.regularPrice : null,
+        discountPercent: validatedOffer && validatedOffer.valid ? validatedOffer.discountPercent : null,
+        finalPrice: validatedOffer && validatedOffer.valid ? validatedOffer.finalPrice : null,
+        agreedNextStep: decision.agreedNextStep || null,
+        discoveredContactName: decision.discoveredContactName || null,
+        summary: decision.summaryForOwner
+      });
+      previewOwnerSummary = buildOwnerCommercialSummaryMessage({
+        lead: mockLead,
+        latestMessage: cleanMsg,
+        summary: decision.summaryForOwner,
+        saleAccepted: decision.stage === 'sale_accepted'
+      });
+    }
+
+    return {
+      ...decision,
+      validatedOffer,
+      previewOwnerSummary
+    };
   },
 
   async dispatchNextOutreach(options?: {
@@ -621,6 +1366,11 @@ export const masterProspectingService = {
     reasonCode?: string;
     message: string;
     lead?: MasterProspectingLead;
+    approachIndex?: number | null;
+    plannedAt?: string;
+    actualSentAt?: string;
+    nextAllowedAt?: string | null;
+    intervalMs?: number | null;
   }> {
     const cfg = await this.getConfig();
     if (!cfg.organizationId) {
@@ -641,40 +1391,93 @@ export const masterProspectingService = {
       };
     }
 
-    if (
-      !options?.bypassCadenceCheck &&
-      !isWithinBusinessHours(cfg.businessHoursStart, cfg.businessHoursEnd, cfg.timezone)
-    ) {
-      return {
-        dispatched: false,
-        reasonCode: 'OUTSIDE_BUSINESS_HOURS',
-        message: `Fora da janela segura (${cfg.businessHoursStart} às ${cfg.businessHoursEnd}).`
+    const lockId = crypto.randomUUID();
+
+    interface PreparedDispatch {
+      blocked?: {
+        dispatched: false;
+        reasonCode: string;
+        message: string;
+        nextAllowedAt?: string | null;
       };
+      lead?: MasterProspectingLead;
+      leadIdx?: number;
+      contact?: CommContact;
+      conversation?: CommConversation;
+      body?: string;
+      plannedAt?: string;
+      approachIndex?: number | null;
+      approachKey?: string | null;
+      nextRotationCursor?: number;
     }
 
-    const daily = await readDailyTracker(cfg.timezone);
-    if (daily.sentCount >= cfg.dailyOutreachLimit) {
-      return {
-        dispatched: false,
-        reasonCode: 'DAILY_LIMIT_REACHED',
-        message: `Limite diário seguro atingido (${daily.sentCount}/${cfg.dailyOutreachLimit}).`
-      };
-    }
-
-    if (!options?.bypassCadenceCheck && daily.lastSentAt) {
-      const elapsedMs = Date.now() - Date.parse(daily.lastSentAt);
-      const minGapMs = cfg.minDelayMinutes * 60_000;
-      if (Number.isFinite(elapsedMs) && elapsedMs < minGapMs) {
-        const waitSec = Math.ceil((minGapMs - elapsedMs) / 1000);
+    // Phase A: Atomic pre-check & acquire persistent single-flight lock inside queue
+    const prepared: PreparedDispatch = await enqueueLeadsMutation(async () => {
+      const scheduler = await readSchedulerUnsafe();
+      if (scheduler.inFlight) {
         return {
-          dispatched: false,
-          reasonCode: 'CADENCE_COOLDOWN',
-          message: `Aguarde ${waitSec}s para manter o intervalo seguro entre disparos.`
+          blocked: {
+            dispatched: false,
+            reasonCode: 'OUTREACH_IN_PROGRESS',
+            message: 'Já existe uma inicialização de conversa em andamento. Aguarde a conclusão.'
+          }
         };
       }
-    }
 
-    return enqueueLeadsMutation(async () => {
+      if (
+        !options?.bypassCadenceCheck &&
+        !isWithinBusinessHours(cfg.businessHoursStart, cfg.businessHoursEnd, cfg.timezone)
+      ) {
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'OUTSIDE_BUSINESS_HOURS',
+            message: `Fora da janela comercial (${cfg.businessHoursStart} às ${cfg.businessHoursEnd}).`
+          }
+        };
+      }
+
+      const daily = await readDailyTracker(cfg.timezone);
+      if (daily.sentCount >= cfg.dailyOutreachLimit) {
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'DAILY_LIMIT_REACHED',
+            message: `Limite diário atingido (${daily.sentCount}/${cfg.dailyOutreachLimit}).`
+          }
+        };
+      }
+
+      if (!options?.bypassCadenceCheck) {
+        const currentMs = nowMs();
+        const scheduledMs = scheduler.nextAllowedAt ? Date.parse(scheduler.nextAllowedAt) : NaN;
+        if (Number.isFinite(scheduledMs) && currentMs < scheduledMs) {
+          const waitSec = Math.ceil((scheduledMs - currentMs) / 1000);
+          return {
+            blocked: {
+              dispatched: false,
+              reasonCode: 'CADENCE_COOLDOWN',
+              message: `Aguarde ${waitSec}s até o próximo horário agendado (intervalo aleatório de ${cfg.randomIntervalMinMinutes}–${cfg.randomIntervalMaxMinutes} min).`,
+              nextAllowedAt: scheduler.nextAllowedAt
+            }
+          };
+        }
+        if (!scheduler.nextAllowedAt && daily.lastSentAt) {
+          const elapsedMs = currentMs - Date.parse(daily.lastSentAt);
+          const minGapMs = cfg.randomIntervalMinMinutes * 60_000;
+          if (Number.isFinite(elapsedMs) && elapsedMs < minGapMs) {
+            const waitSec = Math.ceil((minGapMs - elapsedMs) / 1000);
+            return {
+              blocked: {
+                dispatched: false,
+                reasonCode: 'CADENCE_COOLDOWN',
+                message: `Aguarde ${waitSec}s para manter o intervalo mínimo entre novas conversas.`
+              }
+            };
+          }
+        }
+      }
+
       const leads = await readLeadsUnsafe();
       const targetIdx = options?.leadId
         ? leads.findIndex((l) => l.id === options.leadId && l.status === 'queued')
@@ -682,30 +1485,51 @@ export const masterProspectingService = {
 
       if (targetIdx < 0) {
         return {
-          dispatched: false,
-          reasonCode: 'QUEUE_EMPTY',
-          message: 'Nenhum lead na fila aguardando 1ª abordagem.'
+          blocked: {
+            dispatched: false,
+            reasonCode: 'QUEUE_EMPTY',
+            message: 'Nenhum lead na fila aguardando 1ª abordagem.'
+          }
         };
       }
 
       const lead = leads[targetIdx];
       const suppression = await commRepository.getSuppression(cfg.organizationId, lead.phoneE164);
+      const nowIso = nowDate().toISOString();
+
       if (suppression) {
         leads[targetIdx] = {
           ...lead,
           status: 'opted_out',
-          updatedAt: new Date().toISOString()
+          suppressedBeforeOutreach: true,
+          updatedAt: nowIso
         };
         await writeLeadsUnsafe(leads);
-        return {
-          dispatched: false,
+        scheduler.dispatchLogs.unshift({
+          id: crypto.randomUUID(),
+          leadId: lead.id,
+          businessName: lead.businessName,
+          approachIndex: null,
+          plannedAt: nowIso,
+          actualSentAt: null,
+          intervalMs: null,
+          nextAllowedAt: scheduler.nextAllowedAt,
+          result: 'blocked',
           reasonCode: 'CONTACT_SUPPRESSED',
-          message: `Contato ${lead.businessName} está na lista de descadastro/bloqueio.`
+          detail: 'Contato bloqueado na lista de descadastro/opt-out.'
+        });
+        await writeSchedulerUnsafe(scheduler);
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'CONTACT_SUPPRESSED',
+            message: `Contato ${lead.businessName} está na lista de descadastro/bloqueio.`
+          }
         };
       }
 
-      const now = new Date().toISOString();
-      const body = renderFirstApproachMessage(cfg.firstApproachTemplate, lead);
+      const picked = pickApproachForLead(cfg, scheduler);
+      const body = renderApproachMessageForLead(picked.template, lead);
 
       const existingContact = await commRepository.getContactByPhone(
         cfg.organizationId,
@@ -728,11 +1552,11 @@ export const masterProspectingService = {
           suppressed: false,
           suppressed_at: null,
           metadata_json: {},
-          created_at: now,
-          updated_at: now
+          created_at: nowIso,
+          updated_at: nowIso
         }),
         name: existingContact?.name || lead.businessName,
-        updated_at: now
+        updated_at: nowIso
       });
 
       let conversation = await commRepository.findConversationByChannelAndContact(
@@ -755,24 +1579,78 @@ export const masterProspectingService = {
           last_outbound_at: null,
           last_message_at: null,
           unread_count: 0,
-          created_at: now,
-          updated_at: now
+          created_at: nowIso,
+          updated_at: nowIso
         }),
         control_state: 'BOT_ACTIVE',
         human_paused_until: null,
         takeover_reason: null,
-        updated_at: now
+        updated_at: nowIso
       });
 
-      const idempotencyKey = `b2b:first:${lead.id}`;
-      const adapter = getProviderAdapter(channel.provider);
+      const plannedAt =
+        scheduler.nextAllowedAt &&
+        Date.parse(scheduler.nextAllowedAt) <= nowMs() &&
+        !options?.bypassCadenceCheck
+          ? scheduler.nextAllowedAt
+          : nowIso;
+
+      // Mark inFlight BEFORE releasing queue lock so concurrent calls fail fast with OUTREACH_IN_PROGRESS
+      scheduler.inFlight = true;
+      scheduler.inFlightLockId = lockId;
+      scheduler.inFlightStartedAt = nowIso;
+      scheduler.plannedAt = plannedAt;
+      await writeSchedulerUnsafe(scheduler);
+
+      return {
+        lead,
+        leadIdx: targetIdx,
+        contact,
+        conversation,
+        body,
+        plannedAt,
+        approachIndex: picked.variation ? picked.variation.index : null,
+        approachKey: picked.variation ? picked.variation.key : null,
+        nextRotationCursor: picked.nextRotationCursor
+      };
+    });
+
+    if (prepared.blocked) {
+      return prepared.blocked;
+    }
+
+    const { lead, contact, conversation, body, plannedAt, approachIndex, approachKey, nextRotationCursor } =
+      prepared as Required<Omit<PreparedDispatch, 'blocked'>>;
+
+    // Phase B: Send 1st approach message outside mutation lock while inFlight=true prevents concurrency
+    const idempotencyKey = `b2b:first:${lead.id}`;
+    const adapter = getProviderAdapter(channel.provider);
+    let sendRes: Awaited<ReturnType<typeof adapter.sendText>>;
+    try {
       markBotOutboundSent(channel.id, body);
-      const sendRes = await adapter.sendText({
+      sendRes = await adapter.sendText({
         channel,
         toPhoneE164: lead.phoneE164,
         body,
         idempotencyKey
       });
+    } catch (err: any) {
+      sendRes = {
+        ok: false,
+        code: 'DISPATCH_EXCEPTION',
+        userMessage: String(err?.message || 'Erro inesperado ao enviar 1ª abordagem.')
+      };
+    }
+
+    // Phase C: Persist execution log, 1-5 min random interval schedule, and release lock
+    return enqueueLeadsMutation(async () => {
+      const sentAt = nowDate().toISOString();
+      const scheduler = await readSchedulerUnsafe();
+      if (scheduler.inFlightLockId === lockId || scheduler.inFlight) {
+        scheduler.inFlight = false;
+        scheduler.inFlightLockId = null;
+        scheduler.inFlightStartedAt = null;
+      }
 
       await commRepository.insertMessageIdempotent({
         id: crypto.randomUUID(),
@@ -799,49 +1677,107 @@ export const masterProspectingService = {
         metadata_json: {
           b2b_prospecting: true,
           b2b_stage: 'first_approach',
+          approach_index: approachIndex,
+          approach_key: approachKey,
           lead_id: lead.id
         },
-        created_at: now,
-        updated_at: now
+        created_at: sentAt,
+        updated_at: sentAt
       });
 
       if (!sendRes.ok) {
+        scheduler.dispatchLogs.unshift({
+          id: crypto.randomUUID(),
+          leadId: lead.id,
+          businessName: lead.businessName,
+          approachIndex,
+          plannedAt,
+          actualSentAt: null,
+          intervalMs: null,
+          nextAllowedAt: scheduler.nextAllowedAt,
+          result: 'failed',
+          reasonCode: sendRes.code || 'SEND_FAILED',
+          detail: sendRes.userMessage || 'Falha no envio da 1ª abordagem.'
+        });
+        await writeSchedulerUnsafe(scheduler);
         return {
           dispatched: false,
           reasonCode: sendRes.code,
-          message: sendRes.userMessage || 'Falha ao enviar abordagem pela Evolution API.'
+          message: sendRes.userMessage || 'Falha ao enviar abordagem pela Evolution API.',
+          plannedAt
         };
       }
 
+      const intervalMs = pickRandomIntervalMs(
+        cfg.randomIntervalMinMinutes,
+        cfg.randomIntervalMaxMinutes
+      );
+      const nextAllowedAt = new Date(Date.parse(sentAt) + intervalMs).toISOString();
+
+      scheduler.lastStartedAt = plannedAt;
+      scheduler.lastCompletedAt = sentAt;
+      scheduler.nextAllowedAt = nextAllowedAt;
+      scheduler.plannedAt = nextAllowedAt;
+      scheduler.lastIntervalMs = intervalMs;
+      scheduler.rotationCursor = nextRotationCursor;
+      scheduler.dispatchLogs.unshift({
+        id: crypto.randomUUID(),
+        leadId: lead.id,
+        businessName: lead.businessName,
+        approachIndex,
+        plannedAt,
+        actualSentAt: sentAt,
+        intervalMs,
+        nextAllowedAt,
+        result: 'sent',
+        reasonCode: 'DISPATCHED',
+        detail: approachIndex
+          ? `Abordagem ${approachIndex} enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
+          : `1ª abordagem enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
+      });
+      await writeSchedulerUnsafe(scheduler);
+
       await commRepository.upsertConversation({
         ...conversation,
-        last_outbound_at: now,
-        last_message_at: now,
-        updated_at: now
+        last_outbound_at: sentAt,
+        last_message_at: sentAt,
+        updated_at: sentAt
       });
-      await incrementDailyTracker(cfg.timezone, now);
+      await incrementDailyTracker(cfg.timezone, sentAt);
 
+      const leads = await readLeadsUnsafe();
+      const idx = leads.findIndex((l) => l.id === lead.id);
       const updatedLead: MasterProspectingLead = {
-        ...lead,
+        ...(idx >= 0 ? leads[idx] : lead),
         status: 'contacted',
-        lastContactedAt: now,
+        approachIndex,
+        approachKey,
+        firstMessageSent: body,
+        lastContactedAt: sentAt,
         conversationId: conversation.id,
-        updatedAt: now
+        updatedAt: sentAt
       };
-      leads[targetIdx] = updatedLead;
-      await writeLeadsUnsafe(leads);
+      if (idx >= 0) {
+        leads[idx] = updatedLead;
+        await writeLeadsUnsafe(leads);
+      }
 
       return {
         dispatched: true,
         message: `1ª abordagem enviada para ${lead.businessName}!`,
-        lead: updatedLead
+        lead: updatedLead,
+        approachIndex,
+        plannedAt,
+        actualSentAt: sentAt,
+        nextAllowedAt,
+        intervalMs
       };
     });
   },
 
   /**
    * Intercepts inbound WhatsApp messages exclusively on the configured B2B commercial organization's channel.
-   * Returns { handled: false } immediately for all other tenant barbershops.
+   * Returns { handled: false } immediately for all other tenant accounts.
    */
   async handleInboundMessageIfActive(params: {
     channel: CommChannelRecord;
@@ -865,15 +1801,17 @@ export const masterProspectingService = {
       let leadIdx = leads.findIndex((l) =>
         phonesMatchBrazilianFlexible(l.phoneE164, params.contact.phone_e164)
       );
-      const now = new Date().toISOString();
+      const now = nowDate().toISOString();
 
       if (leadIdx < 0) {
         if (!cfg.engageAllInboundOnChannel) {
           return { handled: false, replied: false };
         }
-        const newLead: MasterProspectingLead = {
+        const contactName = params.contact.name?.trim() || 'Espaço Beleza Contato';
+        const newLead = normalizeLeadRecord({
           id: crypto.randomUUID(),
-          businessName: params.contact.name?.trim() || 'Barbearia Contato',
+          businessName: contactName,
+          businessType: normalizeBusinessType(undefined, contactName, undefined),
           city: '',
           neighborhood: '',
           phoneE164: params.contact.phone_e164,
@@ -884,12 +1822,13 @@ export const masterProspectingService = {
           ownerAlertSentAt: null,
           lastContactedAt: null,
           lastInboundAt: now,
+          responseReceivedAt: now,
           summary: null,
           discoveredContactName: params.contact.name?.trim() || null,
           conversationId: params.conversation.id,
           createdAt: now,
           updatedAt: now
-        };
+        });
         leads.unshift(newLead);
         leadIdx = 0;
         await writeLeadsUnsafe(leads);
@@ -897,10 +1836,12 @@ export const masterProspectingService = {
 
       const lead = leads[leadIdx];
 
-      // Never hijack human-taken conversations or finished leads
+      // Maintain mandatory automation stop conditions (NEVER stop by fixed turn count!):
+      // 1) Human takeover active, 2) Conversation closed, 3) Sale accepted / Hot handoff / Converted / Opted-out / Closed
       if (
         params.conversation.control_state === 'HUMAN_ACTIVE' ||
         params.conversation.control_state === 'CLOSED' ||
+        lead.status === 'sale_accepted' ||
         lead.status === 'hot_handoff' ||
         lead.status === 'converted' ||
         lead.status === 'opted_out' ||
@@ -909,6 +1850,7 @@ export const masterProspectingService = {
         leads[leadIdx] = {
           ...lead,
           lastInboundAt: now,
+          responseReceivedAt: lead.responseReceivedAt || now,
           conversationId: params.conversation.id,
           updatedAt: now
         };
@@ -916,49 +1858,32 @@ export const masterProspectingService = {
         return { handled: true, replied: false, reason: 'LEAD_ALREADY_HANDED_OFF_OR_CLOSED' };
       }
 
-      // Hard AI turn ceiling -> prevent runaway Gemini token usage & escalate cleanly
-      if (lead.aiTurnsCount >= cfg.maxAiTurnsPerLead) {
-        const pausedAt = new Date().toISOString();
-        await commRepository.upsertConversation({
-          ...params.conversation,
-          control_state: 'HUMAN_ACTIVE',
-          takeover_reason: 'Teto de mensagens da IA B2B atingido — aguardando Master',
-          updated_at: pausedAt
-        });
-        let ownerAlertSentAt = lead.ownerAlertSentAt;
-        if (!ownerAlertSentAt && cfg.ownerAlertWhatsapp) {
-          const alertRes = await sendOwnerHotLeadAlert({
-            channel: params.channel,
-            config: cfg,
-            lead,
-            latestMessage: bodyText,
-            summary:
-              lead.summary ||
-              `Conversa atingiu o limite de ${cfg.maxAiTurnsPerLead} respostas automáticas e precisa de continuação humana.`
-          });
-          if (alertRes.sent) ownerAlertSentAt = pausedAt;
-        }
+      // Check suppression list proactively
+      const existingSuppression = await commRepository.getSuppression(
+        params.channel.organization_id,
+        params.contact.phone_e164
+      );
+      if (existingSuppression) {
         leads[leadIdx] = {
           ...lead,
-          status: 'hot_handoff',
-          ownerAlertSentAt,
+          status: 'opted_out',
           lastInboundAt: now,
           conversationId: params.conversation.id,
-          updatedAt: pausedAt
+          updatedAt: now
         };
         await writeLeadsUnsafe(leads);
-        return { handled: true, replied: false, reason: 'MAX_AI_TURNS_REACHED' };
+        return { handled: true, replied: false, reason: 'CONTACT_SUPPRESSED' };
       }
 
-      // Load last 8 conversation messages for short contextual memory (excludes PII)
+      // Load full recent memory (up to 24 messages) so Luna conducts multi-turn consultative selling without repeating questions
       const recentMsgs = await commRepository.listMessages(
         params.channel.organization_id,
         params.conversation.id,
-        16
+        30
       );
       const history = recentMsgs
         .filter((m) => m.id !== params.inboundMessage.id && m.body?.trim())
-        .slice(-8)
+        .slice(-16)
         .map((m) => ({
           role: (m.direction === 'outbound' ? 'assistant' : 'user') as 'assistant' | 'user',
           text: m.body
@@ -968,12 +1893,15 @@ export const masterProspectingService = {
       try {
         decision = await generateProspectSalesTurn({
           businessName: lead.businessName,
+          businessType: lead.businessType,
           city: lead.city,
           neighborhood: lead.neighborhood,
           notes: lead.notes,
           offerUrl: cfg.offerUrl,
           trialDays: cfg.trialDays,
+          maxDiscountPercent: cfg.maxDiscountPercent,
           salesPlaybookPrompt: cfg.salesPlaybookPrompt,
+          decisionMakerStatus: lead.decisionMakerStatus,
           history,
           latestUserMessage: bodyText
         });
@@ -994,9 +1922,30 @@ export const masterProspectingService = {
             lead_id: lead.id
           },
           ip: params.ip || null,
-          created_at: new Date().toISOString()
+          created_at: nowDate().toISOString()
         });
         return { handled: true, replied: false, reason: mapped.code };
+      }
+
+      // Validate commercial plan & discount on backend before applying or recording offer
+      const validatedOffer = decision.chosenPlanId
+        ? validateCommercialOffer({
+            planId: decision.chosenPlanId,
+            billingCycle: decision.billingCycle || 'monthly',
+            discountPercent: decision.discountPercent ?? 0,
+            maxDiscountPercent: cfg.maxDiscountPercent
+          })
+        : null;
+
+      if (decision.stage === 'sale_accepted' && (!validatedOffer || !validatedOffer.valid)) {
+        decision = {
+          ...decision,
+          stage: 'hot_handoff',
+          handoffToOwner: true,
+          shouldPauseAutomation: true,
+          reply:
+            'Para confirmar o plano e os valores com total segurança, vou passar agora mesmo para o nosso responsável comercial finalizar com você.'
+        };
       }
 
       const idempotencyKey = `b2b:ai:${params.channel.id}:${params.inboundMessage.id}`;
@@ -1017,7 +1966,7 @@ export const masterProspectingService = {
         idempotencyKey
       });
 
-      const finishedAt = new Date().toISOString();
+      const finishedAt = nowDate().toISOString();
       await commRepository.insertMessageIdempotent({
         id: crypto.randomUUID(),
         organization_id: params.channel.organization_id,
@@ -1044,7 +1993,9 @@ export const masterProspectingService = {
           b2b_prospecting: true,
           b2b_stage: decision.stage,
           lead_id: lead.id,
-          handoff: decision.handoffToOwner
+          handoff: decision.handoffToOwner,
+          chosen_plan_id: validatedOffer && validatedOffer.valid ? validatedOffer.planId : null,
+          discount_percent: validatedOffer && validatedOffer.valid ? validatedOffer.discountPercent : null
         },
         created_at: finishedAt,
         updated_at: finishedAt
@@ -1052,14 +2003,54 @@ export const masterProspectingService = {
 
       let nextLeadStatus: ProspectLeadStatus = 'talking';
       let ownerAlertSentAt = lead.ownerAlertSentAt;
+      const isOptOut =
+        decision.stage === 'opted_out' || isProspectOptOutText(bodyText);
+      const isSaleAccepted =
+        decision.stage === 'sale_accepted' && Boolean(validatedOffer && validatedOffer.valid);
 
-      if (decision.stage === 'not_interested') {
+      const nextDecisionMakerStatus: DecisionMakerStatus =
+        decision.decisionMakerStatus && decision.decisionMakerStatus !== 'unknown'
+          ? decision.decisionMakerStatus
+          : lead.decisionMakerStatus;
+
+      const updatedSnapshot: MasterProspectingLead = {
+        ...lead,
+        decisionMakerStatus: nextDecisionMakerStatus,
+        contactRole: decision.contactRole || lead.contactRole,
+        identifiedNeed: decision.identifiedNeed || lead.identifiedNeed,
+        chosenPlanId:
+          validatedOffer && validatedOffer.valid ? validatedOffer.planId : lead.chosenPlanId,
+        billingCycle:
+          validatedOffer && validatedOffer.valid ? validatedOffer.billingCycle : lead.billingCycle,
+        regularPrice:
+          validatedOffer && validatedOffer.valid ? validatedOffer.regularPrice : lead.regularPrice,
+        discountPercent:
+          validatedOffer && validatedOffer.valid
+            ? validatedOffer.discountPercent
+            : lead.discountPercent,
+        finalPrice:
+          validatedOffer && validatedOffer.valid ? validatedOffer.finalPrice : lead.finalPrice,
+        agreedNextStep: decision.agreedNextStep || lead.agreedNextStep,
+        discoveredContactName: decision.discoveredContactName || lead.discoveredContactName,
+        summary: decision.summaryForOwner || lead.summary,
+        responseReceivedAt: lead.responseReceivedAt || now,
+        decisionMakerReachedAt:
+          nextDecisionMakerStatus === 'decision_maker'
+            ? lead.decisionMakerReachedAt || finishedAt
+            : lead.decisionMakerReachedAt,
+        qualifiedAt:
+          decision.identifiedNeed || decision.stage === 'pitching' || decision.stage === 'negotiating' || isSaleAccepted || decision.handoffToOwner
+            ? lead.qualifiedAt || finishedAt
+            : lead.qualifiedAt
+      };
+
+      if (isOptOut) {
         nextLeadStatus = 'opted_out';
         await commRepository.upsertSuppression({
           id: crypto.randomUUID(),
           organization_id: params.channel.organization_id,
           phone_e164: params.contact.phone_e164,
-          reason: 'Lead B2B recusou abordagem comercial',
+          reason: 'Lead B2B solicitou descadastro / opt-out comercial',
           source: 'whatsapp_bot',
           created_by_user_id: null,
           created_at: finishedAt
@@ -1071,29 +2062,36 @@ export const masterProspectingService = {
           last_message_at: sendRes.ok ? finishedAt : params.conversation.last_message_at,
           updated_at: finishedAt
         });
-      } else if (decision.handoffToOwner) {
-        nextLeadStatus = 'hot_handoff';
+      } else if (decision.stage === 'not_interested' || (decision.shouldPauseAutomation && !decision.handoffToOwner)) {
+        nextLeadStatus = 'closed';
+        await commRepository.upsertConversation({
+          ...params.conversation,
+          control_state: 'CLOSED',
+          last_outbound_at: sendRes.ok ? finishedAt : params.conversation.last_outbound_at,
+          last_message_at: sendRes.ok ? finishedAt : params.conversation.last_message_at,
+          updated_at: finishedAt
+        });
+      } else if (decision.handoffToOwner || isSaleAccepted) {
+        nextLeadStatus = isSaleAccepted ? 'sale_accepted' : 'hot_handoff';
         await commRepository.upsertConversation({
           ...params.conversation,
           control_state: 'HUMAN_ACTIVE',
-          takeover_reason: 'Lead B2B quente — encaminhado ao WhatsApp do Master',
+          takeover_reason: isSaleAccepted
+            ? 'Venda aceita pela Luna — aguardando formalização de pagamento e cadastro'
+            : 'Lead B2B quente / pediu atendimento humano — encaminhado ao responsável',
           last_outbound_at: sendRes.ok ? finishedAt : params.conversation.last_outbound_at,
           last_message_at: sendRes.ok ? finishedAt : params.conversation.last_message_at,
           updated_at: finishedAt
         });
 
-        const updatedSnapshot: MasterProspectingLead = {
-          ...lead,
-          discoveredContactName: decision.discoveredContactName || lead.discoveredContactName,
-          summary: decision.summaryForOwner
-        };
         if (!ownerAlertSentAt) {
           const alertRes = await sendOwnerHotLeadAlert({
             channel: params.channel,
             config: cfg,
             lead: updatedSnapshot,
             latestMessage: bodyText,
-            summary: decision.summaryForOwner
+            summary: decision.summaryForOwner,
+            saleAccepted: isSaleAccepted
           });
           if (alertRes.sent) {
             ownerAlertSentAt = finishedAt;
@@ -1103,13 +2101,16 @@ export const masterProspectingService = {
             organization_id: params.channel.organization_id,
             actor_user_id: null,
             actor_role: 'system',
-            action: 'comm.b2b.hot_handoff',
+            action: isSaleAccepted ? 'comm.b2b.sale_accepted' : 'comm.b2b.hot_handoff',
             resource_type: 'comm_conversation',
             resource_id: params.conversation.id,
             status: alertRes.sent ? 'success' : 'failed',
             details_json: {
               lead_id: lead.id,
               business_name: lead.businessName,
+              chosen_plan_id: updatedSnapshot.chosenPlanId,
+              discount_percent: updatedSnapshot.discountPercent,
+              final_price: updatedSnapshot.finalPrice,
               owner_alert_sent: alertRes.sent,
               error: alertRes.error || null
             },
@@ -1127,13 +2128,12 @@ export const masterProspectingService = {
       }
 
       leads[leadIdx] = {
-        ...lead,
+        ...updatedSnapshot,
         status: nextLeadStatus,
         aiTurnsCount: decision.fromRuleFallback ? lead.aiTurnsCount : lead.aiTurnsCount + 1,
         ownerAlertSentAt,
         lastInboundAt: now,
-        summary: decision.summaryForOwner || lead.summary,
-        discoveredContactName: decision.discoveredContactName || lead.discoveredContactName,
+        saleAcceptedAt: isSaleAccepted ? lead.saleAcceptedAt || finishedAt : lead.saleAcceptedAt,
         conversationId: params.conversation.id,
         updatedAt: finishedAt
       };
@@ -1142,7 +2142,11 @@ export const masterProspectingService = {
       return {
         handled: true,
         replied: Boolean(sendRes.ok),
-        reason: decision.handoffToOwner ? 'HOT_HANDOFF' : decision.stage
+        reason: isSaleAccepted
+          ? 'SALE_ACCEPTED'
+          : decision.handoffToOwner
+            ? 'HOT_HANDOFF'
+            : decision.stage
       };
     });
   }

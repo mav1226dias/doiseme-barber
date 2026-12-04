@@ -541,7 +541,7 @@ export default function AffiliatePortal() {
     );
   }
 
-  const pitchTemplate = `Fala! Tudo certo? Tenho indicado o DoisemePRO para profissionais e donos de espaço que querem agenda 24h no automático, parar de perder tempo no WhatsApp e fazer clientes voltarem todo mês. Pelo meu link você ganha 7 dias grátis sem cartão + condição promocional VIP (R$ 20/mês OFF no mensal ou economia de até R$ 681 no anual). Confere aqui: ${referralUrl}`;
+  const pitchTemplate = `Fala! Tudo certo? Tenho indicado o DoisemePRO para profissionais e donos de espaço que querem agenda 24h no automático, parar de perder tempo no WhatsApp e fazer clientes voltarem todo mês. Pelo meu link você ganha 7 dias grátis sem cartão para testar completo. Confere aqui: ${referralUrl}`;
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-white font-sans antialiased">
