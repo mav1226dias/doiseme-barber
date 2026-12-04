@@ -89,8 +89,8 @@ function makeAestheticsContext(orgId: string): BotOrganizationContext {
     address: 'Av. Paulista, 1000 - São Paulo/SP',
     phone: '(11) 99999-0000',
     mapsUrl: 'https://maps.google.com/?q=Av+Paulista+1000',
-    bookingUrl: 'https://doisemepro.vercel.app/clinica-aura',
-    storeUrl: 'https://doisemepro.vercel.app/clinica-aura/loja',
+    bookingUrl: 'https://doisemepro.vercel.app/b/clinica-aura',
+    storeUrl: 'https://doisemepro.vercel.app/b/clinica-aura/loja',
     digitalMenuUrl: null,
     services: [
       { name: 'Peeling Químico Renovador', durationMinutes: 45, price: 280 },
@@ -240,8 +240,8 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
     assert.equal(sentPayloads[0].number, '5511977778888');
     assert.match(sentPayloads[0].text, /Clínica Aura Estética/);
     assert.match(sentPayloads[0].text, /procedimentos e valores/i);
-    assert.match(sentPayloads[0].text, /https:\/\/doisemepro\.vercel\.app\/clinica-aura/);
-    assert.match(sentPayloads[0].text, /clinica-aura\/loja/);
+    assert.match(sentPayloads[0].text, /https:\/\/doisemepro\.vercel\.app\/b\/clinica-aura/);
+    assert.match(sentPayloads[0].text, /\/b\/clinica-aura\/loja/);
 
     // Duplicate webhook delivery MUST NOT trigger a second reply
     const dupRes = await communicationService.processEvolutionWebhook({
@@ -784,7 +784,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
       address: 'Av. Paulista, 1000',
       phone: '(11) 99999-0000',
       mapsUrl: null,
-      bookingUrl: 'https://doisemepro.vercel.app/clinica-aura',
+      bookingUrl: 'https://doisemepro.vercel.app/b/clinica-aura',
       storeUrl: null,
       digitalMenuUrl: null,
       services: [
@@ -1198,6 +1198,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
       assert.match(sentTexts[sentTexts.length - 1].text, step.expected);
     }
     assert.equal(sentTexts.length, 5);
+    assert.match(sentTexts[4].text, /https:\/\/doisemepro\.vercel\.app\/b\/burger-house\/cardapio/);
 
     // Duplicate dispatch for the exact same order + phase is suppressed idempotently
     const dupRes = await communicationService.dispatchDigitalMenuOrderNotification({
@@ -1323,7 +1324,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
       ...makeAestheticsContext(organizationId),
       businessName: 'Pizzaria Napoli',
       slug: 'pizzaria-napoli',
-      digitalMenuUrl: 'https://doisemepro.vercel.app/pizzaria-napoli/cardapio',
+      digitalMenuUrl: 'https://doisemepro.vercel.app/b/pizzaria-napoli/cardapio',
       storeUrl: null,
       digitalMenu: {
         enabled: true,
@@ -1482,7 +1483,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
     assert.match(replies[replies.length - 1], /Pizzaria Napoli Delivery/);
     assert.match(replies[replies.length - 1], /Aberto agora/i);
     assert.match(replies[replies.length - 1], /Pizza Calabresa G/);
-    assert.match(replies[replies.length - 1], /https:\/\/doisemepro\.vercel\.app\/pizzaria-napoli\/cardapio/);
+    assert.match(replies[replies.length - 1], /https:\/\/doisemepro\.vercel\.app\/b\/pizzaria-napoli\/cardapio/);
 
     // 3) Customer asking "meu pedido" gets ONLY their own live order status ("Pedido em produção")
     await sendAs('5511988887766', 'meu pedido');
@@ -1539,7 +1540,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
         segment: 'aesthetics',
         lastBarberName: 'Dra. Marina',
         lastDate: '2026-10-15',
-        bookingUrl: 'https://doisemepro.vercel.app/clinica-aura',
+        bookingUrl: 'https://doisemepro.vercel.app/b/clinica-aura',
         templateId: tpl.id,
         now: new Date('2026-12-02T14:00:00.000Z')
       });
@@ -1652,6 +1653,7 @@ describe('Communication Hub — Automated Multi-Niche WhatsApp Bot Engine', () =
     assert.equal(sentOutbox[0].number, '5511911110001');
     assert.match(sentOutbox[0].text, /estamos sentindo sua falta/i);
     assert.match(sentOutbox[0].text, /1️⃣ Agendar horário agora/);
+    assert.match(sentOutbox[0].text, /https:\/\/doisemepro\.vercel\.app\/b\/clinica-aura/);
 
     // Attempt at T+10s MUST be blocked by strict 1-minute spacing!
     const tPlus10s = new Date(t0.getTime() + 10_000);

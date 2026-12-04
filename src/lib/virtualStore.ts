@@ -1,3 +1,5 @@
+import { generateOpaqueId } from './opaqueIds.js';
+
 export interface VirtualStoreLayout {
   enabled: boolean;
   showPublicButton: boolean;
@@ -172,7 +174,7 @@ function sanitizeOptionalUrl(value: unknown): string | null {
 }
 
 function generateItemId(prefix: 'cat' | 'prod' | 'ord'): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return generateOpaqueId(prefix, 12);
 }
 
 const VALID_ORDER_STATUSES = new Set<VirtualStoreOrderStatus>([
@@ -729,7 +731,6 @@ export function getPublicStorefrontPayload(
 
   return {
     shop: {
-      id: String(shop.id || ''),
       name: String(shop.name || ''),
       slug: String(shop.slug || ''),
       whatsapp: store.layout.whatsappNumber || String(shop.whatsapp || shop.phone || '')

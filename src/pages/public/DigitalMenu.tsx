@@ -52,7 +52,7 @@ import {
 
 interface PublicMenuResponse {
   shop: {
-    id: string;
+    id?: string;
     name: string;
     slug: string;
     whatsapp: string;

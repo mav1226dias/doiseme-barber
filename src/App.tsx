@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { Toaster } from 'sonner';
 import PublicLayout from './layouts/PublicLayout';
@@ -106,6 +106,17 @@ function AdminIndexRoute() {
   return <Dashboard />;
 }
 
+const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api']);
+
+function LegacyShopSubpathRedirect({ subpath }: { subpath: 'loja' | 'cardapio' }) {
+  const { slug } = useParams<{ slug: string }>();
+  const cleanSlug = String(slug || '').trim().toLowerCase();
+  if (!cleanSlug || RESERVED_ROOT_PREFIXES.has(cleanSlug)) {
+    return <Navigate to="/" replace />;
+  }
+  return <Navigate to={`/b/${encodeURIComponent(cleanSlug)}/${subpath}`} replace />;
+}
+
 export default function App() {
   return (
     <ThemeProvider attribute="class" defaultTheme="light">
@@ -177,6 +188,8 @@ export default function App() {
               <Route path="*" element={<AdminCatchAllRedirect />} />
             </Route>
 
+            <Route path="/:slug/loja" element={<LegacyShopSubpathRedirect subpath="loja" />} />
+            <Route path="/:slug/cardapio" element={<LegacyShopSubpathRedirect subpath="cardapio" />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </BrowserRouter>

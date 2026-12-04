@@ -557,12 +557,13 @@ export async function loadBotOrganizationContext(
 
     const publicBase = resolvePublicWebhookBaseUrl();
     const cleanBase = publicBase ? publicBase.replace(/\/+$/, '') : '';
-    const bookingUrl = slug && cleanBase ? `${cleanBase}/${slug}` : null;
+    const encodedSlug = slug ? encodeURIComponent(slug) : null;
+    const bookingUrl = encodedSlug && cleanBase ? `${cleanBase}/b/${encodedSlug}` : null;
     const storeEnabled = Boolean(rawConfig?._virtualStore?.layout?.enabled);
     const menuData = getDigitalMenuFromConfig(rawConfig, shop as any);
     const menuEnabled = Boolean(menuData.layout.enabled);
-    const storeUrl = slug && cleanBase && storeEnabled ? `${cleanBase}/${slug}/loja` : null;
-    const digitalMenuUrl = slug && cleanBase && menuEnabled ? `${cleanBase}/${slug}/cardapio` : null;
+    const storeUrl = encodedSlug && cleanBase && storeEnabled ? `${cleanBase}/b/${encodedSlug}/loja` : null;
+    const digitalMenuUrl = encodedSlug && cleanBase && menuEnabled ? `${cleanBase}/b/${encodedSlug}/cardapio` : null;
     const digitalMenu = menuEnabled
       ? {
           enabled: true,

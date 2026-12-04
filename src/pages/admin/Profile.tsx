@@ -4,7 +4,6 @@ import {
   Upload, Scissors, Image as ImageIcon, Check, Copy, ExternalLink, Smartphone,
   Sparkles, Layers, Palette, QrCode, Printer
 } from 'lucide-react';
-import { supabase } from '../../db/supabase';
 import { toast } from 'sonner';
 import { motion } from 'motion/react';
 import {
@@ -162,7 +161,7 @@ export default function Profile() {
     try {
       const fileExt = file.name.split('.').pop();
       const fileName = `${type}-${Date.now()}.${fileExt}`;
-      const filePath = `${shop.id}/${fileName}`;
+      const filePath = fileName;
 
       const reader = new FileReader();
       const base64Promise = new Promise<string>((resolve) => {
@@ -253,8 +252,6 @@ export default function Profile() {
         showInstagram: shop?.show_instagram ?? true,
         showAddress: shop?.show_address ?? true
       };
-
-      console.log('[DEBUG] Saving Payload:', payload);
 
       const res = await fetch('/api/admin/shop', {
         method: 'PATCH',

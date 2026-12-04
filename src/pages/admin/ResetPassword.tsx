@@ -4,7 +4,7 @@ import { Scissors, Eye, EyeOff, CheckCircle2, AlertCircle, Loader2, ArrowLeft } 
 
 export default function ResetPassword() {
   const [searchParams] = useSearchParams();
-  const token = searchParams.get('token') || '';
+  const [token] = useState(() => searchParams.get('token') || '');
 
   const [checking, setChecking] = useState(true);
   const [tokenValid, setTokenValid] = useState(false);
@@ -20,6 +20,10 @@ export default function ResetPassword() {
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.search.includes('token=')) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
     if (!token) {
       setChecking(false);
       setTokenValid(false);

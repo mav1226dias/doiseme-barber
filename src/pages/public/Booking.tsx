@@ -70,7 +70,8 @@ export default function Booking() {
     }
     
     const cacheBuster = new Date().getTime();
-    fetch(`/api/public/shop/${slug}?t=${cacheBuster}`)
+    const encodedSlug = encodeURIComponent(slug);
+    fetch(`/api/public/shop/${encodedSlug}/booking-data?t=${cacheBuster}`)
       .then(async res => {
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -83,24 +84,15 @@ export default function Booking() {
         return data;
       })
       .then(data => {
-        setShop(data);
+        setShop(data.shop || data);
         setApiError(null);
         setErrorDetails(null);
-        
-        // Fetch professionals & services for this specific shop
-        fetch(`/api/barbershops/${data.id}/barbers`)
-          .then(res => res.json())
-          .then(bData => {
-            if (Array.isArray(bData)) setBarbers(bData.filter(b => b.active !== false));
-          })
-          .catch(err => console.error('[BOOKING_ERROR] Barbers fetch fail:', err));
-
-        fetch(`/api/barbershops/${data.id}/services`)
-          .then(res => res.json())
-          .then(sData => {
-            if (Array.isArray(sData)) setServices(sData);
-          })
-          .catch(err => console.error('[BOOKING_ERROR] Services fetch fail:', err));
+        if (Array.isArray(data.barbers)) {
+          setBarbers(data.barbers.filter((b: BarberItem) => b.active !== false));
+        }
+        if (Array.isArray(data.services)) {
+          setServices(data.services);
+        }
       })
       .catch(err => {
         console.error('[BOOKING_CATCH]', err);
@@ -110,7 +102,7 @@ export default function Booking() {
 
   // Query availability when date, barber, or service changes
   useEffect(() => {
-    if (formData.date && formData.barber_id && shop) {
+    if (formData.date && formData.barber_id && shop && slug) {
       const selectedSvc = availableServices.find(s => s.id.toString() === formData.service_id);
       const durationParam = selectedSvc?.durationMinutes || 30;
       const params = new URLSearchParams({
@@ -121,7 +113,7 @@ export default function Booking() {
       if (formData.service_id) params.set('serviceId', formData.service_id);
 
       setLoadingSlots(true);
-      fetch(`/api/barbershops/${shop.id}/availability?${params.toString()}&t=${Date.now()}`)
+      fetch(`/api/public/shop/${encodeURIComponent(slug)}/availability?${params.toString()}&t=${Date.now()}`)
         .then(async res => {
           const text = await res.text();
           const parsed = text ? JSON.parse(text) : [];
@@ -138,7 +130,7 @@ export default function Booking() {
     } else {
       setAvailableSlots([]);
     }
-  }, [formData.date, formData.barber_id, formData.service_id, shop]);
+  }, [formData.date, formData.barber_id, formData.service_id, shop, slug]);
 
   const formatDuration = (mins?: number) => {
     const m = Number(mins || 30);
@@ -266,11 +258,10 @@ function isLightColor(hexColor?: string): boolean {
     setSubmitError(null);
     const selectedSvc = availableServices.find(s => s.id.toString() === formData.service_id);
     try {
-      const res = await fetch('/api/appointments', {
+      const res = await fetch(`/api/public/shop/${encodeURIComponent(String(slug || shop?.slug || ''))}/appointments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          barbershopId: shop.id,
           barberId: formData.barber_id,
           serviceId: formData.service_id,
           durationMinutes: selectedSvc?.durationMinutes || 30,

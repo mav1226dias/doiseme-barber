@@ -67,11 +67,16 @@ export default function Packages() {
     if (!searchQuery) return;
     const token = localStorage.getItem('token');
     try {
-      const res = await fetch(`/api/admin/packages/search?whatsapp=${searchQuery}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
+      const res = await fetch('/api/admin/packages/search', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ whatsapp: searchQuery })
       });
       const data = await res.json();
-      setSearchResults(data);
+      setSearchResults(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error(e);
     }

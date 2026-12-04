@@ -109,6 +109,14 @@ export const CreatePublicAppointmentSchema = z.object({
   durationMinutes: z.coerce.number().int().min(5).max(720).optional()
 });
 
+export const CreatePublicSlugAppointmentSchema = CreatePublicAppointmentSchema.omit({
+  barbershopId: true
+});
+
+export const PackageSearchSchema = z.object({
+  whatsapp: z.string().trim().min(4, 'Informe um telefone ou WhatsApp válido.').max(30)
+});
+
 export const CreateServiceSchema = z.object({
   name: z.string().trim().min(1, 'Nome do serviço é obrigatório.').max(120),
   durationMinutes: z.coerce.number().int().min(5, 'Duração mínima de 5 minutos.').max(720, 'Duração máxima de 720 minutos.'),

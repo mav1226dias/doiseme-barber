@@ -1012,9 +1012,7 @@ export const communicationApi = {
   },
 
   async removeSuppression(phone: string): Promise<boolean> {
-    const { data } = await api.delete<unknown>(
-      `/comm/suppressions/${encodeURIComponent(phone)}`
-    );
+    const { data } = await api.post<unknown>('/comm/suppressions/remove', { phone });
     const obj = assertPlainObjectResponse(data, 'remover supressão');
     if (typeof obj.removed !== 'boolean') {
       throw createInvalidResponseError('Resposta inválida ao remover supressão.');

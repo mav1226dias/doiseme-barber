@@ -25,7 +25,7 @@ import {
 
 interface PublicStoreResponse {
   shop: {
-    id: string;
+    id?: string;
     name: string;
     slug: string;
     whatsapp: string;

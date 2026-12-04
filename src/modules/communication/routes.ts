@@ -59,6 +59,10 @@ const optOutSchema = z.object({
   source: z.string().trim().max(80).optional()
 });
 
+const removeSuppressionSchema = z.object({
+  phone: z.string().trim().min(8).max(32)
+});
+
 const openConversationSchema = z.object({
   channel_id: z.string().trim().min(1).max(120),
   contact_id: z.string().trim().min(1).max(120),
@@ -736,6 +740,22 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   });
 
+  router.post('/comm/suppressions/remove', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const parsed = removeSuppressionSchema.parse(req.body || {});
+      const removed = await communicationService.removeSuppression(
+        actor,
+        parsed.phone,
+        getClientIp(req)
+      );
+      res.json({ removed });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  // Legacy path preserved for backwards compatibility; prefer POST /comm/suppressions/remove
   router.delete('/comm/suppressions/:phone', async (req, res) => {
     try {
       const actor = getActorOrThrow(req, deps);

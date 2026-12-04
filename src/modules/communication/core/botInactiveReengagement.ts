@@ -422,7 +422,7 @@ export async function enqueueInactiveClientsReengagement(params: {
   const publicBase = resolvePublicWebhookBaseUrl();
   const cleanSlug = params.shopSlug ? String(params.shopSlug).trim().toLowerCase() : null;
   const bookingUrl =
-    publicBase && cleanSlug ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(cleanSlug)}` : null;
+    publicBase && cleanSlug ? `${publicBase.replace(/\/+$/, '')}/b/${encodeURIComponent(cleanSlug)}` : null;
 
   const activeTemplateIds =
     cfg.selectedTemplateIds.length > 0

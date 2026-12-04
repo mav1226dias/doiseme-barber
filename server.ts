@@ -88,6 +88,11 @@ import {
   buildInactiveClientBookingMessage,
   normalizeInactiveWhatsAppConfig
 } from './src/modules/communication/core/communicationService.js';
+import {
+  EVOLUTION_KEEPALIVE_DEFAULT_COOLDOWN_MS,
+  EVOLUTION_KEEPALIVE_INTERVAL_MS,
+  createEvolutionKeepaliveRunner
+} from './src/services/evolutionKeepaliveService.js';
 import { resolvePublicWebhookBaseUrl } from './src/modules/communication/adapters/evolutionAdapter.js';
 import {
   AffiliateCodeSchema,
@@ -102,8 +107,10 @@ import {
   CreateExpenseSchema,
   CreatePackageSchema,
   CreatePublicAppointmentSchema,
+  CreatePublicSlugAppointmentSchema,
   CreateServiceSchema,
   LoginSchema,
+  PackageSearchSchema,
   RegisterSchema,
   UpdateAffiliateSchema,
   UpdateServiceSchema,
@@ -112,6 +119,7 @@ import {
   sanitizeSafeUrl,
   validatePasswordStrength
 } from './src/lib/validation.js';
+import { maskEmailForLog } from './src/lib/opaqueIds.js';
 import {
   DEFAULT_WHATSAPP_TEMPLATES,
   buildInstanceName,
@@ -684,6 +692,22 @@ async function startServer() {
         details: 'Limite de requisições do webhook Mercado Pago excedido'
       });
       res.status(429).json({ error: 'Limite de eventos do webhook excedido.' });
+    }
+  });
+
+  const keepaliveCronLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    validate: false,
+    handler: (req, res) => {
+      recordSecurityEvent(req, {
+        eventType: 'RATE_LIMIT_KEEPALIVE_CRON',
+        severity: 'medium',
+        details: 'Limite de requisições na rota de keepalive excedido'
+      });
+      res.status(429).json({ error: 'Muitas requisições na rotina de keepalive.' });
     }
   });
 
@@ -1618,7 +1642,53 @@ async function startServer() {
     }
   });
 
-  // Get barbershop info by slug (Public)
+  const buildPublicShopProfileDto = (shop: any, rawConfig: Record<string, any>) => {
+    let primaryColor = shop.primary_color || '#D4AF37';
+    let backgroundColor = shop.background_color || shop.secondary_color || '#0a0a0a';
+    let textColor = shop.text_color || '#ffffff';
+
+    if (shop.booking_layout && typeof shop.booking_layout === 'string' && shop.booking_layout.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(shop.booking_layout);
+        if (parsed.primaryColor) primaryColor = parsed.primaryColor;
+        if (parsed.backgroundColor) backgroundColor = parsed.backgroundColor;
+        if (parsed.textColor) textColor = parsed.textColor;
+      } catch {}
+    }
+
+    const virtualStoreSummary = getPublicStoreSummary(rawConfig, shop);
+    const digitalMenuSummary = getPublicDigitalMenuSummary(rawConfig, shop);
+
+    return {
+      name: shop.name,
+      slug: shop.slug,
+      segment: shop.segment || shop.business_type || 'barbershop',
+      business_type: shop.business_type || shop.segment || 'barbershop',
+      address: shop.address || null,
+      phone: shop.phone || null,
+      whatsapp: shop.whatsapp || shop.phone || null,
+      instagram: shop.instagram ? String(shop.instagram).replace('@', '') : null,
+      maps_url: shop.maps_url || null,
+      logo_url: shop.logo_url || null,
+      banner_url: shop.banner_url || null,
+      booking_layout: shop.booking_layout || null,
+      show_whatsapp: shop.show_whatsapp ?? true,
+      show_instagram: shop.show_instagram ?? true,
+      show_address: shop.show_address ?? true,
+      primary_color: primaryColor,
+      primaryColor,
+      secondary_color: backgroundColor,
+      secondaryColor: backgroundColor,
+      background_color: backgroundColor,
+      backgroundColor,
+      text_color: textColor,
+      textColor,
+      virtual_store: virtualStoreSummary,
+      digital_menu: digitalMenuSummary
+    };
+  };
+
+  // Get barbershop info by slug (Public - sanitized DTO without internal DB identifiers)
   api.get('/public/shop/:identifier', async (req, res) => {
     try {
       const identifier = req.params.identifier.trim().toLowerCase();
@@ -1643,42 +1713,87 @@ async function startServer() {
         });
       }
 
-      // Extract customizable colors with robust fallbacks
-      let primaryColor = shop.primary_color || '#D4AF37';
-      let backgroundColor = (shop as any).background_color || shop.secondary_color || '#0a0a0a';
-      let textColor = (shop as any).text_color || '#ffffff';
-
-      if (shop.booking_layout && typeof shop.booking_layout === 'string' && shop.booking_layout.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(shop.booking_layout);
-          if (parsed.primaryColor) primaryColor = parsed.primaryColor;
-          if (parsed.backgroundColor) backgroundColor = parsed.backgroundColor;
-          if (parsed.textColor) textColor = parsed.textColor;
-        } catch (e) {}
-      }
-
       const rawConfig = await getRawShopConfig(shop.id);
-      const virtualStoreSummary = getPublicStoreSummary(rawConfig, shop);
-      const digitalMenuSummary = getPublicDigitalMenuSummary(rawConfig, shop);
-
-      return res.json({
-        ...shop,
-        primary_color: primaryColor,
-        primaryColor,
-        secondary_color: backgroundColor,
-        secondaryColor: backgroundColor,
-        background_color: backgroundColor,
-        backgroundColor,
-        text_color: textColor,
-        textColor,
-        whatsapp: shop.whatsapp || shop.phone,
-        instagram: shop.instagram ? shop.instagram.replace('@', '') : null,
-        virtual_store: virtualStoreSummary,
-        digital_menu: digitalMenuSummary
-      });
+      return res.json(buildPublicShopProfileDto(shop, rawConfig));
     } catch (e: any) {
       console.error('[PUBLIC_SHOP_CRASH]', e);
-      res.status(500).json(safeErrorResponse(e, 'Erro interno ao buscar barbearia'));
+      res.status(500).json(safeErrorResponse(e, 'Erro interno ao buscar estabelecimento'));
+    }
+  });
+
+  // Public Booking BFF by slug (returns sanitized shop profile + active professionals + active services without internal userId/barbershopId)
+  api.get('/public/shop/:identifier/booking-data', async (req, res) => {
+    try {
+      const identifier = String(req.params.identifier || '').trim().toLowerCase();
+      if (!identifier) {
+        return res.status(400).json({ error: 'Link do estabelecimento não fornecido.' });
+      }
+
+      const { data: shop, error } = await supabase
+        .from('barbershops')
+        .select('*')
+        .eq('slug', identifier)
+        .single();
+
+      if (error || !shop) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado' });
+      }
+
+      if (shop.is_blocked) {
+        return res.status(403).json({
+          error: 'Estabelecimento temporariamente indisponível',
+          details: 'Este espaço está com agendamentos pausados no momento.'
+        });
+      }
+
+      const [rawConfig, barbersRes, servicesRes] = await Promise.all([
+        getRawShopConfig(shop.id),
+        supabase
+          .from('barbers')
+          .select('*')
+          .eq('barbershop_id', shop.id)
+          .eq('active', true),
+        supabase
+          .from('services')
+          .select('*')
+          .eq('barbershop_id', shop.id)
+          .eq('active', true)
+      ]);
+
+      if (barbersRes.error) throw barbersRes.error;
+      if (servicesRes.error) throw servicesRes.error;
+
+      const shopBarbers = barbersRes.data || [];
+      const shopServices = servicesRes.data || [];
+      const entityIds = [
+        ...shopBarbers.map((b: any) => String(b.id)),
+        ...shopServices.map((s: any) => String(s.id))
+      ];
+      const photosMap = entityIds.length > 0 ? await cloudNicheDb.getEntityPhotosMap(entityIds) : {};
+
+      return res.json({
+        shop: buildPublicShopProfileDto(shop, rawConfig),
+        barbers: shopBarbers.map((b: any) => ({
+          id: b.id,
+          name: b.name,
+          active: b.active,
+          photoUrl: photosMap[b.id] || b.photo_url || b.avatar_url || null,
+          photo_url: photosMap[b.id] || b.photo_url || b.avatar_url || null,
+          serviceIds: Array.isArray(b.service_ids) ? b.service_ids : []
+        })),
+        services: shopServices.map((s: any) => ({
+          id: s.id,
+          name: s.name,
+          durationMinutes: s.duration_minutes,
+          price: s.price,
+          active: s.active,
+          imageUrl: photosMap[s.id] || s.image_url || s.photo_url || null,
+          image_url: photosMap[s.id] || s.image_url || s.photo_url || null
+        }))
+      });
+    } catch (e: any) {
+      console.error('[PUBLIC_BOOKING_DATA_ERR]', e);
+      return res.status(500).json(safeErrorResponse(e, 'Erro ao carregar página de agendamento'));
     }
   });
 
@@ -1976,19 +2091,23 @@ async function startServer() {
     }
   });
 
-  // Keep this for compatibility if anything else uses it, but point to the same logic or similar
+  // Legacy slug lookup preserved with sanitized fields and block check
   api.get('/barbershops/:slug', async (req, res) => {
     try {
       const { data: shop, error } = await supabase
         .from('barbershops')
-        .select('id, name, slug, address, phone, instagram, maps_url, logo_url, banner_url, primary_color, secondary_color, booking_layout')
+        .select('name, slug, address, phone, instagram, maps_url, logo_url, banner_url, primary_color, secondary_color, booking_layout, is_blocked')
         .eq('slug', req.params.slug.toLowerCase())
         .maybeSingle();
-        
-      if (error || !shop) return res.status(404).json({ error: 'Barbearia não encontrada' });
-      res.json(shop);
+
+      if (error || !shop) return res.status(404).json({ error: 'Estabelecimento não encontrado' });
+      if (shop.is_blocked) {
+        return res.status(403).json({ error: 'Estabelecimento temporariamente indisponível' });
+      }
+      const { is_blocked: _blocked, ...publicFields } = shop as any;
+      res.json(publicFields);
     } catch (error) {
-      res.status(500).json({ error: 'Erro ao buscar barbearia' });
+      res.status(500).json({ error: 'Erro ao buscar estabelecimento' });
     }
   });
 
@@ -2036,12 +2155,22 @@ async function startServer() {
       return res.status(400).json({ error: 'Extensão de arquivo não permitida. Use .png, .jpg, .webp ou .gif.' });
     }
 
-    const tenantPrefix = `shops/${req.user.barbershopId}/`;
-    if (sanitizedPath.startsWith('shops/') && !sanitizedPath.startsWith(tenantPrefix)) {
+    const legacyTenantPrefix = `shops/${req.user.barbershopId}/`;
+    const opaqueTenantFolder = nodeCrypto
+      .createHmac('sha256', JWT_SECRET)
+      .update(`storage:${String(req.user.barbershopId)}`)
+      .digest('base64url')
+      .slice(0, 22);
+    const opaqueTenantPrefix = `media/${opaqueTenantFolder}/`;
+
+    if (
+      (sanitizedPath.startsWith('shops/') && !sanitizedPath.startsWith(legacyTenantPrefix)) ||
+      (sanitizedPath.startsWith('media/') && !sanitizedPath.startsWith(opaqueTenantPrefix))
+    ) {
       recordSecurityEvent(req, {
         eventType: 'CROSS_TENANT_UPLOAD',
         severity: 'critical',
-        details: `Tentativa de upload fora do tenant: ${sanitizedPath}`
+        details: `Tentativa de upload fora do tenant autenticado`
       });
       return res.status(403).json({ error: 'Acesso negado para caminho de armazenamento de outro estabelecimento.' });
     }
@@ -2066,11 +2195,22 @@ async function startServer() {
       return res.status(415).json({ error: 'Arquivo inválido ou corrompido. Envie uma imagem real (PNG, JPG, WEBP ou GIF).' });
     }
 
-    // Generate collision-free safe path preserving validated extension matching actual magic bytes
-    const rawDir = path.posix.dirname(sanitizedPath.startsWith(tenantPrefix) ? sanitizedPath : `${tenantPrefix}${sanitizedPath}`);
-    const safeDir = rawDir.replace(/[^a-zA-Z0-9/_-]/g, '_');
+    // Store new uploads under an opaque HMAC-derived tenant folder (never exposing raw barbershopId in public CDN URLs)
+    let relativeSubPath = sanitizedPath;
+    if (relativeSubPath.startsWith(legacyTenantPrefix)) {
+      relativeSubPath = relativeSubPath.slice(legacyTenantPrefix.length);
+    } else if (relativeSubPath.startsWith(opaqueTenantPrefix)) {
+      relativeSubPath = relativeSubPath.slice(opaqueTenantPrefix.length);
+    } else if (relativeSubPath.startsWith(`${req.user.barbershopId}/`)) {
+      relativeSubPath = relativeSubPath.slice(`${req.user.barbershopId}/`.length);
+    }
+    const rawRelDir = path.posix.dirname(relativeSubPath);
+    const safeRelDir = rawRelDir && rawRelDir !== '.'
+      ? rawRelDir.replace(/[^a-zA-Z0-9/_-]/g, '_').replace(/^\/+|\/+$/g, '')
+      : '';
+    const safeDir = safeRelDir ? `${opaqueTenantPrefix}${safeRelDir}` : `media/${opaqueTenantFolder}`;
     const safeBase = path.basename(sanitizedPath, ext).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'image';
-    const finalFileName = `${safeBase}-${Date.now()}-${nodeCrypto.randomBytes(4).toString('hex')}${detected.ext}`;
+    const finalFileName = `${safeBase}-${Date.now()}-${nodeCrypto.randomBytes(8).toString('hex')}${detected.ext}`;
     const scopedFilePath = `${safeDir}/${finalFileName}`;
 
     try {
@@ -2300,7 +2440,7 @@ async function startServer() {
     } catch (e) { res.status(500).json({ error: 'Erro ao buscar dados do estabelecimento' }); }
   });
 
-  // Get active barbers for a shop
+  // Get active barbers for a shop (legacy route - omits internal userId and barbershopId)
   api.get('/barbershops/:id/barbers', async (req, res) => {
     try {
       const { data: shopBarbers, error } = await supabase
@@ -2308,17 +2448,14 @@ async function startServer() {
         .select('*')
         .eq('barbershop_id', req.params.id)
         .eq('active', true);
-        
+
       if (error) throw error;
-      
-      const barberIds = (shopBarbers || []).map(b => b.id.toString());
+
+      const barberIds = (shopBarbers || []).map((b: any) => b.id.toString());
       const photosMap = await cloudNicheDb.getEntityPhotosMap(barberIds);
 
-      // Map to camelCase for the frontend including assigned serviceIds and photoUrl
-      res.json((shopBarbers || []).map(b => ({
+      res.json((shopBarbers || []).map((b: any) => ({
         id: b.id,
-        barbershopId: b.barbershop_id,
-        userId: b.user_id,
         name: b.name,
         active: b.active,
         photoUrl: photosMap[b.id] || b.photo_url || b.avatar_url || null,
@@ -2330,7 +2467,7 @@ async function startServer() {
     }
   });
 
-  // Get active services for a shop
+  // Get active services for a shop (legacy route - omits internal barbershopId)
   api.get('/barbershops/:id/services', async (req, res) => {
     try {
       const { data: shopServices, error } = await supabase
@@ -2338,15 +2475,14 @@ async function startServer() {
         .select('*')
         .eq('barbershop_id', req.params.id)
         .eq('active', true);
-        
+
       if (error) throw error;
-      
+
       const serviceIds = (shopServices || []).map(s => s.id.toString());
       const photosMap = await cloudNicheDb.getEntityPhotosMap(serviceIds);
 
-      res.json((shopServices || []).map(s => ({
+      res.json((shopServices || []).map((s: any) => ({
         id: s.id,
-        barbershopId: s.barbershop_id,
         name: s.name,
         durationMinutes: s.duration_minutes,
         price: s.price,
@@ -2507,7 +2643,125 @@ async function startServer() {
     }).filter((x): x is [number, number] => Boolean(x));
   };
 
-  // Get available slots
+  const computeAvailableSlotsForShop = async (
+    shopId: string,
+    params: { date: string; barberId: string; serviceId: string; durationQuery: number }
+  ): Promise<{ status: number; body: any }> => {
+    const { date, barberId, serviceId, durationQuery } = params;
+    const spNow = getSaoPauloNow();
+    if (date < spNow.dateStr) return { status: 200, body: [] };
+
+    const targetDate = new Date(`${date}T12:00:00Z`);
+    if (Number.isNaN(targetDate.getTime())) {
+      return { status: 400, body: { error: 'Data inválida' } };
+    }
+    const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+    const dayName = days[targetDate.getUTCDay()];
+
+    const config = await getShopSettings(shopId);
+    const dayConfig = (config as any)[dayName];
+
+    if (!dayConfig || dayConfig.isClosed) return { status: 200, body: [] };
+
+    // Resolver duração do serviço selecionado (scoped to shopId)
+    let serviceDuration = durationQuery > 0 ? Math.min(720, Math.max(15, durationQuery)) : 30;
+    if (serviceId && !serviceId.startsWith('sug-')) {
+      const { data: svc } = await supabase
+        .from('services')
+        .select('duration_minutes')
+        .eq('id', serviceId)
+        .eq('barbershop_id', shopId)
+        .maybeSingle();
+      if (svc?.duration_minutes) {
+        serviceDuration = Math.min(720, Math.max(15, Number(svc.duration_minutes)));
+      }
+    }
+
+    let existing: any[] = [];
+    if (barberId !== 'prof-default-1') {
+      const { data: apptRows, error } = await supabase
+        .from('appointments')
+        .select('start_time, end_time, status')
+        .eq('barbershop_id', shopId)
+        .eq('barber_id', barberId)
+        .eq('date', date)
+        .in('status', ['scheduled', 'blocked']);
+
+      if (error) {
+        if (error.code !== '22P02') throw error;
+      } else {
+        existing = apptRows || [];
+      }
+    }
+
+    const occupiedIntervals = buildOccupiedIntervals(existing);
+
+    const openMinutes = timeToMinutes(dayConfig.open, 9 * 60);
+    const closeMinutes = timeToMinutes(dayConfig.close, 18 * 60);
+
+    const hasLunch = Boolean(dayConfig.hasLunchBreak);
+    const lunchStart = hasLunch ? timeToMinutes(dayConfig.lunchOpen, 12 * 60) : -1;
+    const lunchEnd = hasLunch ? timeToMinutes(dayConfig.lunchClose, 13 * 60) : -1;
+
+    const slots: string[] = [];
+    const isToday = date === spNow.dateStr;
+
+    for (let slotStart = openMinutes; slotStart + serviceDuration <= closeMinutes; slotStart += 30) {
+      const slotEnd = slotStart + serviceDuration;
+
+      if (isToday && slotStart <= spNow.totalMinutes) {
+        continue;
+      }
+
+      if (hasLunch && lunchEnd > lunchStart && slotStart < lunchEnd && slotEnd > lunchStart) {
+        continue;
+      }
+
+      const hasConflict = occupiedIntervals.some(([apptStart, apptEnd]) => slotStart < apptEnd && slotEnd > apptStart);
+      if (hasConflict) {
+        continue;
+      }
+
+      slots.push(minutesToTime(slotStart));
+    }
+
+    return { status: 200, body: slots };
+  };
+
+  // Public availability by shop slug (no internal shopId exposed in URL)
+  api.get('/public/shop/:identifier/availability', async (req, res) => {
+    const identifier = String(req.params.identifier || '').trim().toLowerCase();
+    const date = String(req.query.date || '').trim();
+    const barberId = String(req.query.barberId || '').trim();
+    const serviceId = String(req.query.serviceId || '').trim();
+    const durationQuery = Number(req.query.durationMinutes || 0);
+
+    if (!identifier || !date || !barberId) {
+      return res.status(400).json({ error: 'Data e profissional são obrigatórios' });
+    }
+
+    try {
+      const { data: shop, error: shopErr } = await supabase
+        .from('barbershops')
+        .select('id, is_blocked')
+        .eq('slug', identifier)
+        .maybeSingle();
+
+      if (shopErr) throw shopErr;
+      if (!shop) return res.status(404).json({ error: 'Estabelecimento não encontrado' });
+      if (shop.is_blocked) {
+        return res.status(403).json({ error: 'Estabelecimento temporariamente indisponível' });
+      }
+
+      const result = await computeAvailableSlotsForShop(shop.id, { date, barberId, serviceId, durationQuery });
+      return res.status(result.status).json(result.body);
+    } catch (error) {
+      console.error('[PUBLIC_AVAILABILITY_ERR]', error);
+      return res.status(500).json({ error: 'Erro ao buscar disponibilidade' });
+    }
+  });
+
+  // Get available slots (legacy ID-based route preserved for compatibility)
   api.get('/barbershops/:id/availability', async (req, res) => {
     const date = String(req.query.date || '').trim();
     const barberId = String(req.query.barberId || '').trim();
@@ -2517,101 +2771,39 @@ async function startServer() {
     if (!date || !barberId) return res.status(400).json({ error: 'Data e profissional são obrigatórios' });
 
     try {
-      const spNow = getSaoPauloNow();
-      if (date < spNow.dateStr) return res.json([]);
-
-      const targetDate = new Date(`${date}T12:00:00Z`);
-      if (Number.isNaN(targetDate.getTime())) {
-        return res.status(400).json({ error: 'Data inválida' });
-      }
-      const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
-      const dayName = days[targetDate.getUTCDay()];
-
-      const config = await getShopSettings(req.params.id);
-      const dayConfig = (config as any)[dayName];
-
-      if (!dayConfig || dayConfig.isClosed) return res.json([]);
-
-      // Resolver duração do serviço selecionado (suporta sessões longas de horas/diárias)
-      let serviceDuration = durationQuery > 0 ? Math.min(720, Math.max(15, durationQuery)) : 30;
-      if (serviceId && !serviceId.startsWith('sug-')) {
-        const { data: svc } = await supabase
-          .from('services')
-          .select('duration_minutes')
-          .eq('id', serviceId)
-          .maybeSingle();
-        if (svc?.duration_minutes) {
-          serviceDuration = Math.min(720, Math.max(15, Number(svc.duration_minutes)));
-        }
+      const { data: shop, error: shopErr } = await supabase
+        .from('barbershops')
+        .select('id, is_blocked')
+        .eq('id', req.params.id)
+        .maybeSingle();
+      if (shopErr) throw shopErr;
+      if (!shop) return res.status(404).json({ error: 'Estabelecimento não encontrado' });
+      if (shop.is_blocked) {
+        return res.status(403).json({ error: 'Estabelecimento temporariamente indisponível' });
       }
 
-      let existing: any[] = [];
-      if (barberId !== 'prof-default-1') {
-        const { data: apptRows, error } = await supabase
-          .from('appointments')
-          .select('start_time, end_time, status')
-          .eq('barber_id', barberId)
-          .eq('date', date)
-          .in('status', ['scheduled', 'blocked']);
-
-        if (error) {
-          if (error.code !== '22P02') throw error;
-        } else {
-          existing = apptRows || [];
-        }
-      }
-
-      const occupiedIntervals = buildOccupiedIntervals(existing);
-
-      const openMinutes = timeToMinutes(dayConfig.open, 9 * 60);
-      const closeMinutes = timeToMinutes(dayConfig.close, 18 * 60);
-
-      const hasLunch = Boolean(dayConfig.hasLunchBreak);
-      const lunchStart = hasLunch ? timeToMinutes(dayConfig.lunchOpen, 12 * 60) : -1;
-      const lunchEnd = hasLunch ? timeToMinutes(dayConfig.lunchClose, 13 * 60) : -1;
-
-      const slots: string[] = [];
-      const isToday = date === spNow.dateStr;
-
-      for (let slotStart = openMinutes; slotStart + serviceDuration <= closeMinutes; slotStart += 30) {
-        const slotEnd = slotStart + serviceDuration;
-
-        // Bloqueia todos os horários que já passaram na data de hoje (inclusive o minuto atual)
-        if (isToday && slotStart <= spNow.totalMinutes) {
-          continue;
-        }
-
-        // Bloqueia se o atendimento invadir o horário de almoço
-        if (hasLunch && lunchEnd > lunchStart && slotStart < lunchEnd && slotEnd > lunchStart) {
-          continue;
-        }
-
-        // Bloqueia se o intervalo [slotStart, slotEnd) colidir com qualquer agendamento ou bloqueio
-        const hasConflict = occupiedIntervals.some(([apptStart, apptEnd]) => slotStart < apptEnd && slotEnd > apptStart);
-        if (hasConflict) {
-          continue;
-        }
-
-        slots.push(minutesToTime(slotStart));
-      }
-
-      res.json(slots);
+      const result = await computeAvailableSlotsForShop(shop.id, { date, barberId, serviceId, durationQuery });
+      return res.status(result.status).json(result.body);
     } catch (error) {
       console.error('[AVAILABILITY_ERR]', error);
-      res.status(500).json({ error: 'Erro ao buscar disponibilidade' });
+      return res.status(500).json({ error: 'Erro ao buscar disponibilidade' });
     }
   });
 
-  // Create appointment (rate-limited, Zod-validated, parameterized PostgREST phone lookup)
-  api.post('/appointments', bookingLimiter, async (req, res) => {
-    const parsedBody = CreatePublicAppointmentSchema.safeParse(req.body);
-    if (!parsedBody.success) {
-      const firstIssue = parsedBody.error.issues[0]?.message || 'Dados do agendamento inválidos.';
-      return res.status(400).json({ error: firstIssue });
+  const createPublicAppointmentForShop = async (
+    barbershopId: string,
+    payload: {
+      barberId: string;
+      serviceId: string;
+      clientName: string;
+      clientPhone: string;
+      date: string;
+      startTime: string;
+      notes?: string | null;
+      durationMinutes?: number;
     }
-
+  ): Promise<{ status: number; body: any }> => {
     const {
-      barbershopId,
       barberId,
       serviceId,
       clientName,
@@ -2620,8 +2812,216 @@ async function startServer() {
       startTime,
       notes,
       durationMinutes
-    } = parsedBody.data;
+    } = payload;
 
+    const spNow = getSaoPauloNow();
+    const reqStartMinutes = timeToMinutes(String(startTime), -1);
+    if (reqStartMinutes < 0) {
+      return { status: 400, body: { error: 'Horário de início inválido.' } };
+    }
+    if (String(date) < spNow.dateStr || (String(date) === spNow.dateStr && reqStartMinutes <= spNow.totalMinutes)) {
+      return { status: 400, body: { error: 'Este horário já passou. Por favor, escolha um horário futuro.' } };
+    }
+
+    let resolvedBarberName = 'Equipe';
+    if (barberId !== 'prof-default-1') {
+      const { data: validBarber } = await supabase
+        .from('barbers')
+        .select('id, name')
+        .eq('id', barberId)
+        .eq('barbershop_id', barbershopId)
+        .maybeSingle();
+      if (!validBarber) {
+        return { status: 404, body: { error: 'Profissional não encontrado neste estabelecimento.' } };
+      }
+      if (validBarber.name) resolvedBarberName = validBarber.name;
+    }
+
+    const cleanPhone = String(clientPhone).replace(/\D/g, '');
+    const trimmedPhone = String(clientPhone).trim();
+    const lookupPhone = cleanPhone || trimmedPhone;
+    if (!lookupPhone || lookupPhone.length < 8) {
+      return { status: 400, body: { error: 'Telefone inválido.' } };
+    }
+
+    let { data: client } = await supabase
+      .from('clients')
+      .select('id')
+      .eq('barbershop_id', barbershopId)
+      .eq('phone', lookupPhone)
+      .limit(1)
+      .maybeSingle();
+
+    if (!client && trimmedPhone !== lookupPhone) {
+      const fallbackLookup = await supabase
+        .from('clients')
+        .select('id')
+        .eq('barbershop_id', barbershopId)
+        .eq('phone', trimmedPhone)
+        .limit(1)
+        .maybeSingle();
+      client = fallbackLookup.data;
+    }
+
+    const sanitizedClientName = sanitizePlainText(clientName, 120);
+    if (!client) {
+      const { data: newC, error: createError } = await supabase
+        .from('clients')
+        .insert({
+          id: crypto.randomUUID(),
+          name: sanitizedClientName,
+          phone: lookupPhone,
+          barbershop_id: barbershopId
+        })
+        .select('id')
+        .single();
+
+      if (createError) throw createError;
+      client = newC;
+    }
+
+    let duration = Number(durationMinutes) > 0 ? Math.min(720, Math.max(15, Number(durationMinutes))) : 30;
+    let resolvedServiceName = 'Atendimento';
+    let resolvedServiceId: string | null = String(serviceId);
+    if (!resolvedServiceId.startsWith('sug-')) {
+      const { data: service } = await supabase
+        .from('services')
+        .select('name, duration_minutes')
+        .eq('id', resolvedServiceId)
+        .eq('barbershop_id', barbershopId)
+        .maybeSingle();
+      if (!service) {
+        return { status: 404, body: { error: 'Serviço não encontrado neste estabelecimento.' } };
+      }
+      if (service?.name) resolvedServiceName = service.name;
+      if (service?.duration_minutes) {
+        duration = Math.min(720, Math.max(15, Number(service.duration_minutes)));
+      }
+    } else {
+      resolvedServiceId = null;
+    }
+
+    const totalMinutes = reqStartMinutes + duration;
+    const endTime = minutesToTime(totalMinutes);
+
+    if (barberId !== 'prof-default-1') {
+      const { data: dayAppts, error: conflictFetchErr } = await supabase
+        .from('appointments')
+        .select('start_time, end_time, status')
+        .eq('barbershop_id', barbershopId)
+        .eq('barber_id', barberId)
+        .eq('date', date)
+        .in('status', ['scheduled', 'blocked']);
+
+      if (!conflictFetchErr && dayAppts) {
+        const occupied = buildOccupiedIntervals(dayAppts);
+        const hasOverlap = occupied.some(([aStart, aEnd]) => reqStartMinutes < aEnd && totalMinutes > aStart);
+        if (hasOverlap) {
+          return { status: 409, body: { error: 'Este horário acabou de ser ocupado. Por favor, selecione outro horário.' } };
+        }
+      }
+    }
+
+    const trimmedNotes = notes ? sanitizePlainText(notes, 2000, true) : '';
+    const appointmentId = crypto.randomUUID();
+    const baseInsert: Record<string, any> = {
+      id: appointmentId,
+      barbershop_id: barbershopId,
+      barber_id: barberId === 'prof-default-1' ? null : barberId,
+      service_id: resolvedServiceId,
+      client_id: client.id,
+      date,
+      start_time: minutesToTime(reqStartMinutes),
+      end_time: endTime,
+      status: 'scheduled'
+    };
+
+    let insertResult = await supabase
+      .from('appointments')
+      .insert([trimmedNotes ? { ...baseInsert, notes: trimmedNotes } : baseInsert])
+      .select('id, date, start_time, end_time, status');
+
+    if (insertResult.error && trimmedNotes && /notes|column|schema cache/i.test(insertResult.error.message || '')) {
+      insertResult = await supabase
+        .from('appointments')
+        .insert([baseInsert])
+        .select('id, date, start_time, end_time, status');
+    }
+
+    if (insertResult.error) {
+      console.error('🚨 ERRO NO INSERT:', insertResult.error.message);
+      return { status: 400, body: safeErrorResponse(insertResult.error, 'Não foi possível criar o agendamento.') };
+    }
+
+    if (trimmedNotes) {
+      await cloudNicheDb.upsertAppointmentNote(appointmentId, barbershopId, trimmedNotes);
+    }
+
+    await Promise.race([
+      dispatchAppointmentWhatsApp({
+        shopId: barbershopId,
+        appointmentId,
+        eventType: 'confirmation',
+        clientName: sanitizedClientName,
+        clientPhone: lookupPhone,
+        date,
+        startTime: minutesToTime(reqStartMinutes),
+        serviceName: resolvedServiceName,
+        barberName: resolvedBarberName
+      }),
+      new Promise((resolve) => setTimeout(resolve, 3500))
+    ]);
+
+    return {
+      status: 200,
+      body: {
+        success: true,
+        data: insertResult.data
+      }
+    };
+  };
+
+  // Public booking creation by shop slug (browser never needs or transmits internal barbershopId)
+  api.post('/public/shop/:identifier/appointments', bookingLimiter, async (req, res) => {
+    const identifier = String(req.params.identifier || '').trim().toLowerCase();
+    const parsedBody = CreatePublicSlugAppointmentSchema.safeParse(req.body);
+    if (!identifier || !parsedBody.success) {
+      const firstIssue = parsedBody.success ? 'Estabelecimento inválido.' : (parsedBody.error.issues[0]?.message || 'Dados do agendamento inválidos.');
+      return res.status(400).json({ error: firstIssue });
+    }
+
+    try {
+      const { data: targetShopRow, error: targetShopErr } = await supabase
+        .from('barbershops')
+        .select('id, is_blocked')
+        .eq('slug', identifier)
+        .maybeSingle();
+
+      if (targetShopErr) throw targetShopErr;
+      if (!targetShopRow) {
+        return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+      }
+      if (targetShopRow.is_blocked) {
+        return res.status(403).json({ error: 'Este estabelecimento não está aceitando agendamentos no momento.' });
+      }
+
+      const result = await createPublicAppointmentForShop(targetShopRow.id, parsedBody.data);
+      return res.status(result.status).json(result.body);
+    } catch (e: any) {
+      console.error('🔥 CRASH NA ROTA /api/public/shop/:identifier/appointments:', e);
+      return res.status(400).json(safeErrorResponse(e, 'Erro ao salvar agendamento'));
+    }
+  });
+
+  // Create appointment (legacy ID-based route preserved for compatibility)
+  api.post('/appointments', bookingLimiter, async (req, res) => {
+    const parsedBody = CreatePublicAppointmentSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      const firstIssue = parsedBody.error.issues[0]?.message || 'Dados do agendamento inválidos.';
+      return res.status(400).json({ error: firstIssue });
+    }
+
+    const { barbershopId, ...restPayload } = parsedBody.data;
     try {
       const { data: targetShopRow, error: targetShopErr } = await supabase
         .from('barbershops')
@@ -2637,170 +3037,8 @@ async function startServer() {
         return res.status(403).json({ error: 'Este estabelecimento não está aceitando agendamentos no momento.' });
       }
 
-      const spNow = getSaoPauloNow();
-      const reqStartMinutes = timeToMinutes(String(startTime), -1);
-      if (reqStartMinutes < 0) {
-        return res.status(400).json({ error: 'Horário de início inválido.' });
-      }
-      if (String(date) < spNow.dateStr || (String(date) === spNow.dateStr && reqStartMinutes <= spNow.totalMinutes)) {
-        return res.status(400).json({ error: 'Este horário já passou. Por favor, escolha um horário futuro.' });
-      }
-
-      let resolvedBarberName = 'Equipe';
-      if (barberId !== 'prof-default-1') {
-        const { data: validBarber } = await supabase
-          .from('barbers')
-          .select('id, name')
-          .eq('id', barberId)
-          .eq('barbershop_id', barbershopId)
-          .maybeSingle();
-        if (!validBarber) {
-          return res.status(404).json({ error: 'Profissional não encontrado neste estabelecimento.' });
-        }
-        if (validBarber.name) resolvedBarberName = validBarber.name;
-      }
-
-      const cleanPhone = String(clientPhone).replace(/\D/g, '');
-      const trimmedPhone = String(clientPhone).trim();
-      const lookupPhone = cleanPhone || trimmedPhone;
-      if (!lookupPhone || lookupPhone.length < 8) {
-        return res.status(400).json({ error: 'Telefone inválido.' });
-      }
-
-      // Parameterized queries (no PostgREST string interpolation in .or())
-      let { data: client } = await supabase
-        .from('clients')
-        .select('id')
-        .eq('barbershop_id', barbershopId)
-        .eq('phone', lookupPhone)
-        .limit(1)
-        .maybeSingle();
-
-      if (!client && trimmedPhone !== lookupPhone) {
-        const fallbackLookup = await supabase
-          .from('clients')
-          .select('id')
-          .eq('barbershop_id', barbershopId)
-          .eq('phone', trimmedPhone)
-          .limit(1)
-          .maybeSingle();
-        client = fallbackLookup.data;
-      }
-
-      const sanitizedClientName = sanitizePlainText(clientName, 120);
-      if (!client) {
-        const { data: newC, error: createError } = await supabase
-          .from('clients')
-          .insert({
-            id: crypto.randomUUID(),
-            name: sanitizedClientName,
-            phone: lookupPhone,
-            barbershop_id: barbershopId
-          })
-          .select()
-          .single();
-
-        if (createError) throw createError;
-        client = newC;
-      }
-
-      // Buscar duração e nome do serviço (suporta sessões longas)
-      let duration = Number(durationMinutes) > 0 ? Math.min(720, Math.max(15, Number(durationMinutes))) : 30;
-      let resolvedServiceName = 'Atendimento';
-      let resolvedServiceId: string | null = String(serviceId);
-      if (!resolvedServiceId.startsWith('sug-')) {
-        const { data: service } = await supabase
-          .from('services')
-          .select('name, duration_minutes')
-          .eq('id', resolvedServiceId)
-          .eq('barbershop_id', barbershopId)
-          .maybeSingle();
-        if (!service) {
-          return res.status(404).json({ error: 'Serviço não encontrado neste estabelecimento.' });
-        }
-        if (service?.name) resolvedServiceName = service.name;
-        if (service?.duration_minutes) {
-          duration = Math.min(720, Math.max(15, Number(service.duration_minutes)));
-        }
-      } else {
-        resolvedServiceId = null;
-      }
-
-      const totalMinutes = reqStartMinutes + duration;
-      const endTime = minutesToTime(totalMinutes);
-
-      // Validar conflito de intervalo na agenda do profissional
-      if (barberId !== 'prof-default-1') {
-        const { data: dayAppts, error: conflictFetchErr } = await supabase
-          .from('appointments')
-          .select('start_time, end_time, status')
-          .eq('barbershop_id', barbershopId)
-          .eq('barber_id', barberId)
-          .eq('date', date)
-          .in('status', ['scheduled', 'blocked']);
-
-        if (!conflictFetchErr && dayAppts) {
-          const occupied = buildOccupiedIntervals(dayAppts);
-          const hasOverlap = occupied.some(([aStart, aEnd]) => reqStartMinutes < aEnd && totalMinutes > aStart);
-          if (hasOverlap) {
-            return res.status(409).json({ error: 'Este horário acabou de ser ocupado. Por favor, selecione outro horário.' });
-          }
-        }
-      }
-
-      const trimmedNotes = notes ? sanitizePlainText(notes, 2000, true) : '';
-      const appointmentId = crypto.randomUUID();
-      const baseInsert: Record<string, any> = {
-        id: appointmentId,
-        barbershop_id: barbershopId,
-        barber_id: barberId === 'prof-default-1' ? null : barberId,
-        service_id: resolvedServiceId,
-        client_id: client.id,
-        date,
-        start_time: minutesToTime(reqStartMinutes),
-        end_time: endTime,
-        status: 'scheduled'
-      };
-
-      let insertResult = await supabase
-        .from('appointments')
-        .insert([trimmedNotes ? { ...baseInsert, notes: trimmedNotes } : baseInsert])
-        .select();
-
-      // Fallback caso a coluna `notes` ainda não tenha sido adicionada na tabela appointments do Supabase
-      if (insertResult.error && trimmedNotes && /notes|column|schema cache/i.test(insertResult.error.message || '')) {
-        insertResult = await supabase.from('appointments').insert([baseInsert]).select();
-      }
-
-      if (insertResult.error) {
-        console.error('🚨 ERRO NO INSERT:', insertResult.error.message);
-        return res.status(400).json(safeErrorResponse(insertResult.error, 'Não foi possível criar o agendamento.'));
-      }
-
-      if (trimmedNotes) {
-        await cloudNicheDb.upsertAppointmentNote(appointmentId, barbershopId, trimmedNotes);
-      }
-
-      // Disparo automático de confirmação via WhatsApp (não bloqueia agendamento se VPS não configurada)
-      await Promise.race([
-        dispatchAppointmentWhatsApp({
-          shopId: barbershopId,
-          appointmentId,
-          eventType: 'confirmation',
-          clientName: sanitizedClientName,
-          clientPhone: lookupPhone,
-          date,
-          startTime: minutesToTime(reqStartMinutes),
-          serviceName: resolvedServiceName,
-          barberName: resolvedBarberName
-        }),
-        new Promise((resolve) => setTimeout(resolve, 3500))
-      ]);
-
-      return res.json({
-        success: true,
-        data: insertResult.data
-      });
+      const result = await createPublicAppointmentForShop(targetShopRow.id, restPayload);
+      return res.status(result.status).json(result.body);
     } catch (e: any) {
       console.error('🔥 CRASH NA ROTA /api/appointments:', e);
       return res.status(400).json(safeErrorResponse(e, 'Erro ao salvar agendamento'));
@@ -2922,7 +3160,7 @@ async function startServer() {
       );
       setSessionCookie(res, req, freshToken);
 
-      console.log(`[PASSWORD CHANGED] User ${user.email} successfully updated their password`);
+      console.log(`[PASSWORD CHANGED] User ${maskEmailForLog(user.email)} successfully updated their password`);
       return res.json({ success: true, token: freshToken, message: 'Senha alterada com sucesso!' });
     } catch (error: any) {
       console.error('[CHANGE_PASSWORD_CRASH]', error);
@@ -3232,7 +3470,7 @@ async function startServer() {
       );
       setSessionCookie(res, req, token);
 
-      console.log(`[REGISTER SUCCESS] New tenant created: ${cleanBusinessName} (/b/${cleanSlug}) by ${cleanEmail}${attributedReferralCode ? ` [ref:${attributedReferralCode}]` : ''}`);
+      console.log(`[REGISTER SUCCESS] New tenant created (/b/${cleanSlug}) by ${maskEmailForLog(cleanEmail)}${attributedReferralCode ? ` [ref:${attributedReferralCode}]` : ''}`);
 
       return res.status(201).json({
         success: true,
@@ -3361,7 +3599,7 @@ async function startServer() {
       if (updateErr) throw updateErr;
 
       await cloudNicheDb.markPasswordResetTokenUsed(record.id);
-      console.log(`[PASSWORD_RESET_SUCCESS] Senha redefinida para ${record.email}`);
+      console.log(`[PASSWORD_RESET_SUCCESS] Senha redefinida para ${maskEmailForLog(record.email)}`);
 
       return res.json({ success: true, message: 'Senha redefinida com sucesso! Você já pode fazer login.' });
     } catch (error: any) {
@@ -3468,7 +3706,7 @@ async function startServer() {
         }
       }
 
-      console.log(`[LOGIN SUCCESS] User authenticated: ${user.email} (Role: ${user.role}, BarberId: ${resolvedBarberId || 'n/a'}, Expired: ${subscriptionExpired})`);
+      console.log(`[LOGIN SUCCESS] User authenticated: ${maskEmailForLog(user.email)} (Role: ${user.role}, BarberId: ${resolvedBarberId || 'n/a'}, Expired: ${subscriptionExpired})`);
       const tokenPayload: Record<string, any> = {
         id: user.id,
         barbershopId: user.barbershop_id,
@@ -5042,18 +5280,38 @@ async function startServer() {
     }
   });
 
-  api.get('/admin/packages/search', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
-    const { whatsapp } = req.query;
+  const searchPackagesByWhatsapp = async (barbershopId: string, rawWhatsapp: unknown) => {
+    const whatsapp = sanitizePlainText(rawWhatsapp, 30);
+    if (!whatsapp) return [];
+    const { data, error } = await supabase
+      .from('client_packages')
+      .select('*')
+      .eq('barbershop_id', barbershopId)
+      .eq('client_whatsapp', whatsapp)
+      .gt('remaining_quantity', 0);
+    if (error) throw error;
+    return data || [];
+  };
+
+  api.post('/admin/packages/search', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    const parsed = PackageSearchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Telefone inválido.' });
+    }
     try {
-      const { data, error } = await supabase
-        .from('client_packages')
-        .select('*')
-        .eq('barbershop_id', req.user.barbershopId)
-        .eq('client_whatsapp', whatsapp)
-        .gt('remaining_quantity', 0);
-      if (error) throw error;
-      res.json(data || []);
-    } catch (error) {
+      const results = await searchPackagesByWhatsapp(req.user.barbershopId, parsed.data.whatsapp);
+      res.json(results);
+    } catch {
+      res.status(500).json({ error: 'Erro ao pesquisar pacote' });
+    }
+  });
+
+  // Legacy GET route kept for backwards compatibility; prefer POST /admin/packages/search
+  api.get('/admin/packages/search', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const results = await searchPackagesByWhatsapp(req.user.barbershopId, req.query.whatsapp);
+      res.json(results);
+    } catch {
       res.status(500).json({ error: 'Erro ao pesquisar pacote' });
     }
   });
@@ -6131,7 +6389,7 @@ async function startServer() {
       const publicBase = resolvePublicWebhookBaseUrl();
       const bookingUrl =
         publicBase && shopRow?.slug
-          ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(String(shopRow.slug))}`
+          ? `${publicBase.replace(/\/+$/, '')}/b/${encodeURIComponent(String(shopRow.slug).trim().toLowerCase())}`
           : null;
 
       const samplePreview = buildInactiveClientBookingMessage({
@@ -6189,7 +6447,7 @@ async function startServer() {
       const publicBase = resolvePublicWebhookBaseUrl();
       const bookingUrl =
         publicBase && shopRow?.slug
-          ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(String(shopRow.slug))}`
+          ? `${publicBase.replace(/\/+$/, '')}/b/${encodeURIComponent(String(shopRow.slug).trim().toLowerCase())}`
           : null;
 
       const samplePreview = buildInactiveClientBookingMessage({
@@ -10345,6 +10603,19 @@ async function startServer() {
     }
   });
 
+  const evolutionKeepaliveRunner = createEvolutionKeepaliveRunner({
+    resolveDbUrl: () => cloudNicheDb.getPlatformSetting('evolution_api_url')
+  });
+
+  api.get('/admin/master/evolution-keepalive-status', authenticateToken, requireMaster, async (_req, res) => {
+    try {
+      const status = await evolutionKeepaliveRunner.getStatus();
+      res.json(status);
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao consultar status do keep-alive'));
+    }
+  });
+
   api.post('/admin/master/evolution-test', authenticateToken, requireMaster, async (_req, res) => {
     try {
       const config = await resolveEvolutionConfig();
@@ -10639,19 +10910,28 @@ async function startServer() {
       const configuredSecret = await resolveCronSecret();
       const authHeader = String(req.headers['authorization'] || '');
       const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const providedSecret = String(
-        req.query?.secret || req.headers['x-cron-secret'] || bearerToken || ''
-      ).trim();
+      const headerSecret = String(req.headers['x-cron-secret'] || bearerToken || '').trim();
+      const querySecret = String(req.query?.secret || '').trim();
+      const providedSecret = headerSecret || querySecret;
+
+      if (querySecret && !headerSecret) {
+        console.warn('[CRON_SECURITY_NOTICE] Segredo recebido via query string (?secret=) em /api/cron/whatsapp-reminders; migre para header x-cron-secret ou Authorization: Bearer.');
+      }
 
       let authorized = false;
-      if (configuredSecret && providedSecret === configuredSecret) {
-        authorized = true;
+      if (configuredSecret && providedSecret) {
+        const a = Buffer.from(providedSecret, 'utf8');
+        const b = Buffer.from(configuredSecret, 'utf8');
+        if (a.length === b.length && nodeCrypto.timingSafeEqual(a, b)) {
+          authorized = true;
+        }
       } else if (!configuredSecret && req.headers['x-vercel-cron']) {
         authorized = true;
       } else if (bearerToken) {
         try {
           const decoded: any = jwt.verify(bearerToken, JWT_SECRET);
-          if (decoded?.role === 'master') authorized = true;
+          const email = String(decoded?.email || '').toLowerCase();
+          if (decoded?.role === 'master' && AUTHORIZED_MASTER_EMAILS.includes(email)) authorized = true;
         } catch {
           // not a valid master jwt
         }
@@ -10831,19 +11111,28 @@ async function startServer() {
       const configuredSecret = await resolveCronSecret();
       const authHeader = String(req.headers['authorization'] || '');
       const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const providedSecret = String(
-        req.query?.secret || req.headers['x-cron-secret'] || bearerToken || ''
-      ).trim();
+      const headerSecret = String(req.headers['x-cron-secret'] || bearerToken || '').trim();
+      const querySecret = String(req.query?.secret || '').trim();
+      const providedSecret = headerSecret || querySecret;
+
+      if (querySecret && !headerSecret) {
+        console.warn('[CRON_SECURITY_NOTICE] Segredo recebido via query string (?secret=) em /api/cron/inactive-clients; migre para header x-cron-secret ou Authorization: Bearer.');
+      }
 
       let authorized = false;
-      if (configuredSecret && providedSecret === configuredSecret) {
-        authorized = true;
+      if (configuredSecret && providedSecret) {
+        const a = Buffer.from(providedSecret, 'utf8');
+        const b = Buffer.from(configuredSecret, 'utf8');
+        if (a.length === b.length && nodeCrypto.timingSafeEqual(a, b)) {
+          authorized = true;
+        }
       } else if (!configuredSecret && req.headers['x-vercel-cron']) {
         authorized = true;
       } else if (bearerToken) {
         try {
           const decoded: any = jwt.verify(bearerToken, JWT_SECRET);
-          if (decoded?.role === 'master') authorized = true;
+          const email = String(decoded?.email || '').toLowerCase();
+          if (decoded?.role === 'master' && AUTHORIZED_MASTER_EMAILS.includes(email)) authorized = true;
         } catch {
           // ignore
         }
@@ -10863,6 +11152,57 @@ async function startServer() {
 
   api.get('/cron/inactive-clients', handleInactiveClientsCron);
   api.post('/cron/inactive-clients', handleInactiveClientsCron);
+
+  // Silent Evolution API Keep-Alive Route (external 10-min cron on Vercel / protected trigger)
+  const handleEvolutionKeepaliveCron = async (req: any, res: any) => {
+    try {
+      const configuredSecret = await resolveCronSecret();
+      const authHeader = String(req.headers['authorization'] || '');
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const providedSecret = String(req.headers['x-cron-secret'] || bearerToken || '').trim();
+
+      let authorized = false;
+      if (configuredSecret && providedSecret) {
+        const a = Buffer.from(providedSecret, 'utf8');
+        const b = Buffer.from(configuredSecret, 'utf8');
+        if (a.length === b.length && nodeCrypto.timingSafeEqual(a, b)) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized && bearerToken) {
+        try {
+          const decoded: any = jwt.verify(bearerToken, JWT_SECRET);
+          const email = String(decoded?.email || '').toLowerCase();
+          if (decoded?.role === 'master' && AUTHORIZED_MASTER_EMAILS.includes(email)) {
+            authorized = true;
+          }
+        } catch {
+          // ignore invalid jwt
+        }
+      }
+
+      if (!authorized) {
+        recordSecurityEvent(req, {
+          eventType: 'UNAUTHORIZED_KEEPALIVE_CRON',
+          severity: 'high',
+          details: 'Tentativa não autorizada de acionar keep-alive da Evolution API'
+        });
+        return res.status(401).json({ error: 'Não autorizado para executar keep-alive da Evolution API.' });
+      }
+
+      const result = await evolutionKeepaliveRunner.runCheck({
+        minIntervalMs: EVOLUTION_KEEPALIVE_DEFAULT_COOLDOWN_MS
+      });
+      return res.json(result);
+    } catch (e: any) {
+      console.error('[CRON_EVOLUTION_KEEPALIVE_ERR]', e);
+      return res.status(500).json(safeErrorResponse(e, 'Erro na checagem keep-alive da Evolution API'));
+    }
+  };
+
+  api.get('/cron/evolution-keepalive', keepaliveCronLimiter, handleEvolutionKeepaliveCron);
+  api.post('/cron/evolution-keepalive', keepaliveCronLimiter, handleEvolutionKeepaliveCron);
 
   // --- END MASTER ADMIN ROUTES ---
 
@@ -11032,6 +11372,15 @@ async function startServer() {
           }
         }, 20_000);
         timer.unref?.();
+
+        const keepaliveTimer = setInterval(async () => {
+          try {
+            await evolutionKeepaliveRunner.runCheck();
+          } catch (err) {
+            console.error('[EVOLUTION_KEEPALIVE_WORKER_ERR]', err);
+          }
+        }, EVOLUTION_KEEPALIVE_INTERVAL_MS);
+        keepaliveTimer.unref?.();
       }
     });
   }

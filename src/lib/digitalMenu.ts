@@ -10,6 +10,7 @@ import {
   type ShopStoreContext
 } from './virtualStore.js';
 import { isDeliverySegment } from './segments.js';
+import { generateOpaqueId, generateOpaqueToken } from './opaqueIds.js';
 
 export type DigitalMenuPaymentMethod =
   | 'pix'
@@ -245,19 +246,11 @@ function sanitizeOptionalUrl(value: unknown): string | null {
 }
 
 function genId(prefix: 'mcat' | 'mitem' | 'mgrp' | 'mopt' | 'mord'): string {
-  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return generateOpaqueId(prefix, 12);
 }
 
 function genTrackingToken(): string {
-  const bytes = new Uint8Array(16);
-  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return generateOpaqueToken(16);
 }
 
 export function parseEstimatedMinutes(text: string | null | undefined): { min: number; max: number } {
@@ -1308,7 +1301,6 @@ export function getPublicDigitalMenuPayload(
 
   return {
     shop: {
-      id: String(shop.id || ''),
       name: String(shop.name || ''),
       slug: String(shop.slug || ''),
       whatsapp: menu.layout.whatsappNumber || String(shop.whatsapp || shop.phone || '')

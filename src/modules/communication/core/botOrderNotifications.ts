@@ -470,7 +470,7 @@ export async function dispatchDigitalMenuOrderPhaseNotification(params: {
     const cleanSlug = params.shopSlug ? String(params.shopSlug).trim().toLowerCase() : null;
     const digitalMenuUrl =
       publicBase && cleanSlug
-        ? `${publicBase.replace(/\/+$/, '')}/${encodeURIComponent(cleanSlug)}/cardapio`
+        ? `${publicBase.replace(/\/+$/, '')}/b/${encodeURIComponent(cleanSlug)}/cardapio`
         : null;
 
     const body = buildDigitalMenuOrderPhaseMessage({
