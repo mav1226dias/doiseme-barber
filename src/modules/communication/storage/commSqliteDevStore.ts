@@ -272,6 +272,14 @@ function getLocalDevDb(customDbPath?: string): any {
 
     CREATE INDEX IF NOT EXISTS idx_comm_audit_logs_org_created
     ON comm_audit_logs (organization_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS comm_org_kv_configs (
+      organization_id TEXT NOT NULL,
+      config_key TEXT NOT NULL,
+      config_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (organization_id, config_key)
+    );
   `);
 
   sqliteDb = db;
@@ -1198,5 +1206,26 @@ export const commSqliteDevStore = {
       .prepare(`SELECT * FROM comm_audit_logs WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?`)
       .all(organizationId, safeLimit);
     return rows.map(mapAuditLog);
+  },
+
+  getOrgKvConfig<T = Record<string, unknown>>(organizationId: string, configKey: string): T | null {
+    const db = getLocalDevDb();
+    const row = db
+      .prepare(`SELECT config_json FROM comm_org_kv_configs WHERE organization_id = ? AND config_key = ?`)
+      .get(organizationId, configKey);
+    if (!row || !row.config_json) return null;
+    return parseJsonSafe<T | null>(row.config_json, null);
+  },
+
+  setOrgKvConfig(organizationId: string, configKey: string, value: unknown): void {
+    const db = getLocalDevDb();
+    const now = new Date().toISOString();
+    const serialized = JSON.stringify(value ?? null);
+    db.prepare(`
+      INSERT INTO comm_org_kv_configs (organization_id, config_key, config_json, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT (organization_id, config_key)
+      DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at
+    `).run(organizationId, configKey, serialized, now);
   }
 };

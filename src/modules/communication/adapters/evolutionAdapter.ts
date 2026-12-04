@@ -545,6 +545,7 @@ export type ParsedEvolutionWebhookEvent =
       externalMessageId: string;
       remoteJid: string;
       phoneE164: string;
+      instanceOwnerPhoneE164?: string | null;
       fromMe: boolean;
       isGroupOrBroadcast: boolean;
       pushName: string;
@@ -792,6 +793,11 @@ export function parseEvolutionWebhookPayload(
       .slice(0, 24);
     const externalMessageId = rawMsgId || `gen_${fallbackId}`;
 
+    const rawSenderJid = typeof payload.sender === 'string' ? payload.sender.trim() : '';
+    const instanceOwnerPhoneE164 = rawSenderJid
+      ? normalizePhoneE164(rawSenderJid.split('@')[0].split(':')[0]) || null
+      : null;
+
     return {
       kind: 'message_upsert',
       eventType: 'messages.upsert',
@@ -799,6 +805,7 @@ export function parseEvolutionWebhookPayload(
       externalMessageId,
       remoteJid: resolvedReplyJid || rawRemoteJid,
       phoneE164,
+      instanceOwnerPhoneE164,
       fromMe,
       isGroupOrBroadcast,
       pushName: String(msgRecord.pushName || '').trim().slice(0, 120),

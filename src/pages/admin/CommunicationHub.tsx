@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Building2,
   CheckCircle2,
   Clock,
@@ -22,6 +23,7 @@ import MetaOfficialConnectionTab from '../../components/communication/MetaOffici
 import CommContactsTab from '../../components/communication/CommContactsTab';
 import CommConversationsTab from '../../components/communication/CommConversationsTab';
 import CommSettingsAndLogsTab from '../../components/communication/CommSettingsAndLogsTab';
+import BotInternalAccessTab from '../../components/communication/BotInternalAccessTab';
 import {
   communicationApi,
   extractCommApiError,
@@ -53,7 +55,7 @@ type PendingConfirmAction =
   | { type: 'delete'; channel: CommChannelPublicView }
   | null;
 
-type HubSection = 'channels' | 'conversations' | 'contacts' | 'settings';
+type HubSection = 'channels' | 'conversations' | 'contacts' | 'internal_bot' | 'settings';
 
 export default function CommunicationHub() {
   const [activeSection, setActiveSection] = useState<HubSection>('channels');
@@ -855,6 +857,21 @@ export default function CommunicationHub() {
               </button>
             )}
 
+            {overview.permissions?.canManageSettings && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('internal_bot')}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                  activeSection === 'internal_bot'
+                    ? 'bg-black text-white dark:bg-[#D4AF37] dark:text-black'
+                    : 'bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-50 dark:hover:bg-zinc-800'
+                }`}
+              >
+                <Bot className="w-3.5 h-3.5" />
+                <span>Modo Empresa (Bot)</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setActiveSection('settings')}
@@ -1124,6 +1141,10 @@ export default function CommunicationHub() {
 
           {activeSection === 'contacts' && (
             <CommContactsTab permissions={overview.permissions} />
+          )}
+
+          {activeSection === 'internal_bot' && overview.permissions?.canManageSettings && (
+            <BotInternalAccessTab permissions={overview.permissions} />
           )}
 
           {activeSection === 'settings' && (

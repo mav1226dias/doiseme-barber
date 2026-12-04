@@ -375,6 +375,24 @@ export interface UpdateCommSettingsPayload {
   auto_resume_bot_after_pause?: boolean;
 }
 
+export type InternalBotRole = 'manager' | 'staff';
+
+export interface InternalBotAuthorizedNumber {
+  id: string;
+  name: string;
+  phoneE164: string;
+  role: InternalBotRole;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface BotInternalAccessConfig {
+  enabled: boolean;
+  allowSelfChatSlashCommands: boolean;
+  authorizedNumbers: InternalBotAuthorizedNumber[];
+  updatedAt: string;
+}
+
 export interface UpsertCommContactPayload {
   phone: string;
   name?: string;
@@ -941,6 +959,32 @@ export const communicationApi = {
   async updateSettings(payload: UpdateCommSettingsPayload): Promise<CommSettings> {
     const { data } = await api.put<unknown>('/comm/settings', payload);
     return assertObjectField<CommSettings>(data, 'settings', 'salvar configurações');
+  },
+
+  async getBotInternalAccess(): Promise<BotInternalAccessConfig> {
+    const { data } = await api.get<unknown>('/comm/bot-internal-access');
+    const cfg = assertObjectField<BotInternalAccessConfig>(
+      data,
+      'config',
+      'carregar configurações do Modo Empresa do bot'
+    );
+    if (!Array.isArray(cfg.authorizedNumbers)) {
+      throw createInvalidResponseError('Lista de números autorizados inválida.');
+    }
+    return cfg;
+  },
+
+  async updateBotInternalAccess(payload: {
+    enabled: boolean;
+    allowSelfChatSlashCommands: boolean;
+    authorizedNumbers: InternalBotAuthorizedNumber[];
+  }): Promise<BotInternalAccessConfig> {
+    const { data } = await api.put<unknown>('/comm/bot-internal-access', payload);
+    return assertObjectField<BotInternalAccessConfig>(
+      data,
+      'config',
+      'salvar configurações do Modo Empresa do bot'
+    );
   },
 
   async listContacts(limit = 150): Promise<CommContact[]> {

@@ -24,6 +24,23 @@ const updateSettingsSchema = z.object({
   auto_resume_bot_after_pause: z.boolean().optional()
 });
 
+const updateBotInternalAccessSchema = z.object({
+  enabled: z.boolean(),
+  allowSelfChatSlashCommands: z.boolean(),
+  authorizedNumbers: z
+    .array(
+      z.object({
+        id: z.string().max(80).optional(),
+        name: z.string().trim().max(80),
+        phoneE164: z.string().trim().min(8).max(32),
+        role: z.enum(['manager', 'staff']),
+        active: z.boolean().optional(),
+        createdAt: z.string().optional()
+      })
+    )
+    .max(50)
+});
+
 const createChannelSchema = z.object({
   provider: z.enum(['evolution', 'meta_cloud']),
   display_name: z.string().trim().min(1).max(120),
@@ -424,6 +441,31 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
       const parsed = updateSettingsSchema.parse(req.body || {});
       const settings = await communicationService.updateSettings(actor, parsed, getClientIp(req));
       res.json({ settings });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.get('/comm/bot-internal-access', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const config = await communicationService.getBotInternalAccess(actor);
+      res.json({ config });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.put('/comm/bot-internal-access', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const parsed = updateBotInternalAccessSchema.parse(req.body || {});
+      const config = await communicationService.updateBotInternalAccess(
+        actor,
+        parsed,
+        getClientIp(req)
+      );
+      res.json({ config });
     } catch (err) {
       sendCommError(res, err);
     }

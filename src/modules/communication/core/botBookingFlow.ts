@@ -148,7 +148,7 @@ function resolveTimezoneSafe(timezone: string | null | undefined): string {
   }
 }
 
-function getLocalDateAndMinutes(
+export function getLocalDateAndMinutes(
   timezone: string,
   now: Date
 ): { dateStr: string; totalMinutes: number } {
@@ -225,28 +225,29 @@ export function addDaysToIsoDate(dateStr: string, daysToAdd: number): string {
   return `${y}-${m}-${d}`;
 }
 
-function formatBrDate(dateStr: string): string {
+export const WEEKDAY_PT_FULL_MAP = WEEKDAY_PT_FULL;
+
+export function formatBrDate(dateStr: string): string {
   const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) return dateStr;
   return `${match[3]}/${match[2]}/${match[1]}`;
 }
 
-function formatDateOptionLabel(dateStr: string, todayStr: string): string {
-  const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const shortDate = match ? `${match[3]}/${match[2]}` : dateStr;
+export function formatDateOptionLabel(dateStr: string, todayStr: string): string {
+  const brDate = formatBrDate(dateStr);
   const wdKey = getWeekdayKeyForIsoDate(dateStr);
   const wdShort = WEEKDAY_PT_LABELS[wdKey] || '';
   if (dateStr === todayStr) {
-    return `Hoje (${shortDate} - ${wdShort})`;
+    return `Hoje (${brDate} - ${wdShort})`;
   }
   if (dateStr === addDaysToIsoDate(todayStr, 1)) {
-    return `Amanhã (${shortDate} - ${wdShort})`;
+    return `Amanhã (${brDate} - ${wdShort})`;
   }
   const wdFull = WEEKDAY_PT_FULL[wdKey] || wdShort;
-  return `${shortDate} (${wdFull})`;
+  return `${brDate} (${wdFull})`;
 }
 
-function formatBrl(value: number): string {
+export function formatBrl(value: number): string {
   const safe = Number.isFinite(value) ? value : 0;
   return `R$ ${safe.toFixed(2).replace('.', ',')}`;
 }
@@ -585,7 +586,7 @@ const defaultSupabaseBookingProvider: BotBookingProvider = {
   }
 };
 
-function getBookingProvider(): BotBookingProvider {
+export function getBookingProvider(): BotBookingProvider {
   return testBookingProviderOverride || defaultSupabaseBookingProvider;
 }
 
@@ -703,8 +704,8 @@ function matchByNameOrNumber<T extends { name: string }>(
   return null;
 }
 
-function isValidCalendarDate(year: number, month: number, day: number): boolean {
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return false;
   const dt = new Date(Date.UTC(year, month - 1, day));
   return (
     dt.getUTCFullYear() === year &&
@@ -713,7 +714,7 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
   );
 }
 
-function parseTypedDateToIso(raw: string, todayStr: string): string | null {
+export function parseTypedDateToIso(raw: string, todayStr: string): string | null {
   const norm = normalizeMatchText(raw);
   if (norm === 'hoje') return todayStr;
   if (norm === 'amanha') return addDaysToIsoDate(todayStr, 1);
@@ -727,31 +728,20 @@ function parseTypedDateToIso(raw: string, todayStr: string): string | null {
     return isValidCalendarDate(y, m, d) ? trimmed : null;
   }
 
-  const brFull = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  // Require full 4-digit year (DD/MM/AAAA) to avoid cross-year booking mistakes
+  const brFull = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
   if (brFull) {
     const d = Number(brFull[1]);
     const m = Number(brFull[2]);
-    let y = Number(brFull[3]);
-    if (y < 100) y += 2000;
+    const y = Number(brFull[3]);
     if (!isValidCalendarDate(y, m, d)) return null;
     return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-  }
-
-  const brShort = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})$/);
-  if (brShort) {
-    const d = Number(brShort[1]);
-    const m = Number(brShort[2]);
-    const todayYear = Number(todayStr.slice(0, 4));
-    const todayMonth = Number(todayStr.slice(5, 7));
-    const targetYear = m < todayMonth - 2 ? todayYear + 1 : todayYear;
-    if (!isValidCalendarDate(targetYear, m, d)) return null;
-    return `${String(targetYear).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   }
 
   return null;
 }
 
-function parseTypedTime(raw: string): string | null {
+export function parseTypedTime(raw: string): string | null {
   const clean = String(raw || '').trim().toLowerCase();
   const match = clean.match(/^(\d{1,2})(?:[:h](\d{2})?|h)$/i);
   if (!match) return null;
@@ -763,12 +753,12 @@ function parseTypedTime(raw: string): string | null {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-function isUsableContactName(name: string | null | undefined): boolean {
+export function isUsableContactName(name: string | null | undefined): boolean {
   const clean = String(name || '').trim();
   return clean.length >= 2 && /[a-zA-ZÀ-ÿ]/.test(clean);
 }
 
-async function getAvailableSlotsForDay(params: {
+export async function getAvailableSlotsForDay(params: {
   organizationId: string;
   barberId: string;
   serviceDurationMinutes: number;
@@ -792,7 +782,7 @@ async function getAvailableSlotsForDay(params: {
   });
 }
 
-async function findAvailableDates(params: {
+export async function findAvailableDates(params: {
   organizationId: string;
   barberId: string;
   serviceDurationMinutes: number;
@@ -891,7 +881,7 @@ function formatDatesPrompt(params: {
     ''
   );
   if (params.dateOptions.length > 0) {
-    lines.push('Escolha a *data* respondendo com o número (ou digite *DD/MM*):');
+    lines.push('Escolha a *data* respondendo com o número (ou digite *DD/MM/AAAA*):');
     params.dateOptions.forEach((d, idx) => {
       const availabilityHint =
         d.slotsCount <= 2
@@ -902,7 +892,7 @@ function formatDatesPrompt(params: {
   } else {
     lines.push(
       'Não encontrei horários livres nos próximos dias para essa combinação.',
-      'Digite outra data (*DD/MM*) ou responda *0* para escolher outro profissional/serviço.'
+      'Digite outra data com ano (*DD/MM/AAAA*, ex.: 15/12/2026) ou responda *0* para escolher outro profissional/serviço.'
     );
   }
   lines.push('', '_Responda *0* para voltar ou *cancelar*._');
@@ -1562,7 +1552,8 @@ export async function handleInteractiveBookingTurn(params: {
           serviceDurationMinutes: Number(session.selectedServiceDurationMinutes || 30),
           servicePrice: Number(session.selectedServicePrice || 0),
           dateOptions,
-          prefixNotice: 'Data não reconhecida. Responda com o número da data ou digite DD/MM:'
+          prefixNotice:
+            'Data não reconhecida. Responda com o número da data ou digite no formato *DD/MM/AAAA* (ex.: 15/12/2026):'
         })
       };
     }

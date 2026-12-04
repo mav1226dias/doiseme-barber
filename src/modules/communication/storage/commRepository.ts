@@ -1022,5 +1022,111 @@ export const commRepository = {
       );
     }
     return (data || []) as CommAuditLog[];
+  },
+
+  async getShopConfigKey<T = Record<string, unknown>>(
+    organizationId: string,
+    configKey: string
+  ): Promise<T | null> {
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.getOrgKvConfig<T>(organizationId, configKey);
+    }
+    if (!isBackendSupabaseConfigured()) {
+      throw new SupabaseConfigError(getBackendSupabaseStatus());
+    }
+    const { data, error } = await supabaseAdmin
+      .from('shop_settings')
+      .select('config')
+      .eq('barbershop_id', organizationId)
+      .maybeSingle();
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('shop_settings', error, () =>
+        commSqliteDevStore.getOrgKvConfig<T>(organizationId, configKey)
+      );
+    }
+    if (!data || !data.config) return null;
+    let parsed: Record<string, unknown> | null = null;
+    if (typeof data.config === 'string') {
+      try {
+        const raw = JSON.parse(data.config);
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    } else if (typeof data.config === 'object' && !Array.isArray(data.config)) {
+      parsed = data.config as Record<string, unknown>;
+    }
+    if (!parsed || !(configKey in parsed)) return null;
+    return (parsed[configKey] as T) ?? null;
+  },
+
+  async setShopConfigKey(
+    organizationId: string,
+    configKey: string,
+    value: unknown
+  ): Promise<void> {
+    if (useForcedLocalDev()) {
+      commSqliteDevStore.setOrgKvConfig(organizationId, configKey, value);
+      return;
+    }
+    if (!isBackendSupabaseConfigured()) {
+      throw new SupabaseConfigError(getBackendSupabaseStatus());
+    }
+    const { data: existingRow, error: lookupErr } = await supabaseAdmin
+      .from('shop_settings')
+      .select('id, config')
+      .eq('barbershop_id', organizationId)
+      .maybeSingle();
+
+    if (lookupErr) {
+      handleSupabaseErrorOrDevFallback('shop_settings', lookupErr, () => {
+        commSqliteDevStore.setOrgKvConfig(organizationId, configKey, value);
+        return null;
+      });
+      return;
+    }
+
+    let baseConfig: Record<string, unknown> = {};
+    if (existingRow?.config) {
+      if (typeof existingRow.config === 'string') {
+        try {
+          const parsed = JSON.parse(existingRow.config);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            baseConfig = { ...(parsed as Record<string, unknown>) };
+          }
+        } catch {
+          baseConfig = {};
+        }
+      } else if (typeof existingRow.config === 'object' && !Array.isArray(existingRow.config)) {
+        baseConfig = { ...(existingRow.config as Record<string, unknown>) };
+      }
+    }
+
+    const nextConfig = {
+      ...baseConfig,
+      [configKey]: value
+    };
+    const serialized = JSON.stringify(nextConfig);
+    const now = new Date().toISOString();
+
+    if (existingRow?.id) {
+      const { error: updateErr } = await supabaseAdmin
+        .from('shop_settings')
+        .update({ config: serialized, updated_at: now })
+        .eq('barbershop_id', organizationId);
+      if (updateErr) throw updateErr;
+      return;
+    }
+
+    const { error: insertErr } = await supabaseAdmin
+      .from('shop_settings')
+      .insert({
+        id: crypto.randomUUID(),
+        barbershop_id: organizationId,
+        config: serialized,
+        updated_at: now
+      });
+    if (insertErr) throw insertErr;
   }
 };

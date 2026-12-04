@@ -67,8 +67,16 @@ import { commRepository, type StorageBackendStatus } from '../storage/commReposi
 import {
   evaluateBotAutomationPolicy,
   getStartOfLocalDayIso,
-  processInboundBotReply
+  processInboundBotReply,
+  wasRecentlySentByBot
 } from './botEngine.js';
+import {
+  getBotInternalAccessConfig,
+  saveBotInternalAccessConfig,
+  validateAndNormalizeInternalAccessInput,
+  type BotInternalAccessConfig
+} from './botInternalAccess.js';
+import { readActiveInternalBookingSession } from './botInternalCommands.js';
 import {
   dispatchDigitalMenuOrderPhaseNotification,
   type OrderPhaseDispatchResult
@@ -504,6 +512,55 @@ export const communicationService = {
         human_takeover_default_pause_minutes: saved.human_takeover_default_pause_minutes,
         allow_staff_takeover: saved.allow_staff_takeover,
         auto_resume_bot_after_pause: saved.auto_resume_bot_after_pause
+      },
+      ip
+    });
+
+    return saved;
+  },
+
+  async getBotInternalAccess(actor: AuthenticatedCommActor): Promise<BotInternalAccessConfig> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(
+      permissions,
+      'canManageSettings',
+      'Apenas administradores da empresa podem visualizar ou configurar o Modo Empresa do bot.'
+    );
+    return getBotInternalAccessConfig(actor.organizationId);
+  },
+
+  async updateBotInternalAccess(
+    actor: AuthenticatedCommActor,
+    input: unknown,
+    ip?: string | null
+  ): Promise<BotInternalAccessConfig> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(
+      permissions,
+      'canManageSettings',
+      'Apenas administradores da empresa podem alterar a configuração do Modo Empresa do bot.'
+    );
+
+    const validated = validateAndNormalizeInternalAccessInput(input);
+    if (!validated.ok || !validated.config) {
+      throw new CommDomainError(
+        400,
+        'INVALID_INTERNAL_ACCESS_CONFIG',
+        validated.message || 'Configuração do Modo Empresa inválida.'
+      );
+    }
+
+    const saved = await saveBotInternalAccessConfig(actor.organizationId, validated.config);
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.bot_internal_access.updated',
+      resourceType: 'comm_settings',
+      resourceId: actor.organizationId,
+      details: {
+        enabled: saved.enabled,
+        allowSelfChatSlashCommands: saved.allowSelfChatSlashCommands,
+        authorizedCount: saved.authorizedNumbers.length
       },
       ip
     });
@@ -3458,8 +3515,23 @@ export const communicationService = {
             ? parsed.occurredAt!
             : timestamp;
         const direction = parsed.fromMe ? 'outbound' : 'inbound';
-        const { created: msgCreated, message: persistedInboundMsg } =
-          await commRepository.insertMessageIdempotent({
+
+        const existingByExtId =
+          parsed.fromMe && parsed.externalMessageId
+            ? await commRepository.findMessageByExternalId(
+                channel.organization_id,
+                parsed.externalMessageId
+              )
+            : null;
+        const isAutomationEcho =
+          Boolean(parsed.fromMe) &&
+          (existingByExtId?.actor_type === 'automation' ||
+            wasRecentlySentByBot(channel.id, parsed.body));
+
+        let msgCreated = false;
+        let persistedInboundMsg: CommMessage | null = existingByExtId;
+        if (!isAutomationEcho) {
+          const inserted = await commRepository.insertMessageIdempotent({
             id: crypto.randomUUID(),
             organization_id: channel.organization_id,
             conversation_id: conversation.id,
@@ -3485,6 +3557,9 @@ export const communicationService = {
             created_at: msgTime,
             updated_at: timestamp
           });
+          msgCreated = inserted.created;
+          persistedInboundMsg = inserted.message;
+        }
 
         if (msgCreated) {
           conversation = await commRepository.upsertConversation({
@@ -3534,7 +3609,7 @@ export const communicationService = {
         }
 
         let botReplied = false;
-        if (msgCreated && direction === 'inbound') {
+        if (msgCreated && direction === 'inbound' && persistedInboundMsg) {
           const orgSettings = await commRepository.getSettings(channel.organization_id);
           const botOutcome = await processInboundBotReply({
             channel: effectiveChannel,
@@ -3545,6 +3620,46 @@ export const communicationService = {
             ip: params.ip
           });
           botReplied = botOutcome.replied;
+        } else if (
+          msgCreated &&
+          direction === 'outbound' &&
+          parsed.fromMe &&
+          !isAutomationEcho &&
+          persistedInboundMsg
+        ) {
+          const effectiveChannelPhone = normalizePhoneE164(
+            String(channel.phone_e164 || parsed.instanceOwnerPhoneE164 || '')
+          );
+          const isSelfChatMessage =
+            Boolean(effectiveChannelPhone) && effectiveChannelPhone === parsed.phoneE164;
+
+          if (isSelfChatMessage) {
+            const internalConfig = await getBotInternalAccessConfig(channel.organization_id);
+            if (internalConfig.enabled && internalConfig.allowSelfChatSlashCommands) {
+              const trimmedBody = parsed.body.trim();
+              const activeInternalSession = readActiveInternalBookingSession(
+                contact,
+                conversation.id
+              );
+              if (trimmedBody.startsWith('/') || activeInternalSession) {
+                const orgSettings = await commRepository.getSettings(channel.organization_id);
+                const botOutcome = await processInboundBotReply({
+                  channel: effectiveChannel,
+                  contact,
+                  conversation,
+                  inboundMessage: persistedInboundMsg,
+                  settings: orgSettings,
+                  ip: params.ip,
+                  internalAccessOverride: {
+                    mode: 'self_chat',
+                    role: 'manager',
+                    callerName: 'Canal da Empresa'
+                  }
+                });
+                botReplied = botOutcome.replied;
+              }
+            }
+          }
         }
 
         return {

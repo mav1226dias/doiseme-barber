@@ -29,6 +29,17 @@ import {
   type BotBookingProvider
 } from './botBookingFlow.js';
 import { buildCustomerOrderStatusLookupMessage } from './botOrderNotifications.js';
+import {
+  getBotInternalAccessConfig,
+  resolveInternalCallerAccess,
+  type ResolvedInternalCallerAccess
+} from './botInternalAccess.js';
+import {
+  handleInternalBotTurn,
+  parseInternalCommand,
+  readActiveInternalBookingSession,
+  withUpdatedInternalBookingSession
+} from './botInternalCommands.js';
 
 export {
   computeAvailableSlotsForIntervals,
@@ -36,6 +47,39 @@ export {
   setBotBookingProviderForTests,
   type BotBookingProvider
 };
+
+const RECENT_BOT_OUTBOUND_TTL_MS = 90_000;
+const recentBotOutboundCache = new Map<string, number>();
+
+function buildBotOutboundFingerprint(channelId: string, body: string): string {
+  const normalized = String(body || '').trim();
+  return crypto.createHash('sha256').update(`${channelId}:${normalized}`).digest('hex');
+}
+
+export function markBotOutboundSent(channelId: string, body: string, nowMs = Date.now()): void {
+  const normalized = String(body || '').trim();
+  if (!channelId || !normalized) return;
+  const key = buildBotOutboundFingerprint(channelId, normalized);
+  recentBotOutboundCache.set(key, nowMs + RECENT_BOT_OUTBOUND_TTL_MS);
+  if (recentBotOutboundCache.size > 500) {
+    for (const [k, exp] of recentBotOutboundCache.entries()) {
+      if (exp <= nowMs) recentBotOutboundCache.delete(k);
+    }
+  }
+}
+
+export function wasRecentlySentByBot(channelId: string, body: string, nowMs = Date.now()): boolean {
+  const normalized = String(body || '').trim();
+  if (!channelId || !normalized) return false;
+  const key = buildBotOutboundFingerprint(channelId, normalized);
+  const exp = recentBotOutboundCache.get(key);
+  if (!exp) return false;
+  if (exp <= nowMs) {
+    recentBotOutboundCache.delete(key);
+    return false;
+  }
+  return true;
+}
 
 const HH_MM_PARSE_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const META_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -1138,20 +1182,28 @@ export async function processInboundBotReply(params: {
   settings?: CommSettings | null;
   ip?: string | null;
   now?: Date;
+  internalAccessOverride?: ResolvedInternalCallerAccess | null;
 }): Promise<BotReplyOutcome> {
   const { channel, inboundMessage } = params;
   const now = params.now || new Date();
+  const isSelfChatInternalTurn = Boolean(
+    params.internalAccessOverride && params.internalAccessOverride.mode === 'self_chat'
+  );
 
   try {
     if (
-      inboundMessage.direction !== 'inbound' ||
+      (!isSelfChatInternalTurn && inboundMessage.direction !== 'inbound') ||
       !String(inboundMessage.body || '').trim()
     ) {
       return { replied: false, skippedReason: 'NOT_ELIGIBLE_INBOUND_MESSAGE' };
     }
 
-    // Never self-reply to the channel's own phone number
-    if (channel.phone_e164 && channel.phone_e164 === params.contact.phone_e164) {
+    // Never self-reply to the channel's own phone number unless explicitly routed as a self-chat slash/wizard turn
+    if (
+      !isSelfChatInternalTurn &&
+      channel.phone_e164 &&
+      channel.phone_e164 === params.contact.phone_e164
+    ) {
       await writeBotAudit({
         organizationId: channel.organization_id,
         action: 'comm.bot.reply_skipped',
@@ -1209,6 +1261,190 @@ export async function processInboundBotReply(params: {
         ip: params.ip
       });
       return { replied: false, skippedReason: reasonCode };
+    }
+
+    const internalAccess =
+      params.internalAccessOverride ||
+      resolveInternalCallerAccess({
+        config: await getBotInternalAccessConfig(channel.organization_id),
+        channelPhoneE164: channel.phone_e164,
+        callerPhoneE164: contact.phone_e164,
+        isSelfChat: false
+      });
+
+    const activeInternalBookingSession = internalAccess
+      ? readActiveInternalBookingSession(contact, conversation.id, now)
+      : null;
+    const parsedInternalCommand = internalAccess
+      ? parseInternalCommand(inboundMessage.body, internalAccess.mode)
+      : null;
+    const shouldHandleAsInternal = Boolean(
+      internalAccess && (parsedInternalCommand !== null || activeInternalBookingSession !== null)
+    );
+
+    if (shouldHandleAsInternal && internalAccess) {
+      const context = await loadBotOrganizationContext(channel.organization_id);
+      const internalTurn = await handleInternalBotTurn({
+        rawBody: inboundMessage.body,
+        access: internalAccess,
+        activeSession: activeInternalBookingSession,
+        context,
+        timezone: settings.timezone,
+        now
+      });
+
+      if (internalTurn.handled && internalTurn.replyBody) {
+        if (activeInternalBookingSession !== null || internalTurn.nextSession !== null) {
+          contact = await commRepository.upsertContact({
+            ...contact,
+            metadata_json: withUpdatedInternalBookingSession(
+              contact,
+              conversation.id,
+              internalTurn.nextSession
+            ),
+            updated_at: now.toISOString()
+          });
+        }
+
+        if (internalTurn.auditAction) {
+          await writeBotAudit({
+            organizationId: channel.organization_id,
+            action: internalTurn.auditAction,
+            resourceType: 'comm_conversation',
+            resourceId: conversation.id,
+            status: internalTurn.auditStatus || 'success',
+            details: {
+              channel_id: channel.id,
+              caller_name: internalAccess.callerName,
+              caller_role: internalAccess.role,
+              caller_mode: internalAccess.mode,
+              ...(internalTurn.auditDetails || {})
+            },
+            ip: params.ip
+          });
+        }
+
+        const internalReplyBody = internalTurn.replyBody.slice(0, 4096);
+        const inboundDedupeAnchor =
+          inboundMessage.external_message_id || inboundMessage.idempotency_key || inboundMessage.id;
+        const replyIdempotencyKey = `bot:${channel.id}:internal:${inboundDedupeAnchor}`.slice(0, 160);
+        const reservedAt = new Date().toISOString();
+
+        const { created: reservationCreated, message: reservedMessage } =
+          await commRepository.insertMessageIdempotent({
+            id: crypto.randomUUID(),
+            organization_id: channel.organization_id,
+            conversation_id: conversation.id,
+            channel_id: channel.id,
+            contact_id: contact.id,
+            provider: channel.provider,
+            external_message_id: null,
+            direction: 'outbound',
+            message_type: 'text',
+            body: internalReplyBody,
+            template_name: null,
+            template_category: null,
+            status: 'queued',
+            error_code: null,
+            error_message: null,
+            actor_type: 'automation',
+            actor_user_id: null,
+            idempotency_key: replyIdempotencyKey,
+            metadata_json: {
+              bot_reply: true,
+              bot_internal: true,
+              internal_mode: internalAccess.mode,
+              internal_role: internalAccess.role,
+              inbound_message_id: inboundMessage.id,
+              dispatch_state: 'in_flight'
+            },
+            created_at: reservedAt,
+            updated_at: reservedAt
+          });
+
+        if (!reservationCreated) {
+          return {
+            replied: false,
+            intent: 'schedule',
+            skippedReason: 'IDEMPOTENT_DUPLICATE',
+            outboundMessage: reservedMessage
+          };
+        }
+
+        const adapter = getProviderAdapter(channel.provider);
+        const rawRemoteJid =
+          inboundMessage.metadata_json &&
+          typeof inboundMessage.metadata_json === 'object' &&
+          typeof (inboundMessage.metadata_json as Record<string, unknown>).remote_jid === 'string'
+            ? String((inboundMessage.metadata_json as Record<string, unknown>).remote_jid)
+            : null;
+        markBotOutboundSent(channel.id, internalReplyBody);
+        let sendRes;
+        try {
+          sendRes = await adapter.sendText({
+            channel,
+            toPhoneE164: contact.phone_e164,
+            remoteJid: rawRemoteJid,
+            body: internalReplyBody,
+            idempotencyKey: replyIdempotencyKey
+          });
+        } catch (adapterErr: any) {
+          sendRes = {
+            ok: false,
+            code:
+              channel.provider === 'meta_cloud'
+                ? 'META_UNEXPECTED_SEND_ERROR'
+                : 'EVOLUTION_UNEXPECTED_SEND_ERROR',
+            userMessage: String(adapterErr?.message || 'Falha ao enviar resposta interna.')
+          };
+        }
+
+        const finishedAt = new Date().toISOString();
+        const externalMessageId =
+          typeof sendRes.details?.externalMessageId === 'string'
+            ? sendRes.details.externalMessageId
+            : null;
+
+        const updatedMessage =
+          (await commRepository.updateMessage(channel.organization_id, reservedMessage.id, {
+            external_message_id: externalMessageId,
+            status: sendRes.ok ? 'sent' : 'failed',
+            error_code: sendRes.ok ? null : sendRes.code,
+            error_message: sendRes.ok ? null : sendRes.userMessage,
+            metadata_json: {
+              bot_reply: true,
+              bot_internal: true,
+              internal_mode: internalAccess.mode,
+              internal_role: internalAccess.role,
+              inbound_message_id: inboundMessage.id,
+              dispatch_state: sendRes.ok
+                ? 'sent'
+                : sendRes.code === 'EVOLUTION_TIMEOUT' || sendRes.code === 'META_TIMEOUT'
+                  ? 'timeout_uncertain'
+                  : 'failed'
+            },
+            updated_at: finishedAt
+          })) || reservedMessage;
+
+        if (sendRes.ok) {
+          const latestConv =
+            (await commRepository.getConversationById(channel.organization_id, conversation.id)) ||
+            conversation;
+          await commRepository.upsertConversation({
+            ...latestConv,
+            last_outbound_at: maxTimestampIso(latestConv.last_outbound_at, finishedAt),
+            last_message_at: maxTimestampIso(latestConv.last_message_at, finishedAt),
+            updated_at: finishedAt
+          });
+        }
+
+        return {
+          replied: Boolean(sendRes.ok),
+          intent: 'schedule',
+          skippedReason: sendRes.ok ? null : sendRes.code,
+          outboundMessage: updatedMessage
+        };
+      }
     }
 
     const rawIntent = classifyBotIntent(inboundMessage.body);
@@ -1534,6 +1770,7 @@ export async function processInboundBotReply(params: {
         ? String((inboundMessage.metadata_json as Record<string, unknown>).remote_jid)
         : null;
     let sendRes;
+    markBotOutboundSent(channel.id, replyBody);
     try {
       sendRes = await adapter.sendText({
         channel,
