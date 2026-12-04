@@ -31,6 +31,7 @@ import {
 import { buildCustomerOrderStatusLookupMessage } from './botOrderNotifications.js';
 import {
   getBotInternalAccessConfig,
+  phonesMatchBrazilianFlexible,
   resolveInternalCallerAccess,
   type ResolvedInternalCallerAccess
 } from './botInternalAccess.js';
@@ -1202,7 +1203,7 @@ export async function processInboundBotReply(params: {
     if (
       !isSelfChatInternalTurn &&
       channel.phone_e164 &&
-      channel.phone_e164 === params.contact.phone_e164
+      phonesMatchBrazilianFlexible(channel.phone_e164, params.contact.phone_e164)
     ) {
       await writeBotAudit({
         organizationId: channel.organization_id,
@@ -1378,12 +1379,18 @@ export async function processInboundBotReply(params: {
           typeof (inboundMessage.metadata_json as Record<string, unknown>).remote_jid === 'string'
             ? String((inboundMessage.metadata_json as Record<string, unknown>).remote_jid)
             : null;
+        const targetPhoneForSend =
+          isSelfChatInternalTurn &&
+          channel.phone_e164 &&
+          !phonesMatchBrazilianFlexible(channel.phone_e164, contact.phone_e164)
+            ? channel.phone_e164
+            : contact.phone_e164;
         markBotOutboundSent(channel.id, internalReplyBody);
         let sendRes;
         try {
           sendRes = await adapter.sendText({
             channel,
-            toPhoneE164: contact.phone_e164,
+            toPhoneE164: targetPhoneForSend,
             remoteJid: rawRemoteJid,
             body: internalReplyBody,
             idempotencyKey: replyIdempotencyKey
@@ -1851,6 +1858,25 @@ export async function processInboundBotReply(params: {
     };
   } catch (err: any) {
     console.error('[COMM_BOT_REPLY_ERR]', err?.message || err);
+    try {
+      await writeBotAudit({
+        organizationId: channel.organization_id,
+        action: 'comm.bot.internal_error',
+        resourceType: 'comm_conversation',
+        resourceId: params.conversation.id,
+        status: 'failed',
+        details: {
+          channel_id: channel.id,
+          provider: channel.provider,
+          error_name: String(err?.name || 'Error').slice(0, 60),
+          error_code: String(err?.code || 'UNEXPECTED').slice(0, 60),
+          error_message: String(err?.message || 'Erro inesperado no motor do bot').slice(0, 220)
+        },
+        ip: params.ip
+      });
+    } catch {
+      // Never mask original fallback
+    }
     return {
       replied: false,
       skippedReason: 'BOT_INTERNAL_ERROR'

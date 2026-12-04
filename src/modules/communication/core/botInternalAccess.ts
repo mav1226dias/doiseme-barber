@@ -86,6 +86,42 @@ export function normalizeBotInternalAccessConfig(raw: unknown): BotInternalAcces
   };
 }
 
+function extractBrNationalCore(digits: string): { ddd: string; tail8: string } | null {
+  const clean = String(digits || '').replace(/\D/g, '');
+  if (!clean) return null;
+  let national = clean;
+  if (clean.startsWith('55') && (clean.length === 12 || clean.length === 13)) {
+    national = clean.slice(2);
+  } else if (clean.length !== 10 && clean.length !== 11) {
+    return null;
+  }
+  if (national.length < 10 || national.length > 11) return null;
+  return {
+    ddd: national.slice(0, 2),
+    tail8: national.slice(-8)
+  };
+}
+
+/**
+ * Matches two phone numbers tolerating Brazil's 9th-digit variation (55+DDD+9+8 digits vs 55+DDD+8 digits).
+ */
+export function phonesMatchBrazilianFlexible(
+  phoneA: string | null | undefined,
+  phoneB: string | null | undefined
+): boolean {
+  const normA = normalizePhoneE164(String(phoneA || ''));
+  const normB = normalizePhoneE164(String(phoneB || ''));
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+
+  const brA = extractBrNationalCore(normA);
+  const brB = extractBrNationalCore(normB);
+  if (brA && brB) {
+    return brA.ddd === brB.ddd && brA.tail8 === brB.tail8;
+  }
+  return false;
+}
+
 export function validateAndNormalizeInternalAccessInput(raw: unknown): {
   ok: boolean;
   config?: BotInternalAccessConfig;
@@ -103,7 +139,6 @@ export function validateAndNormalizeInternalAccessInput(raw: unknown): {
     };
   }
 
-  const seenPhones = new Set<string>();
   const normalizedList: InternalBotAuthorizedNumber[] = [];
 
   for (let i = 0; i < rawList.length; i += 1) {
@@ -120,13 +155,12 @@ export function validateAndNormalizeInternalAccessInput(raw: unknown): {
         message: `Número inválido na lista (${rawPhone || `item #${i + 1}`}). Informe DDD + número.`
       };
     }
-    if (seenPhones.has(phoneE164)) {
+    if (normalizedList.some((existing) => phonesMatchBrazilianFlexible(existing.phoneE164, phoneE164))) {
       return {
         ok: false,
         message: `O número ${phoneE164} está duplicado na lista de números autorizados.`
       };
     }
-    seenPhones.add(phoneE164);
 
     const role: InternalBotRole = rec.role === 'staff' ? 'staff' : 'manager';
     const rawId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 80) : '';
@@ -197,7 +231,7 @@ export function resolveInternalCallerAccess(params: {
 
   if (isSelfChat) {
     if (!config.allowSelfChatSlashCommands) return null;
-    if (!channelPhone || callerPhone !== channelPhone) return null;
+    if (!channelPhone || !phonesMatchBrazilianFlexible(callerPhone, channelPhone)) return null;
     return {
       mode: 'self_chat',
       role: 'manager',
@@ -206,7 +240,7 @@ export function resolveInternalCallerAccess(params: {
   }
 
   const matched = (config.authorizedNumbers || []).find(
-    (entry) => entry.active && entry.phoneE164 === callerPhone
+    (entry) => entry.active && phonesMatchBrazilianFlexible(entry.phoneE164, callerPhone)
   );
   if (!matched) return null;
 

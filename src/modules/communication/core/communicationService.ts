@@ -50,7 +50,8 @@ import {
   isValidEvolutionInstanceName,
   parseEvolutionWebhookPayload,
   resolvePublicWebhookBaseUrl,
-  sanitizeEvolutionPayloadForStorage
+  sanitizeEvolutionPayloadForStorage,
+  verifyEvolutionLidMatchesOwnerPhone
 } from '../adapters/evolutionAdapter.js';
 import {
   fetchMetaApprovedTemplates,
@@ -72,6 +73,7 @@ import {
 } from './botEngine.js';
 import {
   getBotInternalAccessConfig,
+  phonesMatchBrazilianFlexible,
   saveBotInternalAccessConfig,
   validateAndNormalizeInternalAccessInput,
   type BotInternalAccessConfig
@@ -3523,10 +3525,21 @@ export const communicationService = {
                 parsed.externalMessageId
               )
             : null;
+        const dbAutomationEchoMatch =
+          Boolean(parsed.fromMe) &&
+          existingByExtId?.actor_type !== 'automation' &&
+          !wasRecentlySentByBot(channel.id, parsed.body)
+            ? await commRepository.hasRecentAutomationOutboundBody(
+                channel.organization_id,
+                conversation.id,
+                parsed.body
+              )
+            : false;
         const isAutomationEcho =
           Boolean(parsed.fromMe) &&
           (existingByExtId?.actor_type === 'automation' ||
-            wasRecentlySentByBot(channel.id, parsed.body));
+            wasRecentlySentByBot(channel.id, parsed.body) ||
+            dbAutomationEchoMatch);
 
         let msgCreated = false;
         let persistedInboundMsg: CommMessage | null = existingByExtId;
@@ -3584,28 +3597,40 @@ export const communicationService = {
         });
 
         let effectiveChannel = channel;
-        if (msgCreated && direction === 'inbound' && channel.status !== 'connected') {
+        const discoveredOwnerPhone =
+          !channel.phone_e164 && parsed.instanceOwnerPhoneE164
+            ? normalizePhoneE164(parsed.instanceOwnerPhoneE164)
+            : null;
+        const shouldAutoConnect =
+          msgCreated &&
+          ((direction === 'inbound' && channel.status !== 'connected') ||
+            (parsed.fromMe && channel.status === 'connecting'));
+
+        if (shouldAutoConnect || discoveredOwnerPhone) {
           effectiveChannel = await commRepository.upsertChannel({
             ...channel,
-            status: 'connected',
-            last_error_code: null,
-            last_error_message: null,
-            last_checked_at: timestamp,
+            phone_e164: channel.phone_e164 || discoveredOwnerPhone || null,
+            status: shouldAutoConnect ? 'connected' : channel.status,
+            last_error_code: shouldAutoConnect ? null : channel.last_error_code,
+            last_error_message: shouldAutoConnect ? null : channel.last_error_message,
+            last_checked_at: shouldAutoConnect ? timestamp : channel.last_checked_at,
             updated_at: timestamp
           });
-          await writeAudit({
-            organizationId: channel.organization_id,
-            actor: null,
-            action: 'comm.webhook.evolution.auto_connected',
-            resourceType: 'comm_channel',
-            resourceId: channel.id,
-            details: {
-              previousStatus: channel.status,
-              newStatus: 'connected',
-              reason: 'inbound_message_received'
-            },
-            ip: params.ip
-          });
+          if (shouldAutoConnect) {
+            await writeAudit({
+              organizationId: channel.organization_id,
+              actor: null,
+              action: 'comm.webhook.evolution.auto_connected',
+              resourceType: 'comm_channel',
+              resourceId: channel.id,
+              details: {
+                previousStatus: channel.status,
+                newStatus: 'connected',
+                reason: direction === 'inbound' ? 'inbound_message_received' : 'outbound_from_me_received'
+              },
+              ip: params.ip
+            });
+          }
         }
 
         let botReplied = false;
@@ -3628,24 +3653,66 @@ export const communicationService = {
           persistedInboundMsg
         ) {
           const effectiveChannelPhone = normalizePhoneE164(
-            String(channel.phone_e164 || parsed.instanceOwnerPhoneE164 || '')
+            String(effectiveChannel.phone_e164 || parsed.instanceOwnerPhoneE164 || '')
           );
-          const isSelfChatMessage =
-            Boolean(effectiveChannelPhone) && effectiveChannelPhone === parsed.phoneE164;
+          const trimmedBody = parsed.body.trim();
+          const activeInternalSession = readActiveInternalBookingSession(
+            contact,
+            conversation.id
+          );
+          const looksLikeInternalTrigger =
+            trimmedBody.startsWith('/') || Boolean(activeInternalSession);
+
+          let isSelfChatMessage =
+            Boolean(effectiveChannelPhone) &&
+            phonesMatchBrazilianFlexible(effectiveChannelPhone, parsed.phoneE164);
+
+          let resolvedContact = contact;
+          const rawLidJid =
+            typeof parsed.rawRemoteJid === 'string' && parsed.rawRemoteJid.endsWith('@lid')
+              ? parsed.rawRemoteJid
+              : parsed.remoteJid.endsWith('@lid')
+                ? parsed.remoteJid
+                : '';
+
+          if (!isSelfChatMessage && rawLidJid) {
+            const contactMeta =
+              contact.metadata_json && typeof contact.metadata_json === 'object'
+                ? (contact.metadata_json as Record<string, unknown>)
+                : null;
+            if (
+              (parsed.ownerLid && parsed.ownerLid === rawLidJid) ||
+              contactMeta?.is_self_chat_lid === true
+            ) {
+              isSelfChatMessage = true;
+            } else if (effectiveChannelPhone && looksLikeInternalTrigger) {
+              const lidMatched = await verifyEvolutionLidMatchesOwnerPhone({
+                channel: effectiveChannel,
+                lidJid: rawLidJid,
+                ownerPhoneE164: effectiveChannelPhone
+              });
+              if (lidMatched) {
+                isSelfChatMessage = true;
+                resolvedContact = await commRepository.upsertContact({
+                  ...contact,
+                  metadata_json: {
+                    ...(contactMeta || {}),
+                    is_self_chat_lid: true
+                  },
+                  updated_at: nowIso()
+                });
+              }
+            }
+          }
 
           if (isSelfChatMessage) {
             const internalConfig = await getBotInternalAccessConfig(channel.organization_id);
             if (internalConfig.enabled && internalConfig.allowSelfChatSlashCommands) {
-              const trimmedBody = parsed.body.trim();
-              const activeInternalSession = readActiveInternalBookingSession(
-                contact,
-                conversation.id
-              );
-              if (trimmedBody.startsWith('/') || activeInternalSession) {
+              if (looksLikeInternalTrigger) {
                 const orgSettings = await commRepository.getSettings(channel.organization_id);
                 const botOutcome = await processInboundBotReply({
                   channel: effectiveChannel,
-                  contact,
+                  contact: resolvedContact,
                   conversation,
                   inboundMessage: persistedInboundMsg,
                   settings: orgSettings,
@@ -3658,7 +3725,40 @@ export const communicationService = {
                 });
                 botReplied = botOutcome.replied;
               }
+            } else if (trimmedBody.startsWith('/')) {
+              await writeAudit({
+                organizationId: channel.organization_id,
+                actor: null,
+                action: 'comm.bot.internal_slash_ignored',
+                resourceType: 'comm_conversation',
+                resourceId: conversation.id,
+                status: 'denied',
+                details: {
+                  channel_id: channel.id,
+                  reason_code: !internalConfig.enabled
+                    ? 'INTERNAL_MODE_DISABLED'
+                    : 'SELF_CHAT_DISABLED'
+                },
+                ip: params.ip
+              });
             }
+          } else if (trimmedBody.startsWith('/')) {
+            await writeAudit({
+              organizationId: channel.organization_id,
+              actor: null,
+              action: 'comm.bot.internal_slash_ignored',
+              resourceType: 'comm_conversation',
+              resourceId: conversation.id,
+              status: 'denied',
+              details: {
+                channel_id: channel.id,
+                reason_code: effectiveChannelPhone
+                  ? 'SELF_CHAT_JID_MISMATCH'
+                  : 'CHANNEL_PHONE_NOT_KNOWN',
+                has_raw_lid: Boolean(rawLidJid)
+              },
+              ip: params.ip
+            });
           }
         }
 

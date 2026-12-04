@@ -100,6 +100,7 @@ export interface InternalBotDataProvider {
   getDayAgenda(params: {
     organizationId: string;
     dateStr: string;
+    timezone?: string;
   }): Promise<InternalAgendaEntry[]>;
   getPeriodSummary(params: {
     organizationId: string;
@@ -165,20 +166,72 @@ function parseJsonObjectSafe(raw: unknown): Record<string, any> {
   return {};
 }
 
+function isMissingDateColumnError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return code === '42703' || code === 'PGRST204' || (msg.includes('date') && msg.includes('does not exist'));
+}
+
+export function extractAppointmentLocalDateAndTime(
+  row: { date?: string | null; start_time?: string | null; end_time?: string | null },
+  fallbackDateStr: string,
+  timezone = 'America/Sao_Paulo'
+): { dateStr: string; startTime: string; endTime: string } {
+  const rawDate = row?.date ? String(row.date).trim().slice(0, 10) : '';
+  const rawStart = String(row?.start_time || '').trim();
+  const rawEnd = String(row?.end_time || '').trim();
+
+  const parseClock = (val: string): { date?: string; time: string } => {
+    if (!val) return { time: '' };
+    if (/^\d{2}:\d{2}(?::\d{2})?$/.test(val)) {
+      return { time: val.slice(0, 5) };
+    }
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) {
+      const local = getLocalDateAndMinutes(timezone, new Date(ms));
+      return { date: local.dateStr, time: minutesToHhMm(local.totalMinutes) };
+    }
+    return { time: val.slice(0, 5) };
+  };
+
+  const parsedStart = parseClock(rawStart);
+  const parsedEnd = parseClock(rawEnd);
+
+  return {
+    dateStr: rawDate || parsedStart.date || fallbackDateStr,
+    startTime: parsedStart.time,
+    endTime: parsedEnd.time
+  };
+}
+
 const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
-  async getDayAgenda({ organizationId, dateStr }) {
+  async getDayAgenda({ organizationId, dateStr, timezone = 'America/Sao_Paulo' }) {
     if (!isBackendSupabaseConfigured()) return [];
 
-    const [apptRes, svcRes, barberRes] = await Promise.all([
-      supabaseAdmin
+    let apptRes = await supabaseAdmin
+      .from('appointments')
+      .select('*')
+      .eq('barbershop_id', organizationId)
+      .eq('date', dateStr)
+      .order('start_time', { ascending: true });
+
+    if (apptRes.error && isMissingDateColumnError(apptRes.error)) {
+      const prevDay = addDaysToIsoDate(dateStr, -1);
+      const nextDay = addDaysToIsoDate(dateStr, 2);
+      apptRes = await supabaseAdmin
         .from('appointments')
         .select('*')
         .eq('barbershop_id', organizationId)
-        .eq('date', dateStr)
-        .order('start_time', { ascending: true }),
+        .gte('start_time', `${prevDay}T00:00:00Z`)
+        .lt('start_time', `${nextDay}T00:00:00Z`)
+        .order('start_time', { ascending: true });
+    }
+
+    const [svcRes, barberRes] = await Promise.all([
       supabaseAdmin
         .from('services')
-        .select('id, name, price')
+        .select('id, name, price, duration_minutes')
         .eq('barbershop_id', organizationId),
       supabaseAdmin
         .from('barbers')
@@ -187,7 +240,11 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
     ]);
 
     if (apptRes.error) throw apptRes.error;
-    const rows = Array.isArray(apptRes.data) ? apptRes.data : [];
+    const rawRows = Array.isArray(apptRes.data) ? apptRes.data : [];
+    const rows = rawRows.filter((r: any) => {
+      const resolved = extractAppointmentLocalDateAndTime(r, dateStr, timezone);
+      return resolved.dateStr === dateStr;
+    });
 
     const clientIds = Array.from(
       new Set(rows.map((r: any) => (r?.client_id ? String(r.client_id) : '')).filter(Boolean))
@@ -209,12 +266,13 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
       }
     }
 
-    const svcMap = new Map<string, { name: string; price: number }>();
+    const svcMap = new Map<string, { name: string; price: number; durationMinutes: number }>();
     for (const s of svcRes.data || []) {
       if (s?.id) {
         svcMap.set(String(s.id), {
           name: String((s as any).name || '').trim() || 'Atendimento',
-          price: Number((s as any).price || 0)
+          price: Number((s as any).price || 0),
+          durationMinutes: Math.max(15, Number((s as any).duration_minutes || 30))
         });
       }
     }
@@ -224,23 +282,31 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
       if (b?.id) barberMap.set(String(b.id), String((b as any).name || '').trim() || 'Equipe');
     }
 
-    return rows.map((r: any) => {
-      const svc = r?.service_id ? svcMap.get(String(r.service_id)) : null;
-      const client = r?.client_id ? clientMap.get(String(r.client_id)) : null;
-      const barberName = r?.barber_id ? barberMap.get(String(r.barber_id)) || 'Equipe' : 'Equipe';
-      return {
-        id: String(r.id),
-        dateStr: String(r.date || dateStr),
-        startTime: String(r.start_time || '').slice(0, 5),
-        endTime: String(r.end_time || '').slice(0, 5),
-        status: String(r.status || 'scheduled'),
-        professionalName: barberName,
-        serviceName: svc?.name || 'Atendimento',
-        servicePrice: svc?.price || 0,
-        clientName: client?.name || 'Cliente',
-        clientPhone: client?.phone || ''
-      };
-    });
+    return rows
+      .map((r: any) => {
+        const svc = r?.service_id ? svcMap.get(String(r.service_id)) : null;
+        const client = r?.client_id ? clientMap.get(String(r.client_id)) : null;
+        const barberName = r?.barber_id ? barberMap.get(String(r.barber_id)) || 'Equipe' : 'Equipe';
+        const resolved = extractAppointmentLocalDateAndTime(r, dateStr, timezone);
+        let endTime = resolved.endTime;
+        if (!endTime && resolved.startTime && svc?.durationMinutes) {
+          const startMin = parseHhMmToMinutesSafe(resolved.startTime, -1);
+          if (startMin >= 0) endTime = minutesToHhMm(startMin + svc.durationMinutes);
+        }
+        return {
+          id: String(r.id),
+          dateStr: resolved.dateStr,
+          startTime: resolved.startTime,
+          endTime,
+          status: String(r.status || 'scheduled'),
+          professionalName: barberName,
+          serviceName: svc?.name || 'Atendimento',
+          servicePrice: svc?.price || 0,
+          clientName: client?.name || String(r?.customer_name || '').trim() || 'Cliente',
+          clientPhone: client?.phone || String(r?.customer_phone || '').trim() || ''
+        };
+      })
+      .sort((a, b) => a.startTime.localeCompare(b.startTime));
   },
 
   async getPeriodSummary({ organizationId, startDateStr, endDateStr, timezone }) {
@@ -265,13 +331,25 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
       };
     }
 
-    const [apptRes, svcRes, barberRes, expRes, settingsRes] = await Promise.all([
-      supabaseAdmin
+    let apptRes = await supabaseAdmin
+      .from('appointments')
+      .select('*')
+      .eq('barbershop_id', organizationId)
+      .gte('date', startDateStr)
+      .lte('date', endDateStr);
+
+    if (apptRes.error && isMissingDateColumnError(apptRes.error)) {
+      const prevDay = addDaysToIsoDate(startDateStr, -1);
+      const nextDay = addDaysToIsoDate(endDateStr, 2);
+      apptRes = await supabaseAdmin
         .from('appointments')
         .select('*')
         .eq('barbershop_id', organizationId)
-        .gte('date', startDateStr)
-        .lte('date', endDateStr),
+        .gte('start_time', `${prevDay}T00:00:00Z`)
+        .lt('start_time', `${nextDay}T00:00:00Z`);
+    }
+
+    const [svcRes, barberRes, expRes, settingsRes] = await Promise.all([
       supabaseAdmin
         .from('services')
         .select('id, name, price')
@@ -296,13 +374,16 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
 
     if (apptRes.error) throw apptRes.error;
 
-    const allAppointments = Array.isArray(apptRes.data) ? apptRes.data : [];
+    const allAppointments = (Array.isArray(apptRes.data) ? apptRes.data : []).filter((r: any) => {
+      const resolved = extractAppointmentLocalDateAndTime(r, startDateStr, timezone);
+      return resolved.dateStr >= startDateStr && resolved.dateStr <= endDateStr;
+    });
     const allServices = Array.isArray(svcRes.data) ? svcRes.data : [];
     const allBarbers = Array.isArray(barberRes.data) ? barberRes.data : [];
     const allExpenses = Array.isArray(expRes.data) ? expRes.data : [];
 
     const barberIds = allBarbers.map((b: any) => String(b.id));
-    const barbersMetaMap = await cloudNicheDb.getBarbersMetadataMap(barberIds);
+    const barbersMetaMap = await cloudNicheDb.getBarbersMetadataMap(barberIds).catch(() => ({} as Record<string, any>));
     const enrichedBarbers = allBarbers.map((b: any) => ({
       id: String(b.id),
       name: String(b.name || 'Profissional'),
@@ -326,7 +407,7 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
         cancelledCount += 1;
         continue;
       }
-      if (st === 'scheduled') {
+      if (st === 'scheduled' || st === 'pending') {
         scheduledCount += 1;
         continue;
       }
@@ -370,35 +451,39 @@ const defaultSupabaseInternalDataProvider: InternalBotDataProvider = {
       .filter((b) => b.count > 0 || b.revenue > 0)
       .sort((a, b) => b.revenue - a.revenue || b.count - a.count);
 
-    // Also include Digital Menu & Virtual Store orders when present
-    const rawConfig = settingsRes.data ? parseJsonObjectSafe((settingsRes.data as any).config) : {};
-    const menuData = getDigitalMenuFromConfig(rawConfig, null);
-    const storeData = getVirtualStoreFromConfig(rawConfig, null);
-
     let deliveryOrdersCount = 0;
     let deliveryRevenue = 0;
-    for (const ord of menuData.orders || []) {
-      if (!ord || ord.status === 'cancelled') continue;
-      const createdMs = Date.parse(ord.createdAt);
-      if (!Number.isFinite(createdMs)) continue;
-      const localDate = getLocalDateAndMinutes(timezone, new Date(createdMs)).dateStr;
-      if (localDate >= startDateStr && localDate <= endDateStr) {
-        deliveryOrdersCount += 1;
-        deliveryRevenue += Number(ord.totalAmount || 0);
-      }
-    }
-
     let storeOrdersCount = 0;
     let storeRevenue = 0;
-    for (const ord of storeData.orders || []) {
-      if (!ord || ord.status === 'cancelled') continue;
-      const createdMs = Date.parse(ord.createdAt);
-      if (!Number.isFinite(createdMs)) continue;
-      const localDate = getLocalDateAndMinutes(timezone, new Date(createdMs)).dateStr;
-      if (localDate >= startDateStr && localDate <= endDateStr) {
-        storeOrdersCount += 1;
-        storeRevenue += Number(ord.totalAmount || 0);
+
+    try {
+      const rawConfig = settingsRes.data ? parseJsonObjectSafe((settingsRes.data as any).config) : {};
+      const menuData = getDigitalMenuFromConfig(rawConfig, null);
+      const storeData = getVirtualStoreFromConfig(rawConfig, null);
+
+      for (const ord of menuData.orders || []) {
+        if (!ord || ord.status === 'cancelled') continue;
+        const createdMs = Date.parse(ord.createdAt);
+        if (!Number.isFinite(createdMs)) continue;
+        const localDate = getLocalDateAndMinutes(timezone, new Date(createdMs)).dateStr;
+        if (localDate >= startDateStr && localDate <= endDateStr) {
+          deliveryOrdersCount += 1;
+          deliveryRevenue += Number(ord.totalAmount || 0);
+        }
       }
+
+      for (const ord of storeData.orders || []) {
+        if (!ord || ord.status === 'cancelled') continue;
+        const createdMs = Date.parse(ord.createdAt);
+        if (!Number.isFinite(createdMs)) continue;
+        const localDate = getLocalDateAndMinutes(timezone, new Date(createdMs)).dateStr;
+        if (localDate >= startDateStr && localDate <= endDateStr) {
+          storeOrdersCount += 1;
+          storeRevenue += Number(ord.totalAmount || 0);
+        }
+      }
+    } catch {
+      // Never fail period summary if optional storefront config is malformed
     }
 
     const netProfit = serviceRevenue - totalCommissions - (totalExpenses - totalDraws);
@@ -747,11 +832,11 @@ export function parseInternalCommand(
 
   // Results command
   const resMatch = withoutSlash.match(
-    /^(?:resultados?|faturamento|resumo)\b\s*(.*)$/i
+    /^(?:resultados?|faturamento|resumo|vendas|caixa)\b\s*(.*)$/i
   );
   if (resMatch) {
     let arg = String(resMatch[1] || '').trim();
-    arg = arg.replace(/^(?:do|de|da)\s+/i, '').trim();
+    arg = arg.replace(/^(?:do|de|da|dos|das|para|no|na|em)\s+/i, '').trim();
     return { kind: 'results', rawArg: arg };
   }
 
@@ -761,7 +846,7 @@ export function parseInternalCommand(
   );
   if (agendaMatch) {
     let arg = String(agendaMatch[1] || '').trim();
-    arg = arg.replace(/^(?:para|de|do|da)\s+/i, '').trim();
+    arg = arg.replace(/^(?:para|de|do|da|dos|das|no|na|em)\s+/i, '').trim();
     return { kind: 'agenda', rawArg: arg };
   }
 
@@ -771,7 +856,8 @@ export function parseInternalCommand(
     norm === 'novo agendamento' ||
     norm === 'agendar cliente' ||
     norm === 'agendar horario' ||
-    norm === 'marcar cliente'
+    norm === 'marcar cliente' ||
+    (startsWithSlash && /^agendar\b/.test(norm))
   ) {
     return { kind: 'book' };
   }
@@ -1694,7 +1780,8 @@ export async function handleInternalBotTurn(params: {
 
         const entries = await getInternalDataProvider().getDayAgenda({
           organizationId: context.organizationId,
-          dateStr: target.dateStr
+          dateStr: target.dateStr,
+          timezone
         });
 
         return {

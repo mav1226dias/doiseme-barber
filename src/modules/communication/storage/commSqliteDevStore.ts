@@ -1081,6 +1081,31 @@ export const commSqliteDevStore = {
     return Number(row?.total || 0);
   },
 
+  hasRecentAutomationOutboundBody(
+    organizationId: string,
+    conversationId: string,
+    body: string,
+    windowMs = 120_000
+  ): boolean {
+    const cleanBody = String(body || '').trim();
+    if (!cleanBody) return false;
+    const sinceIso = new Date(Date.now() - Math.max(5_000, windowMs)).toISOString();
+    const db = getLocalDevDb();
+    const rows = db
+      .prepare(
+        `SELECT body FROM comm_messages
+         WHERE organization_id = ?
+           AND conversation_id = ?
+           AND direction = 'outbound'
+           AND actor_type = 'automation'
+           AND created_at >= ?
+         ORDER BY created_at DESC
+         LIMIT 20`
+      )
+      .all(organizationId, conversationId, sinceIso) as Array<{ body?: string }>;
+    return rows.some((r) => String(r?.body || '').trim() === cleanBody);
+  },
+
   recordEventIdempotent(record: CommEvent): { created: boolean; event: CommEvent } {
     const db = getLocalDevDb();
     const existing = db

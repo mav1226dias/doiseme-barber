@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import { commSqliteDevStore } from '../src/modules/communication/storage/commSqliteDevStore.js';
+import { commRepository } from '../src/modules/communication/storage/commRepository.js';
 import { communicationService } from '../src/modules/communication/core/communicationService.js';
 import {
   setBotBookingProviderForTests,
@@ -10,6 +11,7 @@ import {
 } from '../src/modules/communication/core/botEngine.js';
 import { parseTypedDateToIso } from '../src/modules/communication/core/botBookingFlow.js';
 import {
+  extractAppointmentLocalDateAndTime,
   parseInternalPeriodInput,
   parseInternalSingleDate,
   setInternalBotDataProviderForTests
@@ -264,6 +266,21 @@ describe('Communication Hub — Internal Company Bot Mode, Self-Chat / Commands 
     assert.equal(parseTypedDateToIso('15/12', todayIso), null);
     assert.equal(parseTypedDateToIso('15/12/26', todayIso), null);
     assert.equal(parseTypedDateToIso('15/12/2026', todayIso), '2026-12-15');
+
+    // Appointment date/time extractor handles plain HH:MM and UTC ISO timestamps in local timezone
+    const plainClock = extractAppointmentLocalDateAndTime(
+      { date: '2026-12-03', start_time: '14:30:00', end_time: '15:15:00' },
+      '2026-12-03',
+      'America/Sao_Paulo'
+    );
+    assert.deepEqual(plainClock, { dateStr: '2026-12-03', startTime: '14:30', endTime: '15:15' });
+
+    const isoTimestamp = extractAppointmentLocalDateAndTime(
+      { start_time: '2026-12-04T01:30:00.000Z', end_time: '2026-12-04T02:15:00.000Z' },
+      '2026-12-04',
+      'America/Sao_Paulo'
+    );
+    assert.deepEqual(isoTimestamp, { dateStr: '2026-12-03', startTime: '22:30', endTime: '23:15' });
   });
 
   it('3. allows authorized manager & staff numbers with role permissions, handles 6-step /agendar with client phone/name, and blocks unauthorized users', async () => {
@@ -618,5 +635,313 @@ describe('Communication Hub — Internal Company Bot Mode, Self-Chat / Commands 
     assert.equal(selfRes.botReplied, true);
     assert.equal(sent.length, 2);
     assert.match(sent[1].text, /R\$ 320,00/);
+  });
+
+  it('5. tolerates Brazil 9th-digit mismatch on authorized & self-chat phones and blocks serverless echo loops via repository history', async () => {
+    setBotOrganizationContextLoaderForTests(async (orgId) => makeBarberContext(orgId));
+    setInternalBotDataProviderForTests({
+      async getDayAgenda({ dateStr }) {
+        return [
+          {
+            id: 'ag-br9-1',
+            dateStr,
+            startTime: '15:00',
+            endTime: '15:45',
+            status: 'confirmed',
+            professionalName: 'Rafael Tesoura',
+            serviceName: 'Corte Degradê',
+            servicePrice: 65,
+            clientName: 'Carlos Eduardo',
+            clientPhone: '41988887777'
+          }
+        ];
+      },
+      async getPeriodSummary({ startDateStr, endDateStr }) {
+        return {
+          startDateStr,
+          endDateStr,
+          totalAppointments: 2,
+          completedOrConfirmedCount: 2,
+          scheduledCount: 0,
+          cancelledCount: 0,
+          serviceRevenue: 130,
+          totalCommissions: 65,
+          totalExpenses: 0,
+          totalDraws: 0,
+          netProfit: 65,
+          deliveryOrdersCount: 0,
+          deliveryRevenue: 0,
+          storeOrdersCount: 0,
+          storeRevenue: 0,
+          appointmentsByBarber: []
+        };
+      }
+    });
+
+    await communicationService.updateBotInternalAccess(orgAdmin, {
+      enabled: true,
+      allowSelfChatSlashCommands: true,
+      authorizedNumbers: [
+        { name: 'Gestor Paraná', phoneE164: '41988887777', role: 'manager', active: true }
+      ]
+    });
+
+    const webhookSecret = 'whsec_br9_echo_123456';
+    const ch = await communicationService.createChannel(orgAdmin, {
+      provider: 'evolution',
+      display_name: 'WhatsApp BR9',
+      phone: '41999998888',
+      external_instance_id: 'comm_br9_01',
+      webhook_secret: webhookSecret
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_br9_01',
+        date_time: new Date().toISOString(),
+        data: { state: 'open' }
+      }
+    });
+
+    const sent: Array<{ number: string; text: string }> = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        sent.push({ number: parsed.number, text: parsed.text });
+        return makeJsonResponse({ key: { id: `BR9_MSG_${sent.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    // A) Authorized manager registered WITH 9th digit (5541988887777), WhatsApp sends WITHOUT 9th digit (554188887777)
+    const authRes = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_br9_01',
+        date_time: new Date().toISOString(),
+        data: {
+          key: { remoteJid: '554188887777@s.whatsapp.net', fromMe: false, id: 'BR9_AUTH_IN_1' },
+          message: { conversation: '/agenda hoje' }
+        }
+      }
+    });
+    assert.equal(authRes.botReplied, true);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /Carlos Eduardo/);
+
+    // B) Self-chat where channel phone has 9th digit (5541999998888) and remoteJid lacks 9th digit (554199998888)
+    const selfBr9Res = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_br9_01',
+        date_time: new Date().toISOString(),
+        data: {
+          key: { remoteJid: '554199998888@s.whatsapp.net', fromMe: true, id: 'BR9_SELF_1' },
+          message: { conversation: '/resultado hoje' }
+        }
+      }
+    });
+    assert.equal(selfBr9Res.botReplied, true);
+    assert.equal(sent.length, 2);
+    assert.match(sent[1].text, /R\$ 130,00/);
+
+    // C) Simulate serverless cold lambda where recentBotOutboundCache does NOT have the body and external_message_id was not saved yet,
+    //    but commRepository already has a recent outbound automation message with the same body
+    const convs = await commRepository.listConversations(orgAdmin.organizationId);
+    const selfConv = convs.find((c) => c.channel_id === ch.id && c.last_outbound_at);
+    assert.ok(selfConv);
+    const coldBotBody = '*Doiseme Barber Shop*\n\n1️⃣ Agendar horário';
+    await commRepository.insertMessageIdempotent({
+      id: 'cold-lambda-bot-msg-1',
+      organization_id: orgAdmin.organizationId,
+      conversation_id: selfConv.id,
+      channel_id: ch.id,
+      contact_id: selfConv.contact_id,
+      provider: 'evolution',
+      external_message_id: null,
+      direction: 'outbound',
+      message_type: 'text',
+      body: coldBotBody,
+      template_name: null,
+      template_category: null,
+      status: 'sent',
+      error_code: null,
+      error_message: null,
+      actor_type: 'automation',
+      actor_user_id: null,
+      idempotency_key: 'cold-lambda-bot-msg-1',
+      metadata_json: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    });
+
+    const coldEchoRes = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_br9_01',
+        date_time: new Date().toISOString(),
+        data: {
+          key: {
+            remoteJid: '554199998888@s.whatsapp.net',
+            fromMe: true,
+            id: 'ECHO_UNSAVED_EXT_ID_99'
+          },
+          message: { conversation: coldBotBody }
+        }
+      }
+    });
+    assert.equal(coldEchoRes.botReplied, false);
+    assert.equal(sent.length, 2);
+  });
+
+  it('6. resolves Evolution v2 @lid self-chat without remoteJidAlt via /chat/whatsappNumbers, caches flag, and replies to owner phone', async () => {
+    setBotOrganizationContextLoaderForTests(async (orgId) => makeBarberContext(orgId));
+    setInternalBotDataProviderForTests({
+      async getDayAgenda({ dateStr }) {
+        return [
+          {
+            id: 'ag-lid-1',
+            dateStr,
+            startTime: '11:00',
+            endTime: '11:45',
+            status: 'scheduled',
+            professionalName: 'Lucas Navalha',
+            serviceName: 'Barba Terapia',
+            servicePrice: 45,
+            clientName: 'Marcos Vinícius',
+            clientPhone: '11990001122'
+          }
+        ];
+      },
+      async getPeriodSummary({ startDateStr, endDateStr }) {
+        return {
+          startDateStr,
+          endDateStr,
+          totalAppointments: 1,
+          completedOrConfirmedCount: 1,
+          scheduledCount: 0,
+          cancelledCount: 0,
+          serviceRevenue: 45,
+          totalCommissions: 22.5,
+          totalExpenses: 0,
+          totalDraws: 0,
+          netProfit: 22.5,
+          deliveryOrdersCount: 0,
+          deliveryRevenue: 0,
+          storeOrdersCount: 0,
+          storeRevenue: 0,
+          appointmentsByBarber: []
+        };
+      }
+    });
+
+    await communicationService.updateBotInternalAccess(orgAdmin, {
+      enabled: true,
+      allowSelfChatSlashCommands: true,
+      authorizedNumbers: []
+    });
+
+    const webhookSecret = 'whsec_lid_self_123456';
+    const ch = await communicationService.createChannel(orgAdmin, {
+      provider: 'evolution',
+      display_name: 'WhatsApp LID Self',
+      phone: '11911110000',
+      external_instance_id: 'comm_lid_01',
+      webhook_secret: webhookSecret
+    });
+
+    await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'connection.update',
+        instance: 'comm_lid_01',
+        date_time: new Date().toISOString(),
+        data: { state: 'open' }
+      }
+    });
+
+    let lidLookupCalls = 0;
+    const sent: Array<{ number: string; text: string }> = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/chat/whatsappNumbers/')) {
+        lidLookupCalls += 1;
+        return makeJsonResponse([
+          {
+            exists: true,
+            jid: '5511911110000@s.whatsapp.net',
+            lid: '198765432109876@lid',
+            number: '5511911110000'
+          }
+        ]);
+      }
+      if (url.includes('/message/sendText/')) {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        sent.push({ number: parsed.number, text: parsed.text });
+        return makeJsonResponse({ key: { id: `LID_REPLY_${sent.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    // Turn 1: Evolution sends @lid without remoteJidAlt
+    const turn1 = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_lid_01',
+        date_time: new Date().toISOString(),
+        data: {
+          key: {
+            remoteJid: '198765432109876@lid',
+            fromMe: true,
+            id: 'LID_SELF_1'
+          },
+          message: { conversation: '/agenda hoje' }
+        }
+      }
+    });
+
+    assert.equal(turn1.botReplied, true);
+    assert.equal(lidLookupCalls, 1);
+    assert.equal(sent.length, 1);
+    // Must send to resolved owner phone E164 instead of raw @lid
+    assert.equal(sent[0].number, '5511911110000');
+    assert.match(sent[0].text, /Marcos Vinícius/);
+
+    // Turn 2: Cached contact.metadata_json.is_self_chat_lid skips extra /chat/whatsappNumbers lookup
+    const turn2 = await communicationService.processEvolutionWebhook({
+      channelId: ch.id,
+      incomingSecret: webhookSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_lid_01',
+        date_time: new Date().toISOString(),
+        data: {
+          key: {
+            remoteJid: '198765432109876@lid',
+            fromMe: true,
+            id: 'LID_SELF_2'
+          },
+          message: { conversation: '/resultado hoje' }
+        }
+      }
+    });
+
+    assert.equal(turn2.botReplied, true);
+    assert.equal(lidLookupCalls, 1);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].number, '5511911110000');
+    assert.match(sent[1].text, /R\$ 45,00/);
   });
 });

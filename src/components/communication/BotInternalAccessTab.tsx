@@ -132,6 +132,58 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
     void loadConfig();
   }, [loadConfig]);
 
+  const persistConfig = useCallback(
+    async (
+      nextState: {
+        enabled: boolean;
+        allowSelfChatSlashCommands: boolean;
+        authorizedNumbers: InternalBotAuthorizedNumber[];
+      },
+      successMsg?: string
+    ) => {
+      if (!permissions.canManageSettings) return;
+      setSaving(true);
+      try {
+        const saved = await communicationApi.updateBotInternalAccess(nextState);
+        applyConfig(saved);
+        if (successMsg) toast.success(successMsg);
+      } catch (err) {
+        setDirty(true);
+        const parsed = extractCommApiError(err, 'Erro ao salvar Modo Empresa do bot.');
+        toast.error(parsed.message);
+      } finally {
+        setSaving(false);
+      }
+    },
+    [applyConfig, permissions.canManageSettings]
+  );
+
+  const handleToggleEnabled = (nextEnabled: boolean) => {
+    setEnabled(nextEnabled);
+    setDirty(true);
+    void persistConfig(
+      {
+        enabled: nextEnabled,
+        allowSelfChatSlashCommands,
+        authorizedNumbers
+      },
+      nextEnabled ? 'Modo Empresa ativado e salvo.' : 'Modo Empresa desativado e salvo.'
+    );
+  };
+
+  const handleToggleSelfChat = (nextAllowSelfChat: boolean) => {
+    setAllowSelfChatSlashCommands(nextAllowSelfChat);
+    setDirty(true);
+    void persistConfig(
+      {
+        enabled,
+        allowSelfChatSlashCommands: nextAllowSelfChat,
+        authorizedNumbers
+      },
+      'Preferência de autoatendimento com "/" salva.'
+    );
+  };
+
   const handleAddAuthorizedNumber = () => {
     if (!permissions.canManageSettings) return;
     const normalizedPhone = normalizeBrazilPhoneInput(newPhone);
@@ -139,7 +191,12 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
       toast.error('Informe um número de WhatsApp válido com DDD (ex.: 11 99999-8888).');
       return;
     }
-    if (authorizedNumbers.some((item) => item.phoneE164 === normalizedPhone)) {
+    const coreMatch = (a: string, b: string) => {
+      const da = a.replace(/\D/g, '').replace(/^55/, '');
+      const db = b.replace(/\D/g, '').replace(/^55/, '');
+      return a === b || (da.length >= 10 && db.length >= 10 && da.slice(0, 2) === db.slice(0, 2) && da.slice(-8) === db.slice(-8));
+    };
+    if (authorizedNumbers.some((item) => coreMatch(item.phoneE164, normalizedPhone))) {
       toast.error('Este número já está na lista de números autorizados.');
       return;
     }
@@ -157,53 +214,70 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
       createdAt: new Date().toISOString()
     };
 
-    setAuthorizedNumbers((prev) => [...prev, entry]);
+    const nextNumbers = [...authorizedNumbers, entry];
+    setAuthorizedNumbers(nextNumbers);
     setNewName('');
     setNewPhone('');
     setDirty(true);
-    toast.success('Número adicionado à lista. Clique em "Salvar Modo Empresa" para confirmar.');
+    void persistConfig(
+      {
+        enabled,
+        allowSelfChatSlashCommands,
+        authorizedNumbers: nextNumbers
+      },
+      enabled
+        ? 'Número adicionado e salvo no Modo Empresa.'
+        : 'Número adicionado e salvo! Lembre-se de ativar "Ativar comandos internos no bot" acima.'
+    );
   };
 
   const handleToggleEntryActive = (id: string) => {
     if (!permissions.canManageSettings) return;
-    setAuthorizedNumbers((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, active: !item.active } : item))
+    const nextNumbers = authorizedNumbers.map((item) =>
+      item.id === id ? { ...item, active: !item.active } : item
     );
+    setAuthorizedNumbers(nextNumbers);
     setDirty(true);
+    void persistConfig(
+      { enabled, allowSelfChatSlashCommands, authorizedNumbers: nextNumbers },
+      'Status do número atualizado e salvo.'
+    );
   };
 
   const handleChangeEntryRole = (id: string, role: InternalBotRole) => {
     if (!permissions.canManageSettings) return;
-    setAuthorizedNumbers((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, role } : item))
+    const nextNumbers = authorizedNumbers.map((item) =>
+      item.id === id ? { ...item, role } : item
     );
+    setAuthorizedNumbers(nextNumbers);
     setDirty(true);
+    void persistConfig(
+      { enabled, allowSelfChatSlashCommands, authorizedNumbers: nextNumbers },
+      'Permissão atualizada e salva.'
+    );
   };
 
   const handleRemoveEntry = (id: string) => {
     if (!permissions.canManageSettings) return;
-    setAuthorizedNumbers((prev) => prev.filter((item) => item.id !== id));
+    const nextNumbers = authorizedNumbers.filter((item) => item.id !== id);
+    setAuthorizedNumbers(nextNumbers);
     setDirty(true);
+    void persistConfig(
+      { enabled, allowSelfChatSlashCommands, authorizedNumbers: nextNumbers },
+      'Número removido e configuração salva.'
+    );
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!permissions.canManageSettings) return;
-    setSaving(true);
-    try {
-      const saved = await communicationApi.updateBotInternalAccess({
+    await persistConfig(
+      {
         enabled,
         allowSelfChatSlashCommands,
         authorizedNumbers
-      });
-      applyConfig(saved);
-      toast.success('Modo Empresa do bot salvo com sucesso.');
-    } catch (err) {
-      const parsed = extractCommApiError(err, 'Erro ao salvar Modo Empresa do bot.');
-      toast.error(parsed.message);
-    } finally {
-      setSaving(false);
-    }
+      },
+      'Modo Empresa do bot salvo com sucesso.'
+    );
   };
 
   const handleCopyCommand = async (cmd: string) => {
@@ -261,9 +335,13 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
               </p>
             </div>
 
-            {dirty && (
+            {dirty ? (
               <span className="text-xs font-semibold text-amber-700 dark:text-amber-300 shrink-0">
-                Alterações não salvas
+                {saving ? 'Salvando no servidor...' : 'Alterações pendentes'}
+              </span>
+            ) : (
+              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                Salvo no servidor
               </span>
             )}
           </div>
@@ -273,10 +351,8 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
               <input
                 type="checkbox"
                 checked={enabled}
-                onChange={(e) => {
-                  setEnabled(e.target.checked);
-                  setDirty(true);
-                }}
+                disabled={saving}
+                onChange={(e) => handleToggleEnabled(e.target.checked)}
                 className="rounded border-gray-300 mt-0.5"
               />
               <span className="space-y-1 text-xs">
@@ -293,10 +369,8 @@ export default function BotInternalAccessTab({ permissions }: BotInternalAccessT
               <input
                 type="checkbox"
                 checked={allowSelfChatSlashCommands}
-                onChange={(e) => {
-                  setAllowSelfChatSlashCommands(e.target.checked);
-                  setDirty(true);
-                }}
+                disabled={saving}
+                onChange={(e) => handleToggleSelfChat(e.target.checked)}
                 className="rounded border-gray-300 mt-0.5"
               />
               <span className="space-y-1 text-xs">

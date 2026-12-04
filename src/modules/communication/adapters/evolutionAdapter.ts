@@ -544,8 +544,10 @@ export type ParsedEvolutionWebhookEvent =
       instanceName: string | null;
       externalMessageId: string;
       remoteJid: string;
+      rawRemoteJid?: string;
       phoneE164: string;
       instanceOwnerPhoneE164?: string | null;
+      ownerLid?: string | null;
       fromMe: boolean;
       isGroupOrBroadcast: boolean;
       pushName: string;
@@ -763,6 +765,8 @@ export function parseEvolutionWebhookPayload(
       typeof key.remoteJidAlt === 'string' ? key.remoteJidAlt.trim() : '',
       typeof key.senderPn === 'string' ? key.senderPn.trim() : '',
       typeof msgRecord.senderPn === 'string' ? msgRecord.senderPn.trim() : '',
+      typeof key.participantPn === 'string' ? key.participantPn.trim() : '',
+      typeof msgRecord.participantPn === 'string' ? msgRecord.participantPn.trim() : '',
       typeof key.participant === 'string' && !key.participant.endsWith('@lid') ? key.participant.trim() : '',
       typeof key.participantAlt === 'string' ? key.participantAlt.trim() : '',
       rawRemoteJid
@@ -794,9 +798,19 @@ export function parseEvolutionWebhookPayload(
     const externalMessageId = rawMsgId || `gen_${fallbackId}`;
 
     const rawSenderJid = typeof payload.sender === 'string' ? payload.sender.trim() : '';
-    const instanceOwnerPhoneE164 = rawSenderJid
-      ? normalizePhoneE164(rawSenderJid.split('@')[0].split(':')[0]) || null
-      : null;
+    const instanceOwnerPhoneE164 =
+      rawSenderJid && !rawSenderJid.endsWith('@lid')
+        ? normalizePhoneE164(rawSenderJid.split('@')[0].split(':')[0]) || null
+        : null;
+
+    const ownerLidCandidates = [
+      rawSenderJid.endsWith('@lid') ? rawSenderJid : '',
+      typeof key.senderLid === 'string' ? key.senderLid.trim() : '',
+      typeof msgRecord.senderLid === 'string' ? msgRecord.senderLid.trim() : '',
+      typeof payload.senderLid === 'string' ? payload.senderLid.trim() : '',
+      typeof data.ownerLid === 'string' ? data.ownerLid.trim() : '',
+      typeof rawInstanceObj?.ownerLid === 'string' ? rawInstanceObj.ownerLid.trim() : ''
+    ].filter((c) => Boolean(c) && c.endsWith('@lid'));
 
     return {
       kind: 'message_upsert',
@@ -804,8 +818,10 @@ export function parseEvolutionWebhookPayload(
       instanceName,
       externalMessageId,
       remoteJid: resolvedReplyJid || rawRemoteJid,
+      rawRemoteJid,
       phoneE164,
       instanceOwnerPhoneE164,
+      ownerLid: ownerLidCandidates[0] || null,
       fromMe,
       isGroupOrBroadcast,
       pushName: String(msgRecord.pushName || '').trim().slice(0, 120),
@@ -1948,4 +1964,66 @@ export async function diagnoseEvolutionChannel(
     recommendedAction: firstIssue ? firstIssue.message : 'Canal pronto para envio e recebimento via Evolution API v2.'
   };
 }
+
+/**
+ * Best-effort lookup to verify whether an incoming `@lid` self-chat JID belongs to the instance's own number.
+ * Never throws; returns false on network/config failure so normal webhook ingestion never breaks.
+ */
+export async function verifyEvolutionLidMatchesOwnerPhone(params: {
+  channel: CommChannelRecord;
+  lidJid: string;
+  ownerPhoneE164: string;
+}): Promise<boolean> {
+  const cleanLid = String(params.lidJid || '').trim();
+  const cleanPhone = normalizePhoneE164(params.ownerPhoneE164);
+  if (!cleanLid.endsWith('@lid') || !cleanPhone) return false;
+
+  const credResult = resolveChannelEvolutionCredentials(params.channel);
+  const instanceName = params.channel.external_instance_id?.trim() || '';
+  if (!credResult.ok || !instanceName || isLegacyInstanceName(instanceName)) {
+    return false;
+  }
+
+  try {
+    const numCheck = await evolutionRequest(
+      credResult.credentials,
+      `/chat/whatsappNumbers/${encodeURIComponent(instanceName)}`,
+      {
+        method: 'POST',
+        body: { numbers: [cleanPhone] },
+        timeoutMs: 4000
+      }
+    );
+    if (numCheck.ok && Array.isArray(numCheck.data)) {
+      for (const item of numCheck.data) {
+        const lidCandidate = String(item?.lid || item?.jidLid || '').trim();
+        if (lidCandidate && lidCandidate === cleanLid) {
+          return true;
+        }
+      }
+    }
+
+    const contactCheck = await evolutionRequest(
+      credResult.credentials,
+      `/chat/findContacts/${encodeURIComponent(instanceName)}`,
+      {
+        method: 'POST',
+        body: { where: { id: cleanLid } },
+        timeoutMs: 4000
+      }
+    );
+    if (contactCheck.ok && Array.isArray(contactCheck.data)) {
+      const first = contactCheck.data[0];
+      const remoteCandidate = String(first?.remoteJidAlt || first?.jid || first?.id || '').trim();
+      const digits = normalizePhoneE164(remoteCandidate.split('@')[0].split(':')[0]);
+      if (digits && digits.slice(-8) === cleanPhone.slice(-8)) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 

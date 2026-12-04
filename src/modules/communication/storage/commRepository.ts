@@ -838,11 +838,11 @@ export const commRepository = {
     return (data as CommMessage) || null;
   },
 
-  async countAutomatedOutboundMessagesSince(
+  countAutomatedOutboundMessagesSince: async (
     organizationId: string,
     contactId: string,
     sinceIso: string
-  ): Promise<number> {
+  ): Promise<number> => {
     if (useForcedLocalDev()) {
       return commSqliteDevStore.countAutomatedOutboundMessagesSince(
         organizationId,
@@ -870,6 +870,47 @@ export const commRepository = {
       );
     }
     return Number(count || 0);
+  },
+
+  async hasRecentAutomationOutboundBody(
+    organizationId: string,
+    conversationId: string,
+    body: string,
+    windowMs = 120_000
+  ): Promise<boolean> {
+    const cleanBody = String(body || '').trim();
+    if (!cleanBody) return false;
+    if (useForcedLocalDev()) {
+      return commSqliteDevStore.hasRecentAutomationOutboundBody(
+        organizationId,
+        conversationId,
+        cleanBody,
+        windowMs
+      );
+    }
+    const sinceIso = new Date(Date.now() - Math.max(5_000, windowMs)).toISOString();
+    const { data, error } = await supabaseAdmin
+      .from('comm_messages')
+      .select('body')
+      .eq('organization_id', organizationId)
+      .eq('conversation_id', conversationId)
+      .eq('direction', 'outbound')
+      .eq('actor_type', 'automation')
+      .gte('created_at', sinceIso)
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    if (error) {
+      return handleSupabaseErrorOrDevFallback('comm_messages', error, () =>
+        commSqliteDevStore.hasRecentAutomationOutboundBody(
+          organizationId,
+          conversationId,
+          cleanBody,
+          windowMs
+        )
+      );
+    }
+    return (data || []).some((row: any) => String(row?.body || '').trim() === cleanBody);
   },
 
   async recordEventIdempotent(record: CommEvent): Promise<{ created: boolean; event: CommEvent }> {
