@@ -123,7 +123,11 @@ export const CreateServiceSchema = z.object({
   price: z.coerce.number().finite().min(0, 'O preço não pode ser negativo.').max(100000, 'Valor acima do limite permitido.'),
   image_url: z.string().max(1000).optional().nullable(),
   imageUrl: z.string().max(1000).optional().nullable(),
-  photo_url: z.string().max(1000).optional().nullable()
+  photo_url: z.string().max(1000).optional().nullable(),
+  is_under_evaluation: z.boolean().optional().default(false),
+  underEvaluation: z.boolean().optional().default(false),
+  max_duration_minutes: z.coerce.number().int().min(5).max(1440).optional().nullable(),
+  maxDurationMinutes: z.coerce.number().int().min(5).max(1440).optional().nullable()
 });
 
 export const UpdateServiceSchema = z.object({
@@ -133,7 +137,11 @@ export const UpdateServiceSchema = z.object({
   price: z.coerce.number().finite().min(0).max(100000).optional(),
   image_url: z.string().max(1000).optional().nullable(),
   imageUrl: z.string().max(1000).optional().nullable(),
-  photo_url: z.string().max(1000).optional().nullable()
+  photo_url: z.string().max(1000).optional().nullable(),
+  is_under_evaluation: z.boolean().optional(),
+  underEvaluation: z.boolean().optional(),
+  max_duration_minutes: z.coerce.number().int().min(5).max(1440).optional().nullable(),
+  maxDurationMinutes: z.coerce.number().int().min(5).max(1440).optional().nullable()
 });
 
 export const CreateExpenseSchema = z.object({

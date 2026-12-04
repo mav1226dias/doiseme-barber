@@ -183,6 +183,26 @@ export default function CommConversationsTab({
     }
   };
 
+  const handleUnlockAi = async () => {
+    if (!selectedConv || !permissions.canHandleHumanTakeover) return;
+    setBusyAction('unlock-ai');
+    try {
+      const res = await communicationApi.unlockConversationAi(selectedConv.id);
+      replaceConversation(res.conversation);
+      await loadConversationDetails(selectedConv.id);
+      toast.success(
+        res.suppressionRemoved
+          ? 'Atendimento por IA desbloqueado (opt-out removido e bot reativado).'
+          : 'Atendimento por IA desbloqueado para esta conversa.'
+      );
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível desbloquear o atendimento por IA.');
+      toast.error(parsed.message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleClose = async () => {
     if (!selectedConv || !permissions.canHandleHumanTakeover) return;
     setBusyAction('close');
@@ -381,19 +401,36 @@ export default function CommConversationsTab({
                         </div>
                       )}
 
-                      {selectedConv.control_state !== 'BOT_ACTIVE' && (
+                      {selectedConv.control_state !== 'BOT_ACTIVE' &&
+                        eligibility?.reasonCode !== 'OPTED_OUT' && (
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleRelease()}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-50"
+                          >
+                            {busyAction === 'release' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Bot className="w-3.5 h-3.5" />
+                            )}
+                            <span>Devolver ao bot</span>
+                          </button>
+                        )}
+
+                      {eligibility?.reasonCode === 'OPTED_OUT' && permissions.canManageConsentAndOptOut && (
                         <button
                           type="button"
                           disabled={busyAction !== null}
-                          onClick={() => void handleRelease()}
+                          onClick={() => void handleUnlockAi()}
                           className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-50"
                         >
-                          {busyAction === 'release' ? (
+                          {busyAction === 'unlock-ai' ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
                             <Bot className="w-3.5 h-3.5" />
                           )}
-                          <span>Devolver ao bot</span>
+                          <span>Desbloquear IA</span>
                         </button>
                       )}
 
@@ -414,7 +451,7 @@ export default function CommConversationsTab({
 
                 {eligibility && (
                   <div
-                    className={`rounded-lg px-3 py-2 text-[11px] flex items-center gap-2 ${
+                    className={`rounded-lg px-3 py-2 text-[11px] flex flex-wrap items-center gap-2 ${
                       eligibility.allowed
                         ? 'bg-emerald-50/70 dark:bg-emerald-950/25 text-emerald-800 dark:text-emerald-300'
                         : 'bg-amber-50/70 dark:bg-amber-950/25 text-amber-900 dark:text-amber-300'
@@ -430,6 +467,20 @@ export default function CommConversationsTab({
                         ? 'Elegível para automações (sem opt-out e bot ativo).'
                         : eligibility.reasonMessage || `Automação bloqueada (${eligibility.reasonCode}).`}
                     </span>
+                    {!eligibility.allowed &&
+                      permissions.canHandleHumanTakeover &&
+                      (eligibility.reasonCode !== 'OPTED_OUT' || permissions.canManageConsentAndOptOut) &&
+                      eligibility.reasonCode !== 'PROSPECTING_CHANNEL' && (
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleUnlockAi()}
+                          className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-50"
+                        >
+                          <Bot className="w-3 h-3" />
+                          <span>Desbloquear IA</span>
+                        </button>
+                      )}
                     {selectedConv.human_paused_until && selectedConv.control_state === 'HUMAN_ACTIVE' && (
                       <span className="ml-auto inline-flex items-center gap-1 font-mono shrink-0">
                         <Clock className="w-3 h-3" />

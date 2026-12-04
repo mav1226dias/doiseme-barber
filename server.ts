@@ -6152,6 +6152,8 @@ async function startServer() {
         durationMinutes: s.duration_minutes,
         price: s.price,
         active: s.active,
+        isUnderEvaluation: Boolean(s.is_under_evaluation),
+        maxDurationMinutes: s.max_duration_minutes || s.duration_minutes,
         image_url: photosMap[s.id] || s.image_url || s.photo_url || null,
         imageUrl: photosMap[s.id] || s.image_url || s.photo_url || null
       })));
@@ -6165,12 +6167,26 @@ async function startServer() {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados do serviço inválidos.' });
     }
-    const { name, durationMinutes, price, image_url, imageUrl, photo_url } = parsed.data;
+    const {
+      name,
+      durationMinutes,
+      price,
+      image_url,
+      imageUrl,
+      photo_url,
+      is_under_evaluation,
+      underEvaluation,
+      max_duration_minutes,
+      maxDurationMinutes
+    } = parsed.data;
     const rawFinalImage = image_url || imageUrl || photo_url || null;
     const finalImage = rawFinalImage ? sanitizeSafeUrl(rawFinalImage) : null;
     if (rawFinalImage && !finalImage) {
       return res.status(400).json({ error: 'URL da imagem do serviço inválida.' });
     }
+    const isUnderEval = Boolean(is_under_evaluation ?? underEvaluation ?? false);
+    const maxDur = max_duration_minutes !== undefined ? max_duration_minutes : (maxDurationMinutes !== undefined ? maxDurationMinutes : null);
+
     try {
       const id = crypto.randomUUID();
 
@@ -6180,7 +6196,9 @@ async function startServer() {
         name: sanitizePlainText(name, 120),
         duration_minutes: Number(durationMinutes),
         price: Number(price),
-        active: true
+        active: true,
+        is_under_evaluation: isUnderEval,
+        max_duration_minutes: maxDur !== null ? Number(maxDur) : null
       });
       if (error) throw error;
 
@@ -6200,12 +6218,27 @@ async function startServer() {
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados de atualização inválidos.' });
     }
-    const { active, name, durationMinutes, price, image_url, imageUrl, photo_url } = parsed.data;
+    const {
+      active,
+      name,
+      durationMinutes,
+      price,
+      image_url,
+      imageUrl,
+      photo_url,
+      is_under_evaluation,
+      underEvaluation,
+      max_duration_minutes,
+      maxDurationMinutes
+    } = parsed.data;
     const rawImage = image_url !== undefined ? image_url : (imageUrl !== undefined ? imageUrl : photo_url);
     const cleanImage = rawImage ? sanitizeSafeUrl(rawImage) : null;
     if (rawImage && !cleanImage) {
       return res.status(400).json({ error: 'URL da imagem do serviço inválida.' });
     }
+    const isUnderEval = is_under_evaluation !== undefined ? is_under_evaluation : underEvaluation;
+    const maxDur = max_duration_minutes !== undefined ? max_duration_minutes : maxDurationMinutes;
+
     try {
       const { data: existingService, error: svcCheckErr } = await supabase
         .from('services')
@@ -6223,6 +6256,8 @@ async function startServer() {
       if (name !== undefined) updateData.name = sanitizePlainText(name, 120);
       if (durationMinutes !== undefined) updateData.duration_minutes = durationMinutes;
       if (price !== undefined) updateData.price = price;
+      if (isUnderEval !== undefined) updateData.is_under_evaluation = Boolean(isUnderEval);
+      if (maxDur !== undefined) updateData.max_duration_minutes = maxDur !== null ? Number(maxDur) : null;
 
       if (Object.keys(updateData).length > 0) {
         const { error } = await supabase

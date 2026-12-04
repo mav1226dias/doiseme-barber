@@ -220,7 +220,7 @@ const testProspectAiSchema = z.object({
         text: z.string().trim().max(1200)
       })
     )
-    .max(20)
+    .max(500)
     .optional()
 });
 
@@ -1039,6 +1039,20 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   });
 
+  router.post('/comm/conversations/:id/unlock-ai', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const result = await communicationService.unlockConversationAi(
+        actor,
+        String(req.params.id || ''),
+        getClientIp(req)
+      );
+      res.json(result);
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
   router.post('/comm/conversations/:id/close', async (req, res) => {
     try {
       const actor = getActorOrThrow(req, deps);
@@ -1288,6 +1302,24 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
         const lead = await masterProspectingService.updateLeadStatus(
           String(req.params.leadId || ''),
           parsed.status
+        );
+        res.json({ lead });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/admin/master/prospecting/leads/:leadId/unlock-ai',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (req, res) => {
+      try {
+        const lead = await masterProspectingService.unlockLeadAi(
+          String(req.params.leadId || ''),
+          getClientIp(req)
         );
         res.json({ lead });
       } catch (err) {

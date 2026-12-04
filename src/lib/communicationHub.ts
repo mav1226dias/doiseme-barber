@@ -1098,6 +1098,25 @@ export const communicationApi = {
     return assertObjectField<CommConversation>(data, 'conversation', 'devolver conversa ao bot');
   },
 
+  async unlockConversationAi(
+    conversationId: string
+  ): Promise<{ conversation: CommConversation; suppressionRemoved: boolean }> {
+    const { data } = await api.post<unknown>(
+      `/comm/conversations/${encodeURIComponent(conversationId)}/unlock-ai`,
+      {}
+    );
+    const obj = assertPlainObjectResponse(data, 'desbloquear atendimento por IA');
+    const conversation = assertObjectField<CommConversation>(
+      obj,
+      'conversation',
+      'desbloquear atendimento por IA'
+    );
+    return {
+      conversation,
+      suppressionRemoved: Boolean(obj.suppressionRemoved)
+    };
+  },
+
   async closeConversation(conversationId: string): Promise<CommConversation> {
     const { data } = await api.post<unknown>(
       `/comm/conversations/${encodeURIComponent(conversationId)}/close`,

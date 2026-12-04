@@ -125,6 +125,8 @@ export interface MasterProspectingLead {
   saleAcceptedAt: string | null;
   paymentFormalizedAt: string | null;
   suppressedBeforeOutreach?: boolean;
+  aiBlocked?: boolean;
+  aiBlockReason?: string | null;
   summary: string | null;
   discoveredContactName: string | null;
   conversationId: string | null;
@@ -780,6 +782,53 @@ async function sendOwnerHotLeadAlert(params: {
   }
 }
 
+async function unlockLeadChannelRestrictions(
+  organizationId: string,
+  phoneE164: string,
+  conversationId: string | null,
+  timestampIso: string
+): Promise<void> {
+  if (!organizationId || !phoneE164) return;
+  await commRepository.removeSuppression(organizationId, phoneE164);
+
+  const contacts = await commRepository.listContacts(organizationId, 500);
+  const matchedContacts = contacts.filter((c) => phonesMatchBrazilianFlexible(c.phone_e164, phoneE164));
+
+  for (const contact of matchedContacts) {
+    if (contact.phone_e164 !== phoneE164) {
+      await commRepository.removeSuppression(organizationId, contact.phone_e164);
+    }
+    if (contact.suppressed || contact.opt_in_status === 'opted_out' || contact.opted_out_at) {
+      await commRepository.upsertContact({
+        ...contact,
+        suppressed: false,
+        suppressed_at: null,
+        opt_in_status: 'unknown',
+        opted_out_at: null,
+        opt_out_reason: null,
+        updated_at: timestampIso
+      });
+    }
+  }
+
+  const matchedContactIds = new Set(matchedContacts.map((c) => c.id));
+  const conversations = await commRepository.listConversations(organizationId, 500);
+  for (const conv of conversations) {
+    const isMatch =
+      (conversationId && conv.id === conversationId) || matchedContactIds.has(conv.contact_id);
+    if (isMatch && (conv.control_state !== 'BOT_ACTIVE' || conv.human_paused_until)) {
+      await commRepository.upsertConversation({
+        ...conv,
+        control_state: 'BOT_ACTIVE',
+        assigned_user_id: null,
+        human_paused_until: null,
+        takeover_reason: null,
+        updated_at: timestampIso
+      });
+    }
+  }
+}
+
 export function computeProspectingAnalytics(
   leads: MasterProspectingLead[]
 ): ProspectingAnalytics {
@@ -1002,11 +1051,14 @@ export const masterProspectingService = {
     leads: MasterProspectingLead[];
   }> {
     const cfg = await this.getConfig();
-    const [leads, daily, scheduler, channels] = await Promise.all([
+    const [leads, daily, scheduler, channels, suppressions, contacts, conversations] = await Promise.all([
       readLeadsUnsafe(),
       readDailyTracker(cfg.timezone),
       readSchedulerUnsafe(),
-      cfg.organizationId ? commRepository.listChannels(cfg.organizationId) : Promise.resolve([])
+      cfg.organizationId ? commRepository.listChannels(cfg.organizationId) : Promise.resolve([]),
+      cfg.organizationId ? commRepository.listSuppressions(cfg.organizationId, 500) : Promise.resolve([]),
+      cfg.organizationId ? commRepository.listContacts(cfg.organizationId, 500) : Promise.resolve([]),
+      cfg.organizationId ? commRepository.listConversations(cfg.organizationId, 500) : Promise.resolve([])
     ]);
 
     const evoChannel =
@@ -1014,16 +1066,59 @@ export const masterProspectingService = {
       channels.find((c) => c.provider === 'evolution') ||
       null;
 
+    const convById = new Map(conversations.map((c) => [c.id, c]));
+    const enrichedLeads: MasterProspectingLead[] = leads.map((lead) => {
+      const matchedContact = contacts.find((c) =>
+        phonesMatchBrazilianFlexible(c.phone_e164, lead.phoneE164)
+      );
+      const isSuppressed =
+        suppressions.some((s) => phonesMatchBrazilianFlexible(s.phone_e164, lead.phoneE164)) ||
+        Boolean(matchedContact && (matchedContact.suppressed || matchedContact.opt_in_status === 'opted_out'));
+      const matchedConv =
+        (lead.conversationId ? convById.get(lead.conversationId) : undefined) ||
+        (matchedContact
+          ? conversations.find((c) => c.contact_id === matchedContact.id)
+          : undefined);
+
+      let aiBlocked = false;
+      let aiBlockReason: string | null = null;
+      if (lead.status === 'opted_out') {
+        aiBlocked = true;
+        aiBlockReason = 'Opt-out registrado';
+      } else if (lead.status === 'closed') {
+        aiBlocked = true;
+        aiBlockReason = 'Conversa encerrada';
+      } else if (lead.status === 'hot_handoff' || lead.status === 'sale_accepted' || lead.status === 'converted') {
+        aiBlocked = true;
+        aiBlockReason = 'Handoff humano / venda encaminhada';
+      } else if (isSuppressed) {
+        aiBlocked = true;
+        aiBlockReason = 'Contato bloqueado por opt-out/supressão';
+      } else if (matchedConv && matchedConv.control_state !== 'BOT_ACTIVE') {
+        aiBlocked = true;
+        aiBlockReason =
+          matchedConv.control_state === 'HUMAN_ACTIVE'
+            ? 'Pausada por atendimento humano'
+            : 'Conversa encerrada no canal';
+      }
+
+      return {
+        ...lead,
+        aiBlocked,
+        aiBlockReason
+      };
+    });
+
     const counts = {
-      total: leads.length,
-      queued: leads.filter((l) => l.status === 'queued').length,
-      contacted: leads.filter((l) => l.status === 'contacted').length,
-      talking: leads.filter((l) => l.status === 'talking').length,
-      saleAccepted: leads.filter((l) => l.status === 'sale_accepted').length,
-      hotHandoff: leads.filter((l) => l.status === 'hot_handoff').length,
-      converted: leads.filter((l) => l.status === 'converted').length,
-      optedOut: leads.filter((l) => l.status === 'opted_out').length,
-      closed: leads.filter((l) => l.status === 'closed').length
+      total: enrichedLeads.length,
+      queued: enrichedLeads.filter((l) => l.status === 'queued').length,
+      contacted: enrichedLeads.filter((l) => l.status === 'contacted').length,
+      talking: enrichedLeads.filter((l) => l.status === 'talking').length,
+      saleAccepted: enrichedLeads.filter((l) => l.status === 'sale_accepted').length,
+      hotHandoff: enrichedLeads.filter((l) => l.status === 'hot_handoff').length,
+      converted: enrichedLeads.filter((l) => l.status === 'converted').length,
+      optedOut: enrichedLeads.filter((l) => l.status === 'opted_out').length,
+      closed: enrichedLeads.filter((l) => l.status === 'closed').length
     };
 
     return {
@@ -1056,9 +1151,9 @@ export const masterProspectingService = {
         recentDispatchLogs: scheduler.dispatchLogs.slice(0, 20)
       },
       counts,
-      analytics: computeProspectingAnalytics(leads),
+      analytics: computeProspectingAnalytics(enrichedLeads),
       plansCatalog: DOISEME_COMMERCIAL_PLANS,
-      leads
+      leads: enrichedLeads
     };
   },
 
@@ -1266,6 +1361,7 @@ export const masterProspectingService = {
     leadId: string,
     status: ProspectLeadStatus
   ): Promise<MasterProspectingLead> {
+    const cfg = await this.getConfig();
     return enqueueLeadsMutation(async () => {
       const leads = await readLeadsUnsafe();
       const idx = leads.findIndex((l) => l.id === leadId);
@@ -1274,15 +1370,77 @@ export const masterProspectingService = {
       }
       const existing = leads[idx];
       const now = nowDate().toISOString();
+
+      if ((status === 'talking' || status === 'queued') && cfg.organizationId) {
+        await unlockLeadChannelRestrictions(cfg.organizationId, existing.phoneE164, existing.conversationId, now);
+      }
+
       const updated: MasterProspectingLead = {
         ...existing,
         status,
+        suppressedBeforeOutreach:
+          status === 'talking' || status === 'queued' ? false : existing.suppressedBeforeOutreach,
         saleAcceptedAt:
           status === 'sale_accepted' || status === 'converted'
             ? existing.saleAcceptedAt || now
             : existing.saleAcceptedAt,
         paymentFormalizedAt:
           status === 'converted' ? existing.paymentFormalizedAt || now : existing.paymentFormalizedAt,
+        updatedAt: now
+      };
+      leads[idx] = updated;
+      await writeLeadsUnsafe(leads);
+      return updated;
+    });
+  },
+
+  async unlockLeadAi(leadId: string, ip?: string | null): Promise<MasterProspectingLead> {
+    const cfg = await this.getConfig();
+    return enqueueLeadsMutation(async () => {
+      const leads = await readLeadsUnsafe();
+      const idx = leads.findIndex((l) => l.id === leadId);
+      if (idx < 0) {
+        throw new CommDomainError(404, 'LEAD_NOT_FOUND', 'Lead não encontrado.');
+      }
+      const existing = leads[idx];
+      const now = nowDate().toISOString();
+
+      if (cfg.organizationId) {
+        await unlockLeadChannelRestrictions(
+          cfg.organizationId,
+          existing.phoneE164,
+          existing.conversationId,
+          now
+        );
+        await commRepository.insertAuditLog({
+          id: crypto.randomUUID(),
+          organization_id: cfg.organizationId,
+          actor_user_id: null,
+          actor_role: 'master',
+          action: 'comm.b2b.ai_unlocked',
+          resource_type: 'comm_prospect_lead',
+          resource_id: existing.id,
+          status: 'success',
+          details_json: {
+            lead_id: existing.id,
+            previous_status: existing.status
+          },
+          ip: ip || null,
+          created_at: now
+        });
+      }
+
+      const nextStatus: ProspectLeadStatus =
+        existing.lastContactedAt || existing.firstMessageSent || existing.lastInboundAt
+          ? 'talking'
+          : 'queued';
+
+      const updated: MasterProspectingLead = {
+        ...existing,
+        status: nextStatus,
+        suppressedBeforeOutreach: false,
+        aiBlocked: false,
+        aiBlockReason: null,
         updatedAt: now
       };
       leads[idx] = updated;
@@ -1336,7 +1494,7 @@ export const masterProspectingService = {
         maxDiscountPercent: cfg.maxDiscountPercent,
         salesPlaybookPrompt: cfg.salesPlaybookPrompt,
         decisionMakerStatus: input.decisionMakerStatus || 'unknown',
-        history: Array.isArray(input.history) ? input.history.slice(-14) : [],
+        history: Array.isArray(input.history) ? input.history : [],
         latestUserMessage: cleanMsg
       });
     } catch (err: any) {
@@ -2015,7 +2173,6 @@ export const masterProspectingService = {
           }
           return true;
         })
-        .slice(-20)
         .map((m) => ({
           role: (m.direction === 'outbound' ? 'assistant' : 'user') as 'assistant' | 'user',
           text: m.body

@@ -411,6 +411,8 @@ function buildSystemInstruction(input: ProspectAiTurnInput): string {
     '',
     '3. CONTORNO DE OBJEÇÕES (BREVE, RESPEITOSO E SEM PRESSIONAR):',
     '   - "Já uso outro sistema": reconheça que já existe solução e pergunte de forma leve o que mais ajuda hoje ou se há algo que gostaria que fosse mais prático (só mostre benefício se houver lacuna real).',
+    '   - "Cada procedimento tem um tempo variável / luzes de 1 a 4h": acolha o cuidado técnico, explicando que a Doiseme permite configurar o tempo exato por serviço/profissional (ou bloquear horários personalizados) para que a agenda respeite o tempo real de cada cliente.',
+    '   - "Marcam e desmarcam sem consentimento / prefiro papel para ter controle": valide que o controle é 100% da profissional e que a Doiseme funciona como um link onde a cliente solicita o horário, mas o salão ou profissional sempre aprova ou ajusta para manter o controle total sem precisar de papel.',
     '   - "Está caro": acolha sem discutir, entenda se é momento financeiro ou percepção de valor, explique o ganho prático na rotina/faltas e só então avalie desconto progressivo (começando baixo, nunca direto no teto de 30%).',
     '   - "Agora estou ocupada/o": respeite o tempo, peça melhor dia/horário para retornar e combine em agreedNextStep.',
     '   - "Me manda informações": envie resumo objetivo de 2–3 frases (e o link oficial se pertinente) + 1 pergunta curta para direcionar ao que mais importa no espaço.',
@@ -665,7 +667,7 @@ export async function generateProspectSalesTurn(
         ]
       : rawCandidates;
 
-  const recentHistory = input.history.slice(-20);
+  const recentHistory = input.history;
   const assistantTurnCount = recentHistory.filter((item) => item.role === 'assistant').length;
   const userFacts = recentHistory
     .filter((item) => item.role === 'user')

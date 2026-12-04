@@ -2209,6 +2209,80 @@ export const communicationService = {
     return updated;
   },
 
+  async unlockConversationAi(
+    actor: AuthenticatedCommActor,
+    conversationId: string,
+    ip?: string | null
+  ): Promise<{ conversation: CommConversation; suppressionRemoved: boolean }> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(
+      permissions,
+      'canHandleHumanTakeover',
+      'Você não possui permissão para desbloquear o atendimento por IA.'
+    );
+
+    const conversation = await commRepository.getConversationById(actor.organizationId, conversationId);
+    if (!conversation) {
+      throw new CommDomainError(404, 'CONVERSATION_NOT_FOUND', 'Conversa não encontrada.');
+    }
+
+    const timestamp = nowIso();
+    let suppressionRemoved = false;
+    const contact = await commRepository.getContactById(actor.organizationId, conversation.contact_id);
+
+    if (contact) {
+      const suppression = await commRepository.getSuppression(actor.organizationId, contact.phone_e164);
+      const isOptedOut = Boolean(
+        suppression || contact.suppressed || contact.opt_in_status === 'opted_out'
+      );
+      if (isOptedOut) {
+        assertPermission(
+          permissions,
+          'canManageConsentAndOptOut',
+          'Você não possui permissão para remover bloqueios de opt-out/supressão deste contato.'
+        );
+        if (suppression) {
+          suppressionRemoved = await commRepository.removeSuppression(
+            actor.organizationId,
+            contact.phone_e164
+          );
+        }
+        await commRepository.upsertContact({
+          ...contact,
+          suppressed: false,
+          suppressed_at: null,
+          opt_in_status: 'unknown',
+          opted_out_at: null,
+          opt_out_reason: null,
+          updated_at: timestamp
+        });
+      }
+    }
+
+    const updated = await commRepository.upsertConversation({
+      ...conversation,
+      control_state: 'BOT_ACTIVE',
+      assigned_user_id: null,
+      human_paused_until: null,
+      takeover_reason: null,
+      updated_at: timestamp
+    });
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.conversation.ai_unlocked',
+      resourceType: 'comm_conversation',
+      resourceId: updated.id,
+      details: {
+        suppression_removed: suppressionRemoved
+      },
+      ip
+    });
+
+    return { conversation: updated, suppressionRemoved };
+  },
+
   async closeConversation(
     actor: AuthenticatedCommActor,
     conversationId: string,

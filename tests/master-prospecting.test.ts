@@ -1414,6 +1414,126 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.equal(manualClick.dispatched, true);
     assert.equal(sentPhones.length, 3);
   });
+
+  it('12. unlocks AI attendance (unlockLeadAi & unlockConversationAi) after opt-out suppression or human takeover pause', async () => {
+    const commercialSecret = 'whsec_b2b_unlock_01';
+    const commercialChannel = await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'comm_b2b_unlock_01',
+      phone: '41911110077',
+      secret: commercialSecret
+    });
+
+    const sentTexts: string[] = [];
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      if (String(input).includes('/message/sendText/')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sentTexts.push(body.text);
+        return makeJsonResponse({ key: { id: `UNLOCK_${sentTexts.length}` } });
+      }
+      return makeJsonResponse({});
+    });
+
+    setMasterProspectingAiGeneratorForTests(async ({ latestUserMessage }) => ({
+      reply: `Olá! Recebi: "${latestUserMessage}". Como posso te ajudar na rotina do salão?`,
+      stage: 'qualifying',
+      decisionMakerStatus: 'decision_maker',
+      handoffToOwner: false,
+      summaryForOwner: '',
+      discoveredContactName: 'Camila'
+    }));
+
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      ownerAlertWhatsapp: '41999991111'
+    });
+
+    const leadPhone = '41982220099';
+    const { leads } = await masterProspectingService.ingestLeads(
+      [{ businessName: 'Salão Desbloqueio', businessType: 'salon', phone: leadPhone, city: 'Curitiba' }],
+      'manual'
+    );
+    const leadId = leads[0].id;
+
+    // 1) Lead replies with opt-out -> suppression + opted_out status
+    await communicationService.processEvolutionWebhook({
+      channelId: commercialChannel.id,
+      incomingSecret: commercialSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_b2b_unlock_01',
+        data: {
+          key: { id: 'UNLOCK_OPT_1', fromMe: false, remoteJid: `${leadPhone}@s.whatsapp.net` },
+          pushName: 'Camila',
+          message: { conversation: 'Não quero mais receber mensagens, pare por favor' }
+        }
+      }
+    });
+
+    let state = await masterProspectingService.getPublicState();
+    let leadState = state.leads.find((l) => l.id === leadId)!;
+    assert.equal(leadState.status, 'opted_out');
+    assert.equal(leadState.aiBlocked, true);
+
+    // 2) Unlock AI -> clears suppression, contact opt-out, conversation pause, and sets active talking/queued
+    const unlocked = await masterProspectingService.unlockLeadAi(leadId);
+    assert.equal(unlocked.status, 'talking');
+    assert.equal(unlocked.aiBlocked, false);
+
+    state = await masterProspectingService.getPublicState();
+    leadState = state.leads.find((l) => l.id === leadId)!;
+    assert.equal(leadState.aiBlocked, false);
+
+    // 3) Next inbound message receives AI reply again!
+    const countBefore = sentTexts.length;
+    await communicationService.processEvolutionWebhook({
+      channelId: commercialChannel.id,
+      incomingSecret: commercialSecret,
+      payload: {
+        event: 'messages.upsert',
+        instance: 'comm_b2b_unlock_01',
+        data: {
+          key: { id: 'UNLOCK_RESUME_2', fromMe: false, remoteJid: `${leadPhone}@s.whatsapp.net` },
+          pushName: 'Camila',
+          message: { conversation: 'Oi, voltei! Quero saber como funciona' }
+        }
+      }
+    });
+    assert.equal(sentTexts.length, countBefore + 1);
+    assert.match(sentTexts[sentTexts.length - 1], /Quero saber como funciona/);
+
+    // 4) Also verify regular tenant unlockConversationAi clears opt-out & HUMAN_ACTIVE
+    const tenantContact = await communicationService.upsertContact(regularTenantAdmin, {
+      phone: '11988887766',
+      name: 'Cliente Bloqueada'
+    });
+    const tenantConv = await communicationService.openOrGetConversation(regularTenantAdmin, {
+      channelId: (
+        await setupConnectedEvolutionChannel(regularTenantAdmin, {
+          instance: 'comm_tenant_unlock_01',
+          phone: '11911112233',
+          secret: 'whsec_ten_unlock'
+        })
+      ).id,
+      contactId: tenantContact.id
+    });
+    await communicationService.takeOverConversation(regularTenantAdmin, tenantConv.id, {
+      pauseMinutes: 60
+    });
+    await communicationService.recordOptOut(regularTenantAdmin, {
+      contactId: tenantContact.id,
+      reason: 'stop_test'
+    });
+
+    const unlockRes = await communicationService.unlockConversationAi(regularTenantAdmin, tenantConv.id);
+    assert.equal(unlockRes.suppressionRemoved, true);
+    assert.equal(unlockRes.conversation.control_state, 'BOT_ACTIVE');
+    const eligibility = await communicationService.checkAutomationEligibility(
+      regularTenantAdmin,
+      tenantConv.id
+    );
+    assert.equal(eligibility.allowed, true);
+  });
 });
 
 

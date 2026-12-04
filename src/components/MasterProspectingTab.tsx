@@ -98,6 +98,9 @@ interface ProspectingLead {
   ownerAlertSentAt: string | null;
   lastContactedAt: string | null;
   lastInboundAt: string | null;
+  suppressedBeforeOutreach?: boolean;
+  aiBlocked?: boolean;
+  aiBlockReason?: string | null;
   summary: string | null;
   discoveredContactName: string | null;
   conversationId: string | null;
@@ -712,6 +715,30 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
       await loadState();
     } catch {
       toast.error('Erro de rede.');
+    }
+  };
+
+  const handleUnlockLeadAi = async (leadId: string) => {
+    const token = localStorage.getItem('token');
+    try {
+      const res = await fetch(
+        `/api/admin/master/prospecting/leads/${encodeURIComponent(leadId)}/unlock-ai`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        }
+      );
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        toast.error(data.error || 'Erro ao desbloquear atendimento por IA.');
+        return;
+      }
+      toast.success('Atendimento por IA (Luna) desbloqueado para este lead!');
+      await loadState();
+    } catch {
+      toast.error('Erro de rede ao desbloquear IA.');
     }
   };
 
@@ -1895,6 +1922,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                         {lead.agreedNextStep ? ` · Próximo passo: ${lead.agreedNextStep}` : ''}
                       </p>
                     )}
+                    {lead.aiBlocked &&
+                      lead.aiBlockReason &&
+                      lead.status !== 'hot_handoff' &&
+                      lead.status !== 'sale_accepted' &&
+                      lead.status !== 'opted_out' &&
+                      lead.status !== 'closed' &&
+                      lead.status !== 'converted' && (
+                        <div className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                          IA bloqueada: {lead.aiBlockReason}
+                        </div>
+                      )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1928,14 +1966,19 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                         <span>Formalizar Pago</span>
                       </button>
                     )}
-                    {(lead.status === 'hot_handoff' || lead.status === 'sale_accepted') && (
+                    {(lead.aiBlocked ||
+                      lead.status === 'hot_handoff' ||
+                      lead.status === 'sale_accepted' ||
+                      lead.status === 'opted_out' ||
+                      lead.status === 'closed' ||
+                      lead.status === 'converted') && (
                       <button
                         type="button"
-                        onClick={() => void handleUpdateLeadStatus(lead.id, 'talking')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 inline-flex items-center gap-1"
+                        onClick={() => void handleUnlockLeadAi(lead.id)}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-emerald-600/40 bg-emerald-50 dark:bg-emerald-950/40 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 inline-flex items-center gap-1"
                       >
-                        <UserCheck className="w-3 h-3" />
-                        <span>Reativar Luna</span>
+                        <Bot className="w-3 h-3" />
+                        <span>Desbloquear IA</span>
                       </button>
                     )}
                     <button
