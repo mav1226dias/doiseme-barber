@@ -163,6 +163,8 @@ const masterProspectingConfigSchema = z.object({
   trialDays: z.number().int().min(1).max(60).optional(),
   dailyOutreachLimit: z.number().int().min(1).max(100).optional(),
   minDelayMinutes: z.number().int().min(1).max(60).optional(),
+  randomIntervalMinSeconds: z.number().int().min(10).max(900).optional(),
+  randomIntervalMaxSeconds: z.number().int().min(10).max(1800).optional(),
   randomIntervalMinMinutes: z.number().int().min(1).max(15).optional(),
   randomIntervalMaxMinutes: z.number().int().min(1).max(30).optional(),
   businessHoursStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),

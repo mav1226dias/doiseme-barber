@@ -21,8 +21,8 @@ import {
 import {
   BEAUTY_BUSINESS_LABELS,
   DEFAULT_LUNA_APPROACH_VARIATIONS,
-  DEFAULT_RANDOM_INTERVAL_MAX_MINUTES,
-  DEFAULT_RANDOM_INTERVAL_MIN_MINUTES,
+  DEFAULT_RANDOM_INTERVAL_MAX_SECONDS,
+  DEFAULT_RANDOM_INTERVAL_MIN_SECONDS,
   DOISEME_COMMERCIAL_PLANS,
   MAX_DISCOUNT_PERCENT,
   TARGET_CONVERSION_RATE_PCT,
@@ -65,6 +65,8 @@ export interface MasterProspectingConfig {
   trialDays: number;
   dailyOutreachLimit: number;
   minDelayMinutes: number;
+  randomIntervalMinSeconds: number;
+  randomIntervalMaxSeconds: number;
   randomIntervalMinMinutes: number;
   randomIntervalMaxMinutes: number;
   businessHoursStart: string;
@@ -390,21 +392,31 @@ function normalizeApproachVariations(raw: unknown): FirstApproachVariation[] {
   });
 }
 
+function formatIntervalSeconds(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem > 0 ? `${mins}m${String(rem).padStart(2, '0')}s` : `${mins}m`;
+}
+
 function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterProspectingConfig {
   const r = raw || {};
-  const minInterval = clampInt(
-    r.randomIntervalMinMinutes ?? DEFAULT_RANDOM_INTERVAL_MIN_MINUTES,
-    1,
-    15,
-    DEFAULT_RANDOM_INTERVAL_MIN_MINUTES
+  const minIntervalSeconds = clampInt(
+    r.randomIntervalMinSeconds ?? DEFAULT_RANDOM_INTERVAL_MIN_SECONDS,
+    10,
+    900,
+    DEFAULT_RANDOM_INTERVAL_MIN_SECONDS
   );
-  const maxIntervalRaw = clampInt(
-    r.randomIntervalMaxMinutes ?? DEFAULT_RANDOM_INTERVAL_MAX_MINUTES,
-    1,
-    30,
-    DEFAULT_RANDOM_INTERVAL_MAX_MINUTES
+  const maxIntervalSecondsRaw = clampInt(
+    r.randomIntervalMaxSeconds ?? DEFAULT_RANDOM_INTERVAL_MAX_SECONDS,
+    10,
+    1800,
+    DEFAULT_RANDOM_INTERVAL_MAX_SECONDS
   );
-  const maxInterval = Math.max(minInterval, maxIntervalRaw);
+  const maxIntervalSeconds = Math.max(minIntervalSeconds, maxIntervalSecondsRaw);
+  const minIntervalMinutes = Math.max(1, Math.round(minIntervalSeconds / 60));
+  const maxIntervalMinutes = Math.max(minIntervalMinutes, Math.round(maxIntervalSeconds / 60));
   const variations = normalizeApproachVariations(r.firstApproachVariations);
   const firstTemplate =
     String(r.firstApproachTemplate || '').trim().slice(0, 1200) ||
@@ -419,8 +431,10 @@ function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterPr
     trialDays: clampInt(r.trialDays, 1, 60, 7),
     dailyOutreachLimit: clampInt(r.dailyOutreachLimit, 1, 100, 20),
     minDelayMinutes: clampInt(r.minDelayMinutes, 1, 60, 3),
-    randomIntervalMinMinutes: minInterval,
-    randomIntervalMaxMinutes: maxInterval,
+    randomIntervalMinSeconds: minIntervalSeconds,
+    randomIntervalMaxSeconds: maxIntervalSeconds,
+    randomIntervalMinMinutes: minIntervalMinutes,
+    randomIntervalMaxMinutes: maxIntervalMinutes,
     businessHoursStart: normalizeHhMm(r.businessHoursStart, '09:00'),
     businessHoursEnd: normalizeHhMm(r.businessHoursEnd, '19:00'),
     timezone: String(r.timezone || 'America/Sao_Paulo').trim().slice(0, 60) || 'America/Sao_Paulo',
@@ -626,9 +640,9 @@ async function writeSchedulerUnsafe(state: OutreachSchedulerState): Promise<void
   });
 }
 
-function pickRandomIntervalMs(minMinutes: number, maxMinutes: number): number {
-  const minMs = Math.max(60_000, minMinutes * 60_000);
-  const maxMs = Math.max(minMs, maxMinutes * 60_000);
+function pickRandomIntervalMs(minSeconds: number, maxSeconds: number): number {
+  const minMs = Math.max(10_000, Math.round(minSeconds * 1000));
+  const maxMs = Math.max(minMs, Math.round(maxSeconds * 1000));
   if (testIntervalOverride) {
     const custom = testIntervalOverride(minMs, maxMs);
     if (typeof custom === 'number' && Number.isFinite(custom)) {
@@ -1068,9 +1082,25 @@ export const masterProspectingService = {
 
     const clearedSingleTemplateOverride = Array.isArray(input.firstApproachVariations);
 
+    const resolvedMinSeconds =
+      input.randomIntervalMinSeconds !== undefined
+        ? input.randomIntervalMinSeconds
+        : input.randomIntervalMinMinutes !== undefined
+          ? Math.round(Number(input.randomIntervalMinMinutes) * 60)
+          : existing.randomIntervalMinSeconds;
+
+    const resolvedMaxSeconds =
+      input.randomIntervalMaxSeconds !== undefined
+        ? input.randomIntervalMaxSeconds
+        : input.randomIntervalMaxMinutes !== undefined
+          ? Math.round(Number(input.randomIntervalMaxMinutes) * 60)
+          : existing.randomIntervalMaxSeconds;
+
     const next = normalizeConfig({
       ...existing,
       ...input,
+      randomIntervalMinSeconds: resolvedMinSeconds,
+      randomIntervalMaxSeconds: resolvedMaxSeconds,
       useCustomSingleTemplate:
         input.useCustomSingleTemplate !== undefined
           ? Boolean(input.useCustomSingleTemplate)
@@ -1468,14 +1498,14 @@ export const masterProspectingService = {
             blocked: {
               dispatched: false,
               reasonCode: 'CADENCE_COOLDOWN',
-              message: `Aguarde ${waitSec}s até o próximo horário agendado (intervalo aleatório de ${cfg.randomIntervalMinMinutes}–${cfg.randomIntervalMaxMinutes} min).`,
+              message: `Aguarde ${waitSec}s até o próximo horário agendado (intervalo aleatório de ${formatIntervalSeconds(cfg.randomIntervalMinSeconds)}–${formatIntervalSeconds(cfg.randomIntervalMaxSeconds)}).`,
               nextAllowedAt: scheduler.nextAllowedAt
             }
           };
         }
         if (!scheduler.nextAllowedAt && daily.lastSentAt) {
           const elapsedMs = currentMs - Date.parse(daily.lastSentAt);
-          const minGapMs = cfg.randomIntervalMinMinutes * 60_000;
+          const minGapMs = cfg.randomIntervalMinSeconds * 1000;
           if (Number.isFinite(elapsedMs) && elapsedMs < minGapMs) {
             const waitSec = Math.ceil((minGapMs - elapsedMs) / 1000);
             return {
@@ -1720,8 +1750,8 @@ export const masterProspectingService = {
       }
 
       const intervalMs = pickRandomIntervalMs(
-        cfg.randomIntervalMinMinutes,
-        cfg.randomIntervalMaxMinutes
+        cfg.randomIntervalMinSeconds,
+        cfg.randomIntervalMaxSeconds
       );
       const nextAllowedAt = new Date(Date.parse(sentAt) + intervalMs).toISOString();
 

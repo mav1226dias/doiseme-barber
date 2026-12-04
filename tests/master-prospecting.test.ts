@@ -193,6 +193,8 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       assert.equal(initialState.config.geminiServerConfigured, false);
       assert.equal(initialState.config.firstApproachVariations.length, 5);
       assert.equal(initialState.config.maxDiscountPercent, 30);
+      assert.equal(initialState.config.randomIntervalMinSeconds, 30);
+      assert.equal(initialState.config.randomIntervalMaxSeconds, 90);
 
       const rotateRes = await fetch(`${base}/admin/master/prospecting/ingest-token/rotate`, {
         method: 'POST'
@@ -637,7 +639,7 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.match(sentTexts[4], /agenda e organização dos atendimentos/);
   });
 
-  it('6. enforces backend random 1-5 min interval between new conversation starts, business hours, persistence, and single-flight concurrency lock', async () => {
+  it('6. enforces backend random 30s-90s interval between new conversation starts, business hours, persistence, and single-flight concurrency lock', async () => {
     await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
       instance: 'comm_b2b_sched_01',
       phone: '41911110003',
@@ -648,8 +650,8 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       enabled: true,
       organizationId: b2bCommercialAdmin.organizationId,
       ownerAlertWhatsapp: '41999991111',
-      randomIntervalMinMinutes: 1,
-      randomIntervalMaxMinutes: 5,
+      randomIntervalMinSeconds: 30,
+      randomIntervalMaxSeconds: 90,
       businessHoursStart: '09:00',
       businessHoursEnd: '18:00',
       timezone: 'America/Sao_Paulo'
@@ -671,12 +673,12 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.equal(outside.dispatched, false);
     assert.equal(outside.reasonCode, 'OUTSIDE_BUSINESS_HOURS');
 
-    // 2) Inside business hours (10:00 BRT = 13:00 UTC) with deterministic 3-min (180_000ms) random interval
+    // 2) Inside business hours (10:00 BRT = 13:00 UTC) with deterministic 55s (55_000ms) random interval
     fakeNow = Date.parse('2026-12-04T13:00:00.000Z');
     setRandomOutreachIntervalForTests((minMs, maxMs) => {
-      assert.equal(minMs, 60_000);
-      assert.equal(maxMs, 300_000);
-      return 180_000;
+      assert.equal(minMs, 30_000);
+      assert.equal(maxMs, 90_000);
+      return 55_000;
     });
 
     let releaseFirstSend!: () => void;
@@ -706,17 +708,17 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     releaseFirstSend();
     const firstResult = await p1;
     assert.equal(firstResult.dispatched, true);
-    assert.equal(firstResult.intervalMs, 180_000);
-    assert.equal(firstResult.nextAllowedAt, new Date(fakeNow + 180_000).toISOString());
+    assert.equal(firstResult.intervalMs, 55_000);
+    assert.equal(firstResult.nextAllowedAt, new Date(fakeNow + 55_000).toISOString());
 
-    // Attempting 2 minutes later (120_000ms < 180_000ms) still hits CADENCE_COOLDOWN (persisted across reads)
-    fakeNow += 120_000;
+    // Attempting 30 seconds later (30_000ms < 55_000ms) still hits CADENCE_COOLDOWN (persisted across reads)
+    fakeNow += 30_000;
     const tooEarly = await masterProspectingService.dispatchNextOutreach();
     assert.equal(tooEarly.dispatched, false);
     assert.equal(tooEarly.reasonCode, 'CADENCE_COOLDOWN');
 
-    // Advancing past 180_000ms allows outreach #2 cleanly without duplicating outreach #1
-    fakeNow += 65_000;
+    // Advancing past 55_000ms allows outreach #2 cleanly without duplicating outreach #1
+    fakeNow += 30_000;
     const secondResult = await masterProspectingService.dispatchNextOutreach();
     assert.equal(secondResult.dispatched, true);
     assert.notEqual(secondResult.lead?.id, firstResult.lead?.id);

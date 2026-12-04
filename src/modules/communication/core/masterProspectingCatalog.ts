@@ -30,6 +30,8 @@ export interface CommercialPlanSpec {
 
 export const MAX_DISCOUNT_PERCENT = 30;
 export const TARGET_CONVERSION_RATE_PCT = 25;
+export const DEFAULT_RANDOM_INTERVAL_MIN_SECONDS = 30;
+export const DEFAULT_RANDOM_INTERVAL_MAX_SECONDS = 90;
 export const DEFAULT_RANDOM_INTERVAL_MIN_MINUTES = 1;
 export const DEFAULT_RANDOM_INTERVAL_MAX_MINUTES = 5;
 

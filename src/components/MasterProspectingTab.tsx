@@ -50,6 +50,8 @@ interface ProspectingConfig {
   trialDays: number;
   dailyOutreachLimit: number;
   minDelayMinutes: number;
+  randomIntervalMinSeconds: number;
+  randomIntervalMaxSeconds: number;
   randomIntervalMinMinutes: number;
   randomIntervalMaxMinutes: number;
   businessHoursStart: string;
@@ -413,8 +415,8 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
           offerUrl: payload.offerUrl,
           trialDays: Number(payload.trialDays),
           dailyOutreachLimit: Number(payload.dailyOutreachLimit),
-          randomIntervalMinMinutes: Number(payload.randomIntervalMinMinutes || 1),
-          randomIntervalMaxMinutes: Number(payload.randomIntervalMaxMinutes || 5),
+          randomIntervalMinSeconds: Number(payload.randomIntervalMinSeconds || 30),
+          randomIntervalMaxSeconds: Number(payload.randomIntervalMaxSeconds || 90),
           businessHoursStart: payload.businessHoursStart,
           businessHoursEnd: payload.businessHoursEnd,
           engageAllInboundOnChannel: payload.engageAllInboundOnChannel,
@@ -755,7 +757,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               </h2>
             </div>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              Venda consultiva para salões de beleza, estética, lash designers e manicures/nail designers com 5 abordagens iniciais, cadência aleatória de 1–5 min e desconto progressivo validado até 30%.
+              Venda consultiva para salões de beleza, estética, lash designers e manicures/nail designers com 5 abordagens iniciais, cadência aleatória de 30s–1m30s e desconto progressivo validado até 30%.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -1154,17 +1156,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Intervalo mín. (min)
+                    Intervalo mín. (seg)
                   </label>
                   <input
                     type="number"
-                    min={1}
-                    max={15}
-                    value={configDraft.randomIntervalMinMinutes}
+                    min={10}
+                    max={900}
+                    value={configDraft.randomIntervalMinSeconds}
                     onChange={(e) =>
                       setConfigDraft({
                         ...configDraft,
-                        randomIntervalMinMinutes: Number(e.target.value)
+                        randomIntervalMinSeconds: Number(e.target.value)
                       })
                     }
                     className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
@@ -1172,17 +1174,17 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
-                    Intervalo máx. (min)
+                    Intervalo máx. (seg · 90=1m30)
                   </label>
                   <input
                     type="number"
-                    min={1}
-                    max={30}
-                    value={configDraft.randomIntervalMaxMinutes}
+                    min={10}
+                    max={1800}
+                    value={configDraft.randomIntervalMaxSeconds}
                     onChange={(e) =>
                       setConfigDraft({
                         ...configDraft,
-                        randomIntervalMaxMinutes: Number(e.target.value)
+                        randomIntervalMaxSeconds: Number(e.target.value)
                       })
                     }
                     className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-sm bg-white dark:bg-zinc-950 tabular-nums"
@@ -1604,7 +1606,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
               Fila de Negócios de Beleza &amp; Fechamentos ({filteredLeads.length})
             </h3>
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Cadastre manualmente, importe em lote ou receba do Manus. Disparos respeitam janela comercial e intervalo aleatório de 1–5 min.
+              Cadastre manualmente, importe em lote ou receba do Manus. Disparos respeitam janela comercial e intervalo aleatório de 30s–1m30s.
             </p>
           </div>
 
