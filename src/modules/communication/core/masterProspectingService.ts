@@ -431,7 +431,7 @@ function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterPr
     ownerAlertWhatsapp: normalizeBrE164(r.ownerAlertWhatsapp),
     offerUrl: String(r.offerUrl || '').trim().slice(0, 300) || getDefaultOfferUrl(),
     trialDays: clampInt(r.trialDays, 1, 60, 7),
-    dailyOutreachLimit: clampInt(r.dailyOutreachLimit, 1, 100, 20),
+    dailyOutreachLimit: clampInt(r.dailyOutreachLimit, 1, 10000, 1000),
     minDelayMinutes: clampInt(r.minDelayMinutes, 1, 60, 3),
     randomIntervalMinSeconds: minIntervalSeconds,
     randomIntervalMaxSeconds: maxIntervalSeconds,
@@ -1637,15 +1637,6 @@ export const masterProspectingService = {
       }
 
       const daily = await readDailyTracker(cfg.timezone);
-      if (daily.sentCount >= cfg.dailyOutreachLimit) {
-        return {
-          blocked: {
-            dispatched: false,
-            reasonCode: 'DAILY_LIMIT_REACHED',
-            message: `Limite diário atingido (${daily.sentCount}/${cfg.dailyOutreachLimit}).`
-          }
-        };
-      }
 
       if (!options?.bypassCadenceCheck) {
         const currentMs = nowMs();

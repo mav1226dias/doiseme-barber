@@ -161,7 +161,7 @@ const masterProspectingConfigSchema = z.object({
   ownerAlertWhatsapp: z.string().trim().max(32).optional(),
   offerUrl: z.string().trim().max(300).optional(),
   trialDays: z.number().int().min(1).max(60).optional(),
-  dailyOutreachLimit: z.number().int().min(1).max(100).optional(),
+  dailyOutreachLimit: z.number().int().min(1).max(10000).optional(),
   minDelayMinutes: z.number().int().min(1).max(60).optional(),
   randomIntervalMinSeconds: z.number().int().min(10).max(900).optional(),
   randomIntervalMaxSeconds: z.number().int().min(10).max(1800).optional(),

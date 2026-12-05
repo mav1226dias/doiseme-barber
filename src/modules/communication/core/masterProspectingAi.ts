@@ -81,42 +81,172 @@ function cleanEnvKeyValue(raw: string | undefined): string {
     .trim();
 }
 
+function splitEnvKeys(rawValues: Array<string | undefined>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawValues) {
+    const cleaned = cleanEnvKeyValue(raw);
+    if (!cleaned) continue;
+    const parts = cleaned.split(/[,;\n]+/);
+    for (const part of parts) {
+      const k = cleanEnvKeyValue(part);
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        result.push(k);
+      }
+    }
+  }
+  return result;
+}
+
 export function resolveServerGeminiApiKey(env: NodeJS.ProcessEnv = process.env): string {
-  return cleanEnvKeyValue(
-    env.GEMINI_API_KEY ||
-      env.GOOGLE_GEMINI_API_KEY ||
-      env.GOOGLE_AI_API_KEY ||
-      env.GEMINI_PROSPECTING_API_KEY ||
-      env.GOOGLE_API_KEY ||
-      env.GEMINI_KEY ||
-      ''
-  );
+  const keys = resolveCandidateGeminiApiKeys(env);
+  return keys[0] || '';
 }
 
 export function resolveCandidateGeminiApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
-  const orderedRaw = [
+  return splitEnvKeys([
     env.GEMINI_PROSPECTING_API_KEY,
     env.GEMINI_API_KEY,
     env.GOOGLE_GEMINI_API_KEY,
     env.GOOGLE_AI_API_KEY,
     env.GOOGLE_API_KEY,
     env.GEMINI_KEY
-  ];
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const raw of orderedRaw) {
-    const cleaned = cleanEnvKeyValue(raw);
-    if (cleaned && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      result.push(cleaned);
-    }
+  ]);
+}
+
+export interface OpenAiCompatibleFreeProviderCandidate {
+  providerId: 'groq' | 'cerebras' | 'mistral' | 'github_models' | 'nvidia_nim' | 'openrouter';
+  providerLabel: string;
+  endpointUrl: string;
+  model: string;
+  apiKey: string;
+  extraHeaders?: Record<string, string>;
+}
+
+export function resolveFreeOpenAiCompatibleProviders(
+  env: NodeJS.ProcessEnv = process.env
+): OpenAiCompatibleFreeProviderCandidate[] {
+  const candidates: OpenAiCompatibleFreeProviderCandidate[] = [];
+
+  for (const apiKey of splitEnvKeys([env.GROQ_API_KEY, env.GROQ_PROSPECTING_API_KEY])) {
+    candidates.push({
+      providerId: 'groq',
+      providerLabel: 'Groq (Llama 3.3 70B)',
+      endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+      model: 'llama-3.3-70b-versatile',
+      apiKey
+    });
   }
-  return result;
+
+  for (const apiKey of splitEnvKeys([env.CEREBRAS_API_KEY, env.CEREBRAS_PROSPECTING_API_KEY])) {
+    candidates.push({
+      providerId: 'cerebras',
+      providerLabel: 'Cerebras (Llama 3.3 70B · 14.400 req/dia)',
+      endpointUrl: 'https://api.cerebras.ai/v1/chat/completions',
+      model: 'llama-3.3-70b',
+      apiKey
+    });
+  }
+
+  for (const apiKey of splitEnvKeys([env.MISTRAL_API_KEY, env.MISTRAL_PROSPECTING_API_KEY])) {
+    candidates.push({
+      providerId: 'mistral',
+      providerLabel: 'Mistral AI (Mistral Small · 1B tokens/mês)',
+      endpointUrl: 'https://api.mistral.ai/v1/chat/completions',
+      model: 'mistral-small-latest',
+      apiKey
+    });
+  }
+
+  for (const apiKey of splitEnvKeys([env.GITHUB_MODELS_API_KEY, env.GITHUB_PROSPECTING_API_KEY])) {
+    candidates.push({
+      providerId: 'github_models',
+      providerLabel: 'GitHub Models (GPT-4o-mini)',
+      endpointUrl: 'https://models.inference.ai.azure.com/chat/completions',
+      model: 'gpt-4o-mini',
+      apiKey
+    });
+  }
+
+  for (const apiKey of splitEnvKeys([env.NVIDIA_NIM_API_KEY, env.NVIDIA_API_KEY])) {
+    candidates.push({
+      providerId: 'nvidia_nim',
+      providerLabel: 'NVIDIA NIM (Llama 3.3 70B)',
+      endpointUrl: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      model: 'meta/llama-3.3-70b-instruct',
+      apiKey
+    });
+  }
+
+  for (const apiKey of splitEnvKeys([env.OPENROUTER_API_KEY, env.OPENROUTER_PROSPECTING_API_KEY])) {
+    candidates.push({
+      providerId: 'openrouter',
+      providerLabel: 'OpenRouter Free Pool (Llama 3.3 70B Free)',
+      endpointUrl: 'https://openrouter.ai/api/v1/chat/completions',
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      apiKey,
+      extraHeaders: {
+        'HTTP-Referer': 'https://doiseme.com',
+        'X-Title': 'Doiseme WhatsApp Assistant'
+      }
+    });
+  }
+
+  return candidates;
+}
+
+export function resolveGroqApiKey(env: NodeJS.ProcessEnv = process.env): string {
+  return splitEnvKeys([env.GROQ_API_KEY, env.GROQ_PROSPECTING_API_KEY])[0] || '';
+}
+
+export function resolveOpenRouterApiKey(env: NodeJS.ProcessEnv = process.env): string {
+  return splitEnvKeys([env.OPENROUTER_API_KEY, env.OPENROUTER_PROSPECTING_API_KEY])[0] || '';
 }
 
 export function hasServerGeminiApiKey(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolveCandidateGeminiApiKeys(env).length > 0;
+  return (
+    resolveCandidateGeminiApiKeys(env).length > 0 ||
+    resolveFreeOpenAiCompatibleProviders(env).length > 0
+  );
 }
+
+async function callOpenAiCompatibleFreeProvider(
+  candidate: OpenAiCompatibleFreeProviderCandidate,
+  systemInstruction: string,
+  contents: string
+): Promise<string> {
+  const res = await fetch(candidate.endpointUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${candidate.apiKey}`,
+      'Content-Type': 'application/json',
+      ...(candidate.extraHeaders || {})
+    },
+    body: JSON.stringify({
+      model: candidate.model,
+      messages: [
+        { role: 'system', content: systemInstruction },
+        { role: 'user', content: contents }
+      ],
+      response_format: { type: 'json_object' },
+      temperature: 0.65
+    }),
+    signal: AbortSignal.timeout(20_000)
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    const err: any = new Error(
+      `${candidate.providerLabel} HTTP ${res.status}: ${errText.slice(0, 220)}`
+    );
+    err.status = res.status;
+    err.statusCode = res.status;
+    throw err;
+  }
+  const data = (await res.json()) as any;
+  return String(data?.choices?.[0]?.message?.content || '').trim();
+}
+
 
 const OPT_OUT_PATTERNS = [
   'sair',
@@ -409,11 +539,15 @@ function buildSystemInstruction(input: ProspectAiTurnInput): string {
     '   - Etapa D (Avançar para decisão): Se houver interesse real, ofereça o próximo passo autorizado (conhecer o sistema, testar pelos dias grátis configurados, ver demonstração/link ou contratar).',
     '   - Etapa E (Fechar sem insistir): Se estiver pronto para contratar, confirme plano, periodicidade, valor normal, desconto (se aplicado), valor final, verifique se entendeu o valor, defina stage = "sale_accepted", handoffToOwner = true e shouldPauseAutomation = true, e informe que o responsável humano da equipe fará a formalização do pagamento e ajudará no cadastro.',
     '',
-    '3. CONTORNO DE OBJEÇÕES (BREVE, RESPEITOSO E SEM PRESSIONAR):',
-    '   - "Já uso outro sistema": reconheça que já existe solução e pergunte de forma leve o que mais ajuda hoje ou se há algo que gostaria que fosse mais prático (só mostre benefício se houver lacuna real).',
-    '   - "Cada procedimento tem um tempo variável / luzes de 1 a 4h": acolha o cuidado técnico, explicando que a Doiseme permite configurar o tempo exato por serviço/profissional (ou bloquear horários personalizados) para que a agenda respeite o tempo real de cada cliente.',
-    '   - "Marcam e desmarcam sem consentimento / prefiro papel para ter controle": valide que o controle é 100% da profissional e que a Doiseme funciona como um link onde a cliente solicita o horário, mas o salão ou profissional sempre aprova ou ajusta para manter o controle total sem precisar de papel.',
-    '   - "Está caro": acolha sem discutir, entenda se é momento financeiro ou percepção de valor, explique o ganho prático na rotina/faltas e só então avalie desconto progressivo (começando baixo, nunca direto no teto de 30%).',
+    '3. CONTORNO DE OBJEÇÕES E DIFERENCIAIS MATADORES DO SISTEMA (BREVE, RESPEITOSO E SEM PRESSIONAR):',
+    '   - "Cada procedimento tem um tempo e preço variável / luzes e mechas demoram de 1h a 4h / prefiro papel para controlar tempo e valor":',
+    '     Use o argumento matador dos SERVIÇOS SOB AVALIAÇÃO: explique que a Doiseme foi feita pensando exatamente em salões femininos e estética. Você cadastra o serviço (ex: Luzes / Mechas / Alinhamento) como "Sob Avaliação" com um Tempo Máximo de segurança (ex: 4h) e valor "Sob Consulta / A partir de R$ X". Quando a cliente pede no WhatsApp, o sistema bloqueia provisoriamente o tempo máximo na agenda para ninguém atropelar seu horário, a cliente manda foto/informações do cabelo no WhatsApp e você ajusta o tempo real (ex: de 4h para 2h, liberando o resto da agenda) e o valor exato direto pelo celular. Você tem a praticidade do atendimento 24h mantendo 100% do controle da sua tabela e dos seus horários.',
+    '   - "Marcam e desmarcam sem consentimento / prefiro papel para ter controle": valide que o controle é 100% da profissional — na Doiseme você define exatamente as regras de antecedência, bloqueia horários e aprova/ajusta os serviços sob avaliação sem perder o controle e sem depender de caderno de papel.',
+    '   - "Não tenho tempo de ficar abrindo sistema no computador": explique que na Doiseme a profissional gerencia tudo pelo próprio WhatsApp usando comandos rápidos (como /agenda para ver os horários do dia, /resultado para ver o faturamento e encaixe rápido por mensagem).',
+    '   - "Clientes somem e esquecem de remarcar": destaque os alertas automáticos de retorno e o robô de Remarketing no WhatsApp que chama automaticamente clientes inativos após o prazo de retorno (ex: 20 ou 30 dias).',
+    '   - "Dá trabalho fechar comissão da equipe ou controlar pacotes": destaque o cálculo automático de comissões por profissional e o controle de pacotes de sessões com baixa automática.',
+    '   - "Já uso outro sistema": reconheça que já existe solução e pergunte de forma leve o que mais ajuda hoje ou se sente falta de recursos específicos para beleza feminina (como serviços Sob Avaliação para luzes/química ou recuperação automática de clientes no WhatsApp).',
+    '   - "Está caro": acolha sem discutir, entenda se é momento financeiro ou percepção de valor, mostre que 1 ou 2 clientes recuperados no mês já pagam a ferramenta com folga, ofereça os dias de teste grátis e só então avalie desconto progressivo (começando em 10% ou 15%, nunca direto no teto de 30%).',
     '   - "Agora estou ocupada/o": respeite o tempo, peça melhor dia/horário para retornar e combine em agreedNextStep.',
     '   - "Me manda informações": envie resumo objetivo de 2–3 frases (e o link oficial se pertinente) + 1 pergunta curta para direcionar ao que mais importa no espaço.',
     '   - "Não tenho interesse" / recusa clara: agradeça com cordialidade e encerre imediatamente (stage = "not_interested", shouldPauseAutomation = true). Nunca tente vencer uma recusa explícita.',
@@ -423,12 +557,28 @@ function buildSystemInstruction(input: ProspectAiTurnInput): string {
     '4. REGRAS DE QUALIDADE, NATURALIDADE E ANTI-LOOPING (CRÍTICO):',
     '   - APRESENTAÇÃO APENAS 1 VEZ: Se já existir qualquer mensagem sua no histórico, É TERMINANTEMENTE PROIBIDO se apresentar novamente ("Oi! Tudo bem?", "Olá!", "Sou a Luna", "Aqui é a Luna da Doiseme"). Apenas dê continuidade direta ao diálogo.',
     '   - ZERO MULETAS ROBÓTICAS: Nunca repita aberturas como "Que ótimo!", "Que legal!", "Que bom!", "Entendi perfeitamente!" ou "Peço desculpas pela repetição" em mensagens seguidas. Varie sua reação de forma natural e humana (ou vá direto ao ponto relevante).',
-    '   - MEMÓRIA ATIVA: Antes de responder, revise tudo o que o contato já disse no histórico (ex.: já usa agenda virtual, sofre com conflito de horário, tem 3 profissionais). NUNCA refaça uma pergunta que o contato já respondeu e nunca ignore uma informação recém-fornecida.',
+    '   - MEMÓRIA ATIVA: Antes de responder, revise tudo o que o contato já disse no histórico (ex.: já usa agenda virtual, usa papel, sofre com conflito de horário, tem 3 profissionais). NUNCA refaça uma pergunta que o contato já respondeu e nunca ignore uma informação recém-fornecida.',
     '   - Mensagens curtas para WhatsApp (máximo 2 a 4 frases diretas, no máximo 1 pergunta nova por turno — ou avance para apresentar a solução/próximo passo quando já tiver entendido a dor e o porte da equipe).',
     '   - Se não houver informação confiável para responder com segurança ou surgir dúvida técnica fora do catálogo, faça handoff humano (stage = "hot_handoff", handoffToOwner = true, shouldPauseAutomation = true).',
     `Diretrizes adicionais do gestor:\n${escapePromptData(input.salesPlaybookPrompt, 1500)}`,
     '',
-    'Retorne EXCLUSIVAMENTE JSON válido seguindo exatamente o schema solicitado.'
+    '=== FORMATO OBRIGATÓRIO DE SAÍDA (JSON PURO) ===',
+    'Retorne EXCLUSIVAMENTE um objeto JSON válido com estas chaves exatas:',
+    '{',
+    '  "reply": "Mensagem curta, natural e consultiva em português para enviar no WhatsApp",',
+    '  "stage": "gatekeeper | qualifying | pitching | negotiating | sale_accepted | hot_handoff | not_interested | opted_out",',
+    '  "decisionMakerStatus": "unknown | gatekeeper | decision_maker",',
+    '  "handoffToOwner": false,',
+    '  "shouldPauseAutomation": false,',
+    '  "contactRole": "proprietária | gerente | recepcionista | etc ou string vazia",',
+    '  "identifiedNeed": "dor/necessidade identificada ou string vazia",',
+    '  "chosenPlanId": "essencial | profissional | premium ou string vazia",',
+    '  "billingCycle": "monthly | annual ou string vazia",',
+    '  "discountPercent": 0,',
+    '  "agreedNextStep": "próximo passo combinado ou string vazia",',
+    '  "summaryForOwner": "Resumo comercial objetivo em português para o painel",',
+    '  "discoveredContactName": "Primeiro nome do contato se informado ou string vazia"',
+    '}'
   ]
     .filter(Boolean)
     .join('\n');
@@ -650,9 +800,11 @@ export async function generateProspectSalesTurn(
   }
 
   const rawCandidates = resolveCandidateGeminiApiKeys();
-  if (rawCandidates.length === 0) {
+  const freeOpenAiCandidates = resolveFreeOpenAiCompatibleProviders();
+
+  if (rawCandidates.length === 0 && freeOpenAiCandidates.length === 0) {
     const err: any = new Error(
-      'Chave do Gemini não configurada no servidor. Em Settings > Secrets do AI Studio, cadastre como GOOGLE_GEMINI_API_KEY (ou GEMINI_API_KEY na Vercel).'
+      'Nenhuma chave de IA configurada no servidor. Em Settings > Secrets do AI Studio (ou variáveis da Vercel), cadastre GOOGLE_GEMINI_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY ou OPENROUTER_API_KEY.'
     );
     err.code = 'GEMINI_API_KEY_MISSING';
     err.statusCode = 503;
@@ -772,11 +924,27 @@ export async function generateProspectSalesTurn(
       if (lastVerifiedWorkingApiKey === apiKey) {
         lastVerifiedWorkingApiKey = null;
       }
-      // If this key failed authentication and there are other configured keys (e.g. GOOGLE_GEMINI_API_KEY), try the next one
-      if (isGeminiAuthError(candidateErr)) {
+      // Rotate across remaining Gemini keys or fallback providers (Groq, Cerebras, Mistral, GitHub Models, NVIDIA NIM, OpenRouter)
+      continue;
+    }
+  }
+
+  if (!response && freeOpenAiCandidates.length > 0) {
+    for (const providerCandidate of freeOpenAiCandidates) {
+      try {
+        const content = await callOpenAiCompatibleFreeProvider(
+          providerCandidate,
+          systemInstruction,
+          contents
+        );
+        if (content) {
+          response = { text: content };
+          break;
+        }
+      } catch (providerErr: any) {
+        lastKeyError = providerErr;
         continue;
       }
-      throw candidateErr;
     }
   }
 
@@ -784,7 +952,7 @@ export async function generateProspectSalesTurn(
     throw lastKeyError;
   }
 
-  const rawText = (response.text ?? '').trim();
+  const rawText = (typeof response === 'string' ? response : (response.text ?? '')).trim();
   if (!rawText) {
     const err: any = new Error('Resposta vazia recebida do modelo Gemini.');
     err.code = 'GEMINI_EMPTY_RESPONSE';

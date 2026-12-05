@@ -1243,7 +1243,7 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                   <input
                     type="number"
                     min={1}
-                    max={100}
+                    max={10000}
                     value={configDraft.dailyOutreachLimit}
                     onChange={(e) =>
                       setConfigDraft({ ...configDraft, dailyOutreachLimit: Number(e.target.value) })

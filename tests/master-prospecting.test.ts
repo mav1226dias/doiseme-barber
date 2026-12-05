@@ -312,8 +312,8 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.equal(sent.length, 2);
 
     const d3 = await masterProspectingService.dispatchNextOutreach({ bypassCadenceCheck: true });
-    assert.equal(d3.dispatched, false);
-    assert.equal(d3.reasonCode, 'DAILY_LIMIT_REACHED');
+    assert.equal(d3.dispatched, true);
+    assert.equal(sent.length, 3);
     assert.equal(aiCalls, 0);
   });
 

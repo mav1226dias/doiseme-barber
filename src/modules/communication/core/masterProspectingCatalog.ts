@@ -53,6 +53,7 @@ export const DOISEME_COMMERCIAL_PLANS: Record<CommercialPlanId, CommercialPlanSp
     maxProfessionalsLabel: '1 profissional',
     verifiedFeatures: [
       'Link exclusivo de agendamento online 24h (Instagram, Google e WhatsApp)',
+      'Serviços "Sob Avaliação": bloqueia o tempo máximo de segurança na agenda (ex: luzes/mechas de 1h a 4h) até você avaliar e definir o tempo e valor exatos',
       'Agenda inteligente sem conflitos nem furos de horário + bloqueio de horários e folgas',
       'Histórico de visitas e atendimentos para saber quem precisa retornar',
       'Controle financeiro essencial do faturamento diário para 1 profissional'
@@ -67,7 +68,8 @@ export const DOISEME_COMMERCIAL_PLANS: Record<CommercialPlanId, CommercialPlanSp
     maxProfessionalsLabel: 'Até 4 profissionais',
     verifiedFeatures: [
       'Agenda inteligente por profissional (até 4 profissionais) com link online 24h',
-      'Controle financeiro na palma da mão (caixa diário e despesas)',
+      'Serviços "Sob Avaliação" com reserva de tempo máximo e ajuste de tempo/valor após avaliação do cabelo ou procedimento',
+      'Controle financeiro na palma da mão (caixa diário e despesas) + consulta rápida pelo WhatsApp',
       'Cálculo automático de comissões para a equipe',
       'Alertas de retorno de clientes para fidelizar e reduzir faltas e sumiços',
       'Ficha e histórico completo de atendimentos de cada cliente'
@@ -81,10 +83,11 @@ export const DOISEME_COMMERCIAL_PLANS: Record<CommercialPlanId, CommercialPlanSp
     annualPrice: 1678.8,
     maxProfessionalsLabel: 'Profissionais ilimitados',
     verifiedFeatures: [
-      'Equipe e serviços ilimitados + agenda online 24h sem conflitos',
-      'Remarketing no WhatsApp para recuperar clientes inativos',
+      'Equipe e serviços ilimitados + agenda online 24h sem conflitos + Serviços "Sob Avaliação" com triagem e bloqueio de tempo máximo no WhatsApp',
+      'Remarketing automático no WhatsApp para recuperar clientes inativos que sumiram',
+      'Comandos de gestão pelo próprio WhatsApp (/agenda, /resultado e encaixe rápido) sem precisar abrir o computador',
       'Controle financeiro completo: receitas, despesas, comissões e lucro líquido',
-      'Pacotes recorrentes, combos e campanhas para preencher horários fracos',
+      'Pacotes recorrentes de sessões, combos, loja/catálogo digital e campanhas para preencher horários fracos',
       'Implantação assistida + suporte prioritário no WhatsApp'
     ]
   }
