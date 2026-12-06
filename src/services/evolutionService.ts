@@ -36,8 +36,11 @@ export function buildInstanceName(slug: string | undefined | null, shopId: strin
 }
 
 export function normalizeWhatsAppNumber(phone: string | null | undefined): string {
-  const digits = String(phone || '').replace(/\D/g, '');
+  let digits = String(phone || '').replace(/\D/g, '');
   if (!digits) return '';
+  if (digits.startsWith('0') && (digits.length === 11 || digits.length === 12)) {
+    digits = digits.slice(1);
+  }
   if (digits.startsWith('55') && digits.length >= 12) return digits;
   if (digits.length === 10 || digits.length === 11) return `55${digits}`;
   return digits;
@@ -154,21 +157,65 @@ export async function testEvolutionServer(config: EvolutionServerConfig): Promis
   }
 }
 
+async function deleteEvolutionInstance(
+  config: EvolutionServerConfig,
+  instanceName: string
+): Promise<void> {
+  try {
+    await evolutionFetch(
+      config,
+      `/instance/delete/${encodeURIComponent(instanceName)}`,
+      { method: 'DELETE' },
+      8000
+    );
+  } catch (err) {
+    console.warn('[EVOLUTION_DELETE_WARN]', (err as any)?.message || err);
+  }
+}
+
+async function fetchPairingOrQrFromConnect(
+  config: EvolutionServerConfig,
+  instanceName: string,
+  normalizedPhone: string
+): Promise<{
+  ok: boolean;
+  status: number;
+  qrBase64: string | null;
+  pairingCode: string | null;
+  errorMessage?: string;
+}> {
+  const connectQuery = normalizedPhone ? `?number=${encodeURIComponent(normalizedPhone)}` : '';
+  const connectPath = `/instance/connect/${encodeURIComponent(instanceName)}${connectQuery}`;
+  const connectRes = await evolutionFetch(config, connectPath, { method: 'GET' }, 15000);
+  const qrBase64 = connectRes.ok ? extractQrBase64(connectRes.data) : null;
+  const pairingCode = connectRes.ok ? extractPairingCode(connectRes.data) : null;
+
+  return {
+    ok: connectRes.ok,
+    status: connectRes.status,
+    qrBase64,
+    pairingCode,
+    errorMessage: connectRes.data?.message || connectRes.data?.error
+  };
+}
+
 export async function connectEvolutionInstance(
   config: EvolutionServerConfig,
   instanceName: string,
-  pairingPhone?: string
+  pairingPhone?: string,
+  options?: { forceReset?: boolean }
 ): Promise<{
   ok: boolean;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
   qrBase64: string | null;
   pairingCode: string | null;
   connectedPhone: string | null;
+  pairedNumber?: string | null;
   error?: string;
 }> {
   const normalizedPhone = pairingPhone ? normalizeWhatsAppNumber(pairingPhone) : '';
 
-  // 1. Check current connection state first
+  // 1. Check current connection state first (never reset an already connected WhatsApp)
   const currentState = await getEvolutionConnectionState(config, instanceName);
   if (currentState.connectionStatus === 'connected') {
     return {
@@ -176,50 +223,93 @@ export async function connectEvolutionInstance(
       connectionStatus: 'connected',
       qrBase64: null,
       pairingCode: null,
-      connectedPhone: currentState.connectedPhone
+      connectedPhone: currentState.connectedPhone,
+      pairedNumber: currentState.connectedPhone
     };
   }
 
-  // 2. Ensure instance exists in Evolution API v2
+  // 2. For pairing code mode (or explicit forceReset), ALWAYS delete any stale disconnected/connecting
+  // instance first! In Evolution API v2, calling /instance/connect on an existing disconnected instance
+  // frequently returns a cached/expired pairingCode that WhatsApp rejects with "Código incorreto".
+  if (normalizedPhone || options?.forceReset) {
+    await deleteEvolutionInstance(config, instanceName);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+  }
+
   const createPayload: Record<string, any> = {
     instanceName,
     integration: 'WHATSAPP-BAILEYS',
-    qrcode: !normalizedPhone
+    qrcode: true
   };
   if (normalizedPhone) {
     createPayload.number = normalizedPhone;
   }
 
-  const createRes = await evolutionFetch(config, '/instance/create', {
-    method: 'POST',
-    body: JSON.stringify(createPayload)
-  });
+  const createRes = await evolutionFetch(
+    config,
+    '/instance/create',
+    {
+      method: 'POST',
+      body: JSON.stringify(createPayload)
+    },
+    18000
+  );
 
-  // 3. Extract immediate QR / pairing if returned on create, otherwise request /instance/connect
-  let qrBase64: string | null = extractQrBase64(createRes.data);
-  let pairingCode: string | null = extractPairingCode(createRes.data);
+  let qrBase64: string | null = createRes.ok ? extractQrBase64(createRes.data) : null;
+  let pairingCode: string | null = createRes.ok ? extractPairingCode(createRes.data) : null;
 
-  if (!qrBase64 && !pairingCode) {
-    const connectQuery = normalizedPhone ? `?number=${encodeURIComponent(normalizedPhone)}` : '';
-    const connectRes = await evolutionFetch(
-      config,
-      `/instance/connect/${encodeURIComponent(instanceName)}${connectQuery}`,
-      { method: 'GET' }
-    );
+  // 3. Only call /instance/connect if /instance/create did NOT already return the needed code.
+  // Never call /instance/connect after already receiving a pairingCode, as a second call can rotate/invalidate it.
+  if (normalizedPhone && !pairingCode) {
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const firstConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone);
+    if (firstConnect.ok) {
+      qrBase64 = firstConnect.qrBase64 || qrBase64;
+      pairingCode = firstConnect.pairingCode || pairingCode;
+    }
 
-    if (!connectRes.ok && !createRes.ok) {
+    if (!pairingCode) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const secondConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone);
+      if (secondConnect.ok) {
+        qrBase64 = secondConnect.qrBase64 || qrBase64;
+        pairingCode = secondConnect.pairingCode || pairingCode;
+      }
+    }
+
+    if (!firstConnect.ok && !createRes.ok && !qrBase64 && !pairingCode) {
       return {
         ok: false,
         connectionStatus: 'disconnected',
         qrBase64: null,
         pairingCode: null,
         connectedPhone: null,
-        error: connectRes.data?.message || createRes.data?.message || `Evolution API retornou erro HTTP ${connectRes.status}`
+        pairedNumber: normalizedPhone,
+        error:
+          firstConnect.errorMessage ||
+          createRes.data?.message ||
+          `Evolution API retornou erro HTTP ${firstConnect.status}`
       };
     }
-
-    qrBase64 = extractQrBase64(connectRes.data);
-    pairingCode = extractPairingCode(connectRes.data);
+  } else if (!normalizedPhone && !qrBase64 && !pairingCode) {
+    const qrConnect = await fetchPairingOrQrFromConnect(config, instanceName, '');
+    if (qrConnect.ok) {
+      qrBase64 = qrConnect.qrBase64 || qrBase64;
+      pairingCode = qrConnect.pairingCode || pairingCode;
+    } else if (!createRes.ok) {
+      return {
+        ok: false,
+        connectionStatus: 'disconnected',
+        qrBase64: null,
+        pairingCode: null,
+        connectedPhone: null,
+        pairedNumber: null,
+        error:
+          qrConnect.errorMessage ||
+          createRes.data?.message ||
+          `Evolution API retornou erro HTTP ${qrConnect.status}`
+      };
+    }
   }
 
   return {
@@ -227,7 +317,8 @@ export async function connectEvolutionInstance(
     connectionStatus: 'connecting',
     qrBase64,
     pairingCode,
-    connectedPhone: null
+    connectedPhone: null,
+    pairedNumber: normalizedPhone || null
   };
 }
 
@@ -351,6 +442,291 @@ function extractQrBase64(data: any): string | null {
 
 function extractPairingCode(data: any): string | null {
   if (!data) return null;
-  const candidate = data?.pairingCode || data?.qrcode?.pairingCode || null;
-  return candidate ? String(candidate) : null;
+  const candidate =
+    data?.pairingCode ||
+    data?.qrcode?.pairingCode ||
+    data?.instance?.pairingCode ||
+    data?.data?.pairingCode ||
+    null;
+  const cleaned = candidate ? String(candidate).trim() : '';
+  return cleaned || null;
 }
+
+export interface EvolutionChatSummary {
+  remoteJid: string;
+  phone: string;
+  name: string;
+  lastMessage: string;
+  lastMessageId: string | null;
+  lastMessageFromMe: boolean;
+  lastTimestamp: number;
+  unreadCount: number;
+}
+
+export interface EvolutionChatMessage {
+  id: string;
+  remoteJid: string;
+  fromMe: boolean;
+  text: string;
+  timestamp: number;
+  pushName: string | null;
+}
+
+function parseTimestampMs(raw: unknown): number {
+  if (raw == null) return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw === 'string') {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum > 1e12 ? asNum : asNum * 1000;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof raw === 'object' && raw && 'low' in (raw as any)) {
+    const low = Number((raw as any).low);
+    if (Number.isFinite(low) && low > 0) return low * 1000;
+  }
+  return 0;
+}
+
+export function extractEvolutionMessageText(msgObj: any): string {
+  if (!msgObj || typeof msgObj !== 'object') return '';
+  const m = msgObj.message && typeof msgObj.message === 'object' ? msgObj.message : msgObj;
+
+  const direct =
+    m?.conversation ||
+    m?.extendedTextMessage?.text ||
+    m?.ephemeralMessage?.message?.extendedTextMessage?.text ||
+    m?.ephemeralMessage?.message?.conversation ||
+    m?.viewOnceMessage?.message?.imageMessage?.caption ||
+    m?.imageMessage?.caption ||
+    m?.videoMessage?.caption ||
+    m?.documentMessage?.caption ||
+    m?.buttonsResponseMessage?.selectedDisplayText ||
+    m?.listResponseMessage?.title ||
+    m?.templateButtonReplyMessage?.selectedDisplayText ||
+    msgObj?.text ||
+    msgObj?.body;
+
+  if (typeof direct === 'string' && direct.trim()) {
+    return direct.trim();
+  }
+  if (m?.audioMessage) return '[Áudio]';
+  if (m?.imageMessage) return '[Imagem]';
+  if (m?.videoMessage) return '[Vídeo]';
+  if (m?.documentMessage) return `[Documento: ${m.documentMessage.fileName || 'arquivo'}]`;
+  if (m?.stickerMessage) return '[Figurinha]';
+  if (m?.contactMessage || m?.contactsArrayMessage) return '[Contato]';
+  if (m?.locationMessage) return '[Localização]';
+  return '';
+}
+
+function isDirectIndividualJid(jid: string): boolean {
+  if (!jid) return false;
+  const lower = jid.toLowerCase();
+  if (
+    lower.endsWith('@g.us') ||
+    lower.endsWith('@broadcast') ||
+    lower.endsWith('@newsletter') ||
+    lower === 'status@broadcast'
+  ) {
+    return false;
+  }
+  const phonePart = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+  return phonePart.length >= 10 && phonePart.length <= 15;
+}
+
+export async function fetchEvolutionChats(
+  config: EvolutionServerConfig,
+  instanceName: string,
+  limit = 45
+): Promise<{ ok: boolean; chats: EvolutionChatSummary[]; error?: string }> {
+  try {
+    const [chatsRes, contactsRes] = await Promise.all([
+      evolutionFetch(
+        config,
+        `/chat/findChats/${encodeURIComponent(instanceName)}`,
+        { method: 'POST', body: JSON.stringify({}) },
+        12000
+      ),
+      evolutionFetch(
+        config,
+        `/chat/findContacts/${encodeURIComponent(instanceName)}`,
+        { method: 'POST', body: JSON.stringify({}) },
+        8000
+      ).catch(() => ({ ok: false, status: 0, data: null }))
+    ]);
+
+    if (!chatsRes.ok) {
+      return {
+        ok: false,
+        chats: [],
+        error: chatsRes.data?.message || chatsRes.data?.error || `HTTP ${chatsRes.status}`
+      };
+    }
+
+    const contactNameByJid = new Map<string, string>();
+    const rawContacts = Array.isArray(contactsRes.data)
+      ? contactsRes.data
+      : Array.isArray(contactsRes.data?.records)
+      ? contactsRes.data.records
+      : [];
+    for (const c of rawContacts) {
+      const jid = String(c?.remoteJid || c?.id || '').trim();
+      const cName = String(c?.pushName || c?.name || c?.verifiedName || '').trim();
+      if (jid && cName) {
+        contactNameByJid.set(jid, cName);
+        const phoneKey = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (phoneKey) contactNameByJid.set(phoneKey, cName);
+      }
+    }
+
+    const rawList = Array.isArray(chatsRes.data)
+      ? chatsRes.data
+      : Array.isArray(chatsRes.data?.records)
+      ? chatsRes.data.records
+      : Array.isArray(chatsRes.data?.chats)
+      ? chatsRes.data.chats
+      : [];
+
+    const byPhone = new Map<string, EvolutionChatSummary>();
+
+    for (const item of rawList) {
+      const remoteJid = String(item?.remoteJid || item?.id || item?.key?.remoteJid || '').trim();
+      if (!isDirectIndividualJid(remoteJid)) continue;
+      const phone = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+      const lastMsgObj = item?.lastMessage || null;
+      const lastText = extractEvolutionMessageText(lastMsgObj) || String(item?.lastMessageText || '').trim();
+      const ts = Math.max(
+        parseTimestampMs(lastMsgObj?.messageTimestamp),
+        parseTimestampMs(item?.updatedAt),
+        parseTimestampMs(item?.conversationTimestamp)
+      );
+      const fromMe = Boolean(lastMsgObj?.key?.fromMe);
+      const lastMessageId = lastMsgObj?.key?.id ? String(lastMsgObj.key.id) : null;
+      const pushNameCandidate =
+        String(item?.name || '').trim() ||
+        String(item?.pushName || '').trim() ||
+        (!fromMe && lastMsgObj?.pushName ? String(lastMsgObj.pushName).trim() : '') ||
+        contactNameByJid.get(remoteJid) ||
+        contactNameByJid.get(phone) ||
+        phone;
+
+      const summary: EvolutionChatSummary = {
+        remoteJid: `${phone}@s.whatsapp.net`,
+        phone,
+        name: pushNameCandidate,
+        lastMessage: lastText,
+        lastMessageId,
+        lastMessageFromMe: fromMe,
+        lastTimestamp: ts,
+        unreadCount: Number(item?.unreadCount || 0) || 0
+      };
+
+      const existing = byPhone.get(phone);
+      if (!existing || summary.lastTimestamp >= existing.lastTimestamp) {
+        byPhone.set(phone, {
+          ...summary,
+          name: summary.name !== phone ? summary.name : existing?.name || phone
+        });
+      }
+    }
+
+    const chats = Array.from(byPhone.values())
+      .sort((a, b) => b.lastTimestamp - a.lastTimestamp)
+      .slice(0, limit);
+
+    return { ok: true, chats };
+  } catch (err: any) {
+    return {
+      ok: false,
+      chats: [],
+      error: err?.name === 'AbortError' ? 'Tempo esgotado ao carregar conversas da Evolution API.' : (err?.message || 'Erro ao buscar conversas.')
+    };
+  }
+}
+
+export async function fetchEvolutionChatMessages(
+  config: EvolutionServerConfig,
+  instanceName: string,
+  remoteJidOrPhone: string,
+  limit = 50
+): Promise<{ ok: boolean; messages: EvolutionChatMessage[]; error?: string }> {
+  try {
+    const cleanPhone = remoteJidOrPhone.includes('@')
+      ? remoteJidOrPhone.split('@')[0].split(':')[0].replace(/\D/g, '')
+      : normalizeWhatsAppNumber(remoteJidOrPhone);
+    if (!cleanPhone || cleanPhone.length < 10) {
+      return { ok: false, messages: [], error: 'Contato inválido.' };
+    }
+
+    const remoteJid = remoteJidOrPhone.includes('@')
+      ? remoteJidOrPhone
+      : `${cleanPhone}@s.whatsapp.net`;
+
+    const res = await evolutionFetch(
+      config,
+      `/chat/findMessages/${encodeURIComponent(instanceName)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          where: { key: { remoteJid } },
+          page: 1,
+          offset: limit
+        })
+      },
+      12000
+    );
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        messages: [],
+        error: res.data?.message || res.data?.error || `HTTP ${res.status}`
+      };
+    }
+
+    const rawRecords = Array.isArray(res.data?.messages?.records)
+      ? res.data.messages.records
+      : Array.isArray(res.data?.records)
+      ? res.data.records
+      : Array.isArray(res.data?.messages)
+      ? res.data.messages
+      : Array.isArray(res.data)
+      ? res.data
+      : [];
+
+    const seen = new Set<string>();
+    const messages: EvolutionChatMessage[] = [];
+
+    for (const row of rawRecords) {
+      const id = String(row?.key?.id || row?.id || '').trim();
+      if (!id || seen.has(id)) continue;
+      const text = extractEvolutionMessageText(row);
+      if (!text) continue;
+      seen.add(id);
+
+      messages.push({
+        id,
+        remoteJid: String(row?.key?.remoteJid || remoteJid),
+        fromMe: Boolean(row?.key?.fromMe),
+        text,
+        timestamp: parseTimestampMs(row?.messageTimestamp || row?.createdAt),
+        pushName: row?.pushName ? String(row.pushName).trim() : null
+      });
+    }
+
+    messages.sort((a, b) => a.timestamp - b.timestamp);
+    return { ok: true, messages: messages.slice(-limit) };
+  } catch (err: any) {
+    return {
+      ok: false,
+      messages: [],
+      error: err?.name === 'AbortError' ? 'Tempo esgotado ao carregar mensagens.' : (err?.message || 'Erro ao buscar mensagens.')
+    };
+  }
+}
+

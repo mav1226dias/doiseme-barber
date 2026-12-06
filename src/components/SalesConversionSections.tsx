@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   ArrowRight,
   CalendarClock,
@@ -419,14 +420,25 @@ export function SalesRoiCalculatorSection({
             </div>
           </div>
 
-          <a
-            href={ctaHref}
-            onClick={onCtaClick}
-            className="w-full inline-flex items-center justify-center gap-2 bg-[#D4AF37] text-black font-bold text-sm sm:text-base py-3.5 px-5 rounded-xl hover:bg-[#e3c04f] transition-colors text-center"
-          >
-            <span>{ctaLabel}</span>
-            <ArrowRight className="w-4 h-4 shrink-0" />
-          </a>
+          {ctaHref.startsWith('/') ? (
+            <Link
+              to={ctaHref}
+              onClick={onCtaClick}
+              className="w-full inline-flex items-center justify-center gap-2 bg-[#D4AF37] text-black font-bold text-sm sm:text-base py-3.5 px-5 rounded-xl hover:bg-[#e3c04f] transition-colors text-center"
+            >
+              <span>{ctaLabel}</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </Link>
+          ) : (
+            <a
+              href={ctaHref}
+              onClick={onCtaClick}
+              className="w-full inline-flex items-center justify-center gap-2 bg-[#D4AF37] text-black font-bold text-sm sm:text-base py-3.5 px-5 rounded-xl hover:bg-[#e3c04f] transition-colors text-center"
+            >
+              <span>{ctaLabel}</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </a>
+          )}
         </div>
       </div>
     </section>

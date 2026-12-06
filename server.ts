@@ -138,8 +138,15 @@ import {
   connectEvolutionInstance,
   getEvolutionConnectionState,
   logoutEvolutionInstance,
-  sendEvolutionTextMessage
+  sendEvolutionTextMessage,
+  fetchEvolutionChats,
+  fetchEvolutionChatMessages
 } from './src/services/evolutionService.js';
+import {
+  generateProspectSalesTurn,
+  hasServerGeminiApiKey,
+  mapGeminiSdkError
+} from './src/modules/communication/core/masterProspectingAi.js';
 
 const IS_PRODUCTION = isStrictStagingOrProductionRuntime();
 
@@ -11140,15 +11147,37 @@ async function startServer() {
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey) {
         return res.status(400).json({ error: 'Configure a Evolution API (servidor próprio ou da plataforma) antes de conectar.' });
       }
-      const pairingPhone = typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : undefined;
-      const result = await connectEvolutionInstance(runtimeConfig, instanceName, pairingPhone);
+      const mode: 'pairing' | 'qr' = req.body?.mode === 'qr' ? 'qr' : (req.body?.mode === 'pairing' ? 'pairing' : ((req.body?.pairingPhone || req.body?.phoneNumber) ? 'pairing' : 'qr'));
+      const rawPhone = typeof req.body?.pairingPhone === 'string'
+        ? req.body.pairingPhone.trim()
+        : (typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber.trim() : '');
+
+      if (mode === 'pairing' && rawPhone.replace(/\D/g, '').length < 10) {
+        return res.status(400).json({ error: 'Informe o número do WhatsApp com DDD (ex: 11999998888) para gerar o código de 8 dígitos.' });
+      }
+
+      const forceReset = Boolean(req.body?.forceReset);
+      const result = await connectEvolutionInstance(
+        runtimeConfig,
+        instanceName,
+        mode === 'pairing' ? rawPhone : undefined,
+        { forceReset }
+      );
       if (!result.ok) {
         return res.status(502).json({ error: result.error || 'Não foi possível iniciar a conexão do WhatsApp na Evolution API.' });
       }
-      res.json(result);
+      res.json({
+        ...result,
+        instanceName,
+        mode,
+        warning:
+          mode === 'pairing' && result.connectionStatus !== 'connected' && !result.pairingCode
+            ? 'A Evolution API não retornou o código de 8 dígitos nesta tentativa. Confira se o número tem DDI/DDD corretos (ex: 11999998888) e clique em "Limpar sessão e tentar Código novamente".'
+            : null
+      });
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_CONNECT_ERR]', e);
-      res.status(500).json(safeErrorResponse(e, 'Erro ao gerar QR Code na Evolution API'));
+      res.status(500).json(safeErrorResponse(e, 'Erro ao gerar conexão na Evolution API'));
     }
   });
 
@@ -11291,6 +11320,726 @@ async function startServer() {
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_BATCH_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao processar lote via Evolution API'));
+    }
+  });
+
+  // --- AFFILIATE WHATSAPP INBOX, CONTACTS UPLOAD & LUNA AI CONTROL ---
+  interface AffiliateEvoContact {
+    id: string;
+    name: string;
+    phone: string;
+    city: string;
+    notes: string;
+    status: 'pending' | 'sent' | 'replied' | 'paused' | 'opted_out';
+    lastSentAt: string | null;
+    createdAt: string;
+  }
+
+  interface AffiliateEvoLunaChatInsight {
+    stage: string;
+    summaryForOwner: string;
+    handoffToOwner: boolean;
+    updatedAt: string;
+  }
+
+  interface AffiliateEvoLunaConfig {
+    enabled: boolean;
+    autoReplyIncoming: boolean;
+    offerUrl: string;
+    businessType: string;
+    customInstructions: string;
+    pausedPhones: string[];
+    repliedMessageIds: string[];
+    chatInsights: Record<string, AffiliateEvoLunaChatInsight>;
+    updatedAt: string;
+  }
+
+  const getAffiliateEvoContacts = async (affiliateId: string): Promise<AffiliateEvoContact[]> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_contacts:${affiliateId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const saveAffiliateEvoContacts = async (
+    affiliateId: string,
+    contacts: AffiliateEvoContact[]
+  ): Promise<AffiliateEvoContact[]> => {
+    const trimmed = contacts.slice(0, 300);
+    await cloudNicheDb.setPlatformSetting(`affiliate_evo_contacts:${affiliateId}`, JSON.stringify(trimmed));
+    return trimmed;
+  };
+
+  const getAffiliateEvoLunaConfig = async (
+    affiliate: any,
+    originHint?: string
+  ): Promise<AffiliateEvoLunaConfig> => {
+    const cleanOrigin =
+      originHint && /^https?:\/\//i.test(originHint)
+        ? originHint.replace(/\/+$/, '')
+        : 'https://doisemepro.vercel.app';
+    const defaultOfferUrl = `${cleanOrigin}/lash/${affiliate.code}`;
+
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_luna:${affiliate.id}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          enabled: Boolean(parsed?.enabled),
+          autoReplyIncoming: parsed?.autoReplyIncoming !== false,
+          offerUrl: typeof parsed?.offerUrl === 'string' && parsed.offerUrl.trim() ? parsed.offerUrl.trim() : defaultOfferUrl,
+          businessType: typeof parsed?.businessType === 'string' && parsed.businessType.trim() ? parsed.businessType.trim() : 'lash_design',
+          customInstructions: typeof parsed?.customInstructions === 'string' ? parsed.customInstructions.slice(0, 1400) : '',
+          pausedPhones: Array.isArray(parsed?.pausedPhones) ? parsed.pausedPhones.map(String).slice(0, 300) : [],
+          repliedMessageIds: Array.isArray(parsed?.repliedMessageIds) ? parsed.repliedMessageIds.map(String).slice(-250) : [],
+          chatInsights: parsed?.chatInsights && typeof parsed.chatInsights === 'object' ? parsed.chatInsights : {},
+          updatedAt: String(parsed?.updatedAt || new Date().toISOString())
+        };
+      }
+    } catch {
+      // Fallback to default config
+    }
+
+    return {
+      enabled: false,
+      autoReplyIncoming: true,
+      offerUrl: defaultOfferUrl,
+      businessType: 'lash_design',
+      customInstructions: '',
+      pausedPhones: [],
+      repliedMessageIds: [],
+      chatInsights: {},
+      updatedAt: new Date().toISOString()
+    };
+  };
+
+  const saveAffiliateEvoLunaConfig = async (
+    affiliateId: string,
+    cfg: AffiliateEvoLunaConfig
+  ): Promise<AffiliateEvoLunaConfig> => {
+    const next: AffiliateEvoLunaConfig = {
+      ...cfg,
+      pausedPhones: Array.from(new Set(cfg.pausedPhones.map((p) => normalizeWhatsAppNumber(p)).filter(Boolean))).slice(0, 300),
+      repliedMessageIds: Array.from(new Set(cfg.repliedMessageIds.filter(Boolean))).slice(-250),
+      updatedAt: new Date().toISOString()
+    };
+    await cloudNicheDb.setPlatformSetting(`affiliate_evo_luna:${affiliateId}`, JSON.stringify(next));
+    return next;
+  };
+
+  // List real WhatsApp conversations from connected Evolution API instance
+  api.get('/affiliate/me/evolution/chats', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const [{ runtimeConfig, instanceName }, luna, contacts, logs] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLunaConfig(req.affiliate),
+        getAffiliateEvoContacts(req.affiliate.id),
+        getAffiliateEvoLogs(req.affiliate.id)
+      ]);
+
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.json({ chats: [], luna, aiProviderConfigured: hasServerGeminiApiKey() });
+      }
+
+      const fetched = await fetchEvolutionChats(runtimeConfig, instanceName, 50);
+      const contactByPhone = new Map<string, AffiliateEvoContact>();
+      for (const c of contacts) {
+        if (c.phone) contactByPhone.set(normalizeWhatsAppNumber(c.phone), c);
+      }
+
+      const mergedMap = new Map<string, any>();
+      for (const chat of fetched.chats) {
+        const normPhone = normalizeWhatsAppNumber(chat.phone);
+        const imported = contactByPhone.get(normPhone);
+        mergedMap.set(normPhone, {
+          ...chat,
+          phone: normPhone,
+          name: imported?.name && chat.name === chat.phone ? imported.name : chat.name,
+          lunaPaused: luna.pausedPhones.includes(normPhone),
+          lunaInsight: luna.chatInsights[normPhone] || null
+        });
+      }
+
+      // Include recent sent logs not yet returned by findChats
+      for (const log of logs.slice(0, 20)) {
+        const normPhone = normalizeWhatsAppNumber(log.phone);
+        if (!normPhone || normPhone.length < 10 || mergedMap.has(normPhone)) continue;
+        mergedMap.set(normPhone, {
+          remoteJid: `${normPhone}@s.whatsapp.net`,
+          phone: normPhone,
+          name: log.recipientName || normPhone,
+          lastMessage: log.preview,
+          lastMessageId: log.messageId || log.id,
+          lastMessageFromMe: true,
+          lastTimestamp: Date.parse(log.createdAt) || Date.now(),
+          unreadCount: 0,
+          lunaPaused: luna.pausedPhones.includes(normPhone),
+          lunaInsight: luna.chatInsights[normPhone] || null
+        });
+      }
+
+      const chats = Array.from(mergedMap.values()).sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
+
+      res.json({
+        chats,
+        evolutionError: fetched.ok ? null : (fetched.error || null),
+        luna,
+        aiProviderConfigured: hasServerGeminiApiKey()
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_CHATS_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar conversas do WhatsApp'));
+    }
+  });
+
+  // Load real messages for a specific WhatsApp chat
+  api.get('/affiliate/me/evolution/chats/:phone/messages', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const normPhone = normalizeWhatsAppNumber(String(req.params.phone || ''));
+      if (!normPhone || normPhone.length < 10) {
+        return res.status(400).json({ error: 'Número de contato inválido.' });
+      }
+
+      const [{ runtimeConfig, instanceName }, luna] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLunaConfig(req.affiliate)
+      ]);
+
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Evolution API não configurada.' });
+      }
+
+      const fetched = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 50);
+      res.json({
+        phone: normPhone,
+        messages: fetched.messages,
+        evolutionError: fetched.ok ? null : (fetched.error || null),
+        lunaPaused: luna.pausedPhones.includes(normPhone),
+        lunaInsight: luna.chatInsights[normPhone] || null
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_CHAT_MSGS_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar mensagens da conversa'));
+    }
+  });
+
+  // Contacts list (uploaded from file or added manually)
+  api.get('/affiliate/me/evolution/contacts', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const contacts = await getAffiliateEvoContacts(req.affiliate.id);
+      res.json({ contacts });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar contatos salvos'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/contacts/import', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const incoming = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
+      const replace = Boolean(req.body?.replace);
+      if (incoming.length === 0) {
+        return res.status(400).json({ error: 'Nenhum contato válido encontrado no arquivo.' });
+      }
+
+      const existing = replace ? [] : await getAffiliateEvoContacts(req.affiliate.id);
+      const byPhone = new Map<string, AffiliateEvoContact>();
+      for (const c of existing) {
+        const p = normalizeWhatsAppNumber(c.phone);
+        if (p) byPhone.set(p, c);
+      }
+
+      let added = 0;
+      let updated = 0;
+      const nowIso = new Date().toISOString();
+
+      for (const raw of incoming.slice(0, 300)) {
+        const phone = normalizeWhatsAppNumber(String(raw?.phone || ''));
+        if (!phone || phone.length < 10 || phone.length > 15) continue;
+        const name = sanitizePlainText(String(raw?.name || ''), 90) || phone;
+        const city = sanitizePlainText(String(raw?.city || ''), 60);
+        const notes = sanitizePlainText(String(raw?.notes || ''), 180);
+
+        const prev = byPhone.get(phone);
+        if (prev) {
+          byPhone.set(phone, {
+            ...prev,
+            name: name !== phone ? name : prev.name,
+            city: city || prev.city,
+            notes: notes || prev.notes
+          });
+          updated += 1;
+        } else {
+          byPhone.set(phone, {
+            id: nodeCrypto.randomUUID(),
+            name,
+            phone,
+            city,
+            notes,
+            status: 'pending',
+            lastSentAt: null,
+            createdAt: nowIso
+          });
+          added += 1;
+        }
+      }
+
+      const saved = await saveAffiliateEvoContacts(req.affiliate.id, Array.from(byPhone.values()));
+      res.json({
+        success: true,
+        added,
+        updated,
+        total: saved.length,
+        contacts: saved
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_CONTACTS_IMPORT_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao importar contatos'));
+    }
+  });
+
+  api.delete('/affiliate/me/evolution/contacts/:contactId', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const targetId = String(req.params.contactId || '');
+      const existing = await getAffiliateEvoContacts(req.affiliate.id);
+      const next = existing.filter((c) => c.id !== targetId);
+      const saved = await saveAffiliateEvoContacts(req.affiliate.id, next);
+      res.json({ success: true, contacts: saved });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao remover contato'));
+    }
+  });
+
+  api.delete('/affiliate/me/evolution/contacts', authenticateAffiliate, async (req: any, res) => {
+    try {
+      await saveAffiliateEvoContacts(req.affiliate.id, []);
+      res.json({ success: true, contacts: [] });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao limpar lista de contatos'));
+    }
+  });
+
+  // Luna AI Settings & ON/OFF Toggle for Affiliate WhatsApp
+  api.get('/affiliate/me/evolution/luna', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.query?.origin === 'string' ? req.query.origin : undefined;
+      const luna = await getAffiliateEvoLunaConfig(req.affiliate, origin);
+      res.json({
+        luna,
+        aiProviderConfigured: hasServerGeminiApiKey()
+      });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar configurações da Luna'));
+    }
+  });
+
+  api.put('/affiliate/me/evolution/luna', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const current = await getAffiliateEvoLunaConfig(req.affiliate, origin);
+
+      let pausedPhones = [...current.pausedPhones];
+      if (req.body?.togglePhonePause && typeof req.body.togglePhonePause === 'object') {
+        const p = normalizeWhatsAppNumber(String(req.body.togglePhonePause.phone || ''));
+        const paused = Boolean(req.body.togglePhonePause.paused);
+        if (p) {
+          pausedPhones = paused
+            ? Array.from(new Set([...pausedPhones, p]))
+            : pausedPhones.filter((x) => x !== p);
+        }
+      } else if (Array.isArray(req.body?.pausedPhones)) {
+        pausedPhones = req.body.pausedPhones.map((p: any) => normalizeWhatsAppNumber(String(p || ''))).filter(Boolean);
+      }
+
+      const rawOfferUrl = typeof req.body?.offerUrl === 'string' ? req.body.offerUrl.trim() : '';
+      const safeOfferUrl = rawOfferUrl && /^https?:\/\//i.test(rawOfferUrl) ? rawOfferUrl.slice(0, 300) : current.offerUrl;
+
+      const saved = await saveAffiliateEvoLunaConfig(req.affiliate.id, {
+        ...current,
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : current.enabled,
+        autoReplyIncoming:
+          typeof req.body?.autoReplyIncoming === 'boolean'
+            ? req.body.autoReplyIncoming
+            : current.autoReplyIncoming,
+        offerUrl: safeOfferUrl,
+        businessType:
+          typeof req.body?.businessType === 'string' && req.body.businessType.trim()
+            ? sanitizePlainText(req.body.businessType, 40)
+            : current.businessType,
+        customInstructions:
+          typeof req.body?.customInstructions === 'string'
+            ? sanitizePlainText(req.body.customInstructions, 1400)
+            : current.customInstructions,
+        pausedPhones
+      });
+
+      res.json({
+        success: true,
+        luna: saved,
+        aiProviderConfigured: hasServerGeminiApiKey()
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_LUNA_PUT_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao atualizar configurações da Luna'));
+    }
+  });
+
+  // Generate (and optionally send) a Luna AI reply for a specific WhatsApp chat
+  api.post('/affiliate/me/evolution/luna/reply', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const normPhone = normalizeWhatsAppNumber(String(req.body?.phone || ''));
+      const contactName = sanitizePlainText(String(req.body?.contactName || ''), 90) || normPhone;
+      const sendImmediately = Boolean(req.body?.sendImmediately);
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+
+      if (!normPhone || normPhone.length < 10) {
+        return res.status(400).json({ error: 'Selecione uma conversa válida.' });
+      }
+
+      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateEvoContacts(req.affiliate.id)
+      ]);
+
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API primeiro.' });
+      }
+
+      const fetched = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 20);
+      const msgs = fetched.messages || [];
+      const contactRecord = contacts.find((c) => normalizeWhatsAppNumber(c.phone) === normPhone);
+
+      const lastInbound = [...msgs].reverse().find((m) => !m.fromMe);
+      const historyBeforeLast = msgs
+        .filter((m) => m.id !== lastInbound?.id)
+        .slice(-14)
+        .map((m) => ({
+          role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
+          text: m.text
+        }));
+
+      const latestUserMessage =
+        String(req.body?.overridePrompt || '').trim() ||
+        lastInbound?.text ||
+        'Oi, tudo bem? Como funciona o sistema de agenda para lash designer?';
+
+      const decision = await generateProspectSalesTurn({
+        businessName: contactRecord?.name || contactName,
+        businessType: (luna.businessType as any) || 'lash_design',
+        city: contactRecord?.city || null,
+        notes: contactRecord?.notes || null,
+        offerUrl: luna.offerUrl,
+        trialDays: 7,
+        maxDiscountPercent: 20,
+        salesPlaybookPrompt:
+          luna.customInstructions ||
+          `Você está prospectando lash designers e profissionais de beleza pelo WhatsApp conectado. Quando a pessoa aceitar ver a página/demo ou quiser testar grátis, envie o link oficial: ${luna.offerUrl}.`,
+        history: historyBeforeLast,
+        latestUserMessage
+      });
+
+      let sentResult: { ok: boolean; messageId?: string; error?: string } | null = null;
+      let updatedLuna = luna;
+
+      if (sendImmediately) {
+        sentResult = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, decision.reply);
+        await appendAffiliateEvoLogs(req.affiliate.id, [
+          {
+            id: nodeCrypto.randomUUID(),
+            phone: normPhone,
+            recipientName: `${contactName} (Luna IA)`,
+            preview: decision.reply.slice(0, 120),
+            status: sentResult.ok ? 'sent' : 'failed',
+            messageId: sentResult.messageId,
+            error: sentResult.error,
+            createdAt: new Date().toISOString()
+          }
+        ]);
+
+        if (!sentResult.ok) {
+          return res.status(502).json({
+            error: sentResult.error || 'A Luna gerou a resposta, mas houve erro ao enviar pela Evolution API.',
+            decision
+          });
+        }
+
+        const nextRepliedIds = lastInbound?.id
+          ? [...luna.repliedMessageIds, lastInbound.id]
+          : luna.repliedMessageIds;
+        const nextPaused = decision.shouldPauseAutomation
+          ? Array.from(new Set([...luna.pausedPhones, normPhone]))
+          : luna.pausedPhones;
+
+        updatedLuna = await saveAffiliateEvoLunaConfig(req.affiliate.id, {
+          ...luna,
+          repliedMessageIds: nextRepliedIds,
+          pausedPhones: nextPaused,
+          chatInsights: {
+            ...luna.chatInsights,
+            [normPhone]: {
+              stage: decision.stage,
+              summaryForOwner: decision.summaryForOwner,
+              handoffToOwner: decision.handoffToOwner,
+              updatedAt: new Date().toISOString()
+            }
+          }
+        });
+      }
+
+      res.json({
+        success: true,
+        sent: Boolean(sentResult?.ok),
+        decision,
+        luna: updatedLuna
+      });
+    } catch (e: any) {
+      const mapped = mapGeminiSdkError(e);
+      res.status(mapped.statusCode).json({ error: mapped.userMessage, code: mapped.code });
+    }
+  });
+
+  // Safe auto-reply sync tick: answers unanswered incoming chats while Luna is enabled
+  api.post('/affiliate/me/evolution/luna/sync', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateEvoContacts(req.affiliate.id)
+      ]);
+
+      if (!luna.enabled || !luna.autoReplyIncoming) {
+        return res.json({
+          enabled: luna.enabled,
+          autoReplyIncoming: luna.autoReplyIncoming,
+          processed: 0,
+          repliedCount: 0,
+          replies: [],
+          luna
+        });
+      }
+
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.json({ enabled: true, processed: 0, repliedCount: 0, replies: [], luna });
+      }
+
+      const fetchedChats = await fetchEvolutionChats(runtimeConfig, instanceName, 20);
+      if (!fetchedChats.ok) {
+        return res.json({
+          enabled: true,
+          processed: 0,
+          repliedCount: 0,
+          replies: [],
+          evolutionError: fetchedChats.error,
+          luna
+        });
+      }
+
+      const nowMs = Date.now();
+      const maxAgeMs = 12 * 60 * 60 * 1000;
+      const repliedSet = new Set(luna.repliedMessageIds);
+      const pausedSet = new Set(luna.pausedPhones);
+      const nextInsights = { ...luna.chatInsights };
+      const newLogs: AffiliateEvoDispatchLog[] = [];
+      const replies: Array<{ phone: string; name: string; reply: string; stage: string }> = [];
+
+      let processed = 0;
+      for (const chat of fetchedChats.chats) {
+        if (replies.length >= 3) break;
+        const normPhone = normalizeWhatsAppNumber(chat.phone);
+        if (!normPhone || pausedSet.has(normPhone)) continue;
+        if (chat.lastMessageFromMe) continue;
+        if (!chat.lastMessageId || repliedSet.has(chat.lastMessageId)) continue;
+        if (chat.lastTimestamp && nowMs - chat.lastTimestamp > maxAgeMs) continue;
+
+        processed += 1;
+        const msgRes = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 16);
+        const msgs = msgRes.messages || [];
+        const latestMsg = msgs[msgs.length - 1];
+        if (!latestMsg || latestMsg.fromMe || repliedSet.has(latestMsg.id)) {
+          repliedSet.add(chat.lastMessageId);
+          continue;
+        }
+
+        const contactRecord = contacts.find((c) => normalizeWhatsAppNumber(c.phone) === normPhone);
+        const history = msgs.slice(0, -1).slice(-12).map((m) => ({
+          role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
+          text: m.text
+        }));
+
+        try {
+          const decision = await generateProspectSalesTurn({
+            businessName: contactRecord?.name || chat.name || normPhone,
+            businessType: (luna.businessType as any) || 'lash_design',
+            city: contactRecord?.city || null,
+            notes: contactRecord?.notes || null,
+            offerUrl: luna.offerUrl,
+            trialDays: 7,
+            maxDiscountPercent: 20,
+            salesPlaybookPrompt:
+              luna.customInstructions ||
+              `Você está prospectando lash designers e profissionais de beleza pelo WhatsApp conectado. Quando a pessoa aceitar ver a página/demo ou quiser testar grátis, envie o link oficial: ${luna.offerUrl}.`,
+            history,
+            latestUserMessage: latestMsg.text
+          });
+
+          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, decision.reply);
+          newLogs.push({
+            id: nodeCrypto.randomUUID(),
+            phone: normPhone,
+            recipientName: `${chat.name || normPhone} (Luna Auto)`,
+            preview: decision.reply.slice(0, 120),
+            status: sendRes.ok ? 'sent' : 'failed',
+            messageId: sendRes.messageId,
+            error: sendRes.error,
+            createdAt: new Date().toISOString()
+          });
+
+          if (sendRes.ok) {
+            repliedSet.add(chat.lastMessageId);
+            repliedSet.add(latestMsg.id);
+            if (decision.shouldPauseAutomation) {
+              pausedSet.add(normPhone);
+            }
+            nextInsights[normPhone] = {
+              stage: decision.stage,
+              summaryForOwner: decision.summaryForOwner,
+              handoffToOwner: decision.handoffToOwner,
+              updatedAt: new Date().toISOString()
+            };
+            replies.push({
+              phone: normPhone,
+              name: chat.name || normPhone,
+              reply: decision.reply,
+              stage: decision.stage
+            });
+
+            if (contactRecord) {
+              contactRecord.status = decision.stage === 'opted_out' ? 'opted_out' : 'replied';
+            }
+          }
+        } catch (aiErr: any) {
+          console.warn('[AFFILIATE_LUNA_SYNC_CHAT_WARN]', aiErr?.message || aiErr);
+        }
+      }
+
+      if (newLogs.length > 0) {
+        await appendAffiliateEvoLogs(req.affiliate.id, newLogs);
+      }
+      if (replies.length > 0) {
+        await saveAffiliateEvoContacts(req.affiliate.id, contacts);
+      }
+
+      const savedLuna = await saveAffiliateEvoLunaConfig(req.affiliate.id, {
+        ...luna,
+        repliedMessageIds: Array.from(repliedSet),
+        pausedPhones: Array.from(pausedSet),
+        chatInsights: nextInsights
+      });
+
+      res.json({
+        enabled: savedLuna.enabled,
+        processed,
+        repliedCount: replies.length,
+        replies,
+        luna: savedLuna
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_LUNA_SYNC_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro na sincronização automática da Luna'));
+    }
+  });
+
+  // Launch Luna first-contact outreach for selected uploaded contacts (only when Luna is ON)
+  api.post('/affiliate/me/evolution/luna/outreach', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const contactIds: string[] = Array.isArray(req.body?.contactIds) ? req.body.contactIds.map(String) : [];
+      const customTemplate = typeof req.body?.template === 'string' ? req.body.template.trim() : '';
+
+      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateEvoContacts(req.affiliate.id)
+      ]);
+
+      if (!luna.enabled) {
+        return res.status(400).json({ error: 'Ative a IA Luna antes de iniciar o disparo pela Luna.' });
+      }
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API primeiro.' });
+      }
+
+      const selected = contacts
+        .filter((c) => (contactIds.length > 0 ? contactIds.includes(c.id) : c.status === 'pending'))
+        .slice(0, 15);
+
+      if (selected.length === 0) {
+        return res.status(400).json({ error: 'Nenhum contato pendente/selecionado para disparo.' });
+      }
+
+      const defaultLunaOpener =
+        'Oi {nome}, tudo bem? Sou a Luna, assistente do Marcus 😊 Vi seu trabalho com cílios e fiquei curiosa: quando alguma cliente chama no WhatsApp à noite ou enquanto você está atendendo com as mãos ocupadas na pinça, quem consegue responder por aí?';
+
+      const templateToUse = customTemplate || defaultLunaOpener;
+      const newLogs: AffiliateEvoDispatchLog[] = [];
+      let sent = 0;
+      let failed = 0;
+
+      for (let i = 0; i < selected.length; i++) {
+        const c = selected[i];
+        const firstName = c.name.split(/\s+/)[0] || 'tudo bem';
+        const messageText = templateToUse
+          .replace(/\{nome\}/gi, firstName)
+          .replace(/\{nome_completo\}/gi, c.name)
+          .replace(/\{cidade\}/gi, c.city || 'sua região')
+          .replace(/\{link\}/gi, luna.offerUrl);
+
+        const result = await sendEvolutionTextMessage(runtimeConfig, instanceName, c.phone, messageText);
+        if (result.ok) {
+          sent += 1;
+          c.status = 'sent';
+          c.lastSentAt = new Date().toISOString();
+        } else {
+          failed += 1;
+        }
+
+        newLogs.push({
+          id: nodeCrypto.randomUUID(),
+          phone: c.phone,
+          recipientName: `${c.name} (Luna Prospecção)`,
+          preview: messageText.slice(0, 120),
+          status: result.ok ? 'sent' : 'failed',
+          messageId: result.messageId,
+          error: result.error,
+          createdAt: new Date().toISOString()
+        });
+
+        if (i < selected.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+        }
+      }
+
+      const [logs, savedContacts] = await Promise.all([
+        appendAffiliateEvoLogs(req.affiliate.id, newLogs),
+        saveAffiliateEvoContacts(req.affiliate.id, contacts)
+      ]);
+
+      res.json({
+        success: true,
+        total: selected.length,
+        sent,
+        failed,
+        contacts: savedContacts,
+        logs
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_LUNA_OUTREACH_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao disparar contatos pela Luna'));
     }
   });
 

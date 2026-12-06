@@ -36,6 +36,42 @@ function toSlug(text: string): string {
     .replace(/-+$/, '');
 }
 
+interface OfficialRegisterPlan {
+  slug: 'individual' | 'pro' | 'completo';
+  name: string;
+  priceLabel: string;
+  limitLabel: string;
+}
+
+const OFFICIAL_REGISTER_PLANS: Record<OfficialRegisterPlan['slug'], OfficialRegisterPlan> = {
+  individual: {
+    slug: 'individual',
+    name: 'Individual',
+    priceLabel: 'R$ 79,90/mês',
+    limitLabel: '1 profissional · 7 dias grátis'
+  },
+  pro: {
+    slug: 'pro',
+    name: 'Pro',
+    priceLabel: 'R$ 119,90/mês',
+    limitLabel: 'até 4 profissionais · 7 dias grátis'
+  },
+  completo: {
+    slug: 'completo',
+    name: 'Completo',
+    priceLabel: 'R$ 139,90/mês',
+    limitLabel: 'equipe ilimitada · 7 dias grátis'
+  }
+};
+
+function resolveRegisterPlanSlug(raw: string | null): OfficialRegisterPlan['slug'] | null {
+  const normalized = String(raw || '').trim().toLowerCase();
+  if (normalized === 'individual' || normalized === 'essencial') return 'individual';
+  if (normalized === 'pro' || normalized === 'profissional') return 'pro';
+  if (normalized === 'completo' || normalized === 'premium') return 'completo';
+  return null;
+}
+
 interface RegisterProps {
   defaultSegment?: string;
 }
@@ -45,12 +81,19 @@ export default function Register({ defaultSegment }: RegisterProps) {
   const [searchParams] = useSearchParams();
   const isDeliveryRegistration = Boolean(defaultSegment && isDeliverySegment(defaultSegment));
   const nichoParam = searchParams.get('nicho');
+  const hasUrlRef = Boolean(searchParams.get('ref'));
+  const resolvedInitialPlan = resolveRegisterPlanSlug(searchParams.get('plano'));
+  const [selectedPlanSlug, setSelectedPlanSlug] = useState<OfficialRegisterPlan['slug']>(
+    resolvedInitialPlan || 'completo'
+  );
   const resolvedInitialSegment = isDeliveryRegistration
     ? 'delivery'
     : nichoParam && SEGMENTS[nichoParam] && !isDeliverySegment(nichoParam)
     ? nichoParam
     : defaultSegment && SEGMENTS[defaultSegment] && !isDeliverySegment(defaultSegment)
     ? defaultSegment
+    : hasUrlRef && SEGMENTS['beauty_salon']
+    ? 'beauty_salon'
     : 'barbershop';
 
   const selectableRegisterSegments = isDeliveryRegistration
@@ -380,6 +423,45 @@ export default function Register({ defaultSegment }: RegisterProps) {
               >
                 Ver oferta ({partnerInfo.code})
               </Link>
+            </div>
+          )}
+
+          {!isDelivery && (
+            <div className="mb-5 p-4 rounded-xl border border-white/10 bg-black/40 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#D4AF37]">
+                  Plano selecionado para após os 7 dias grátis
+                </span>
+                <span className="text-xs font-bold text-white tabular-nums">
+                  {OFFICIAL_REGISTER_PLANS[selectedPlanSlug].name} — {OFFICIAL_REGISTER_PLANS[selectedPlanSlug].priceLabel}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(['individual', 'pro', 'completo'] as const).map((slugKey) => {
+                  const plan = OFFICIAL_REGISTER_PLANS[slugKey];
+                  const active = selectedPlanSlug === slugKey;
+                  return (
+                    <button
+                      key={slugKey}
+                      type="button"
+                      onClick={() => setSelectedPlanSlug(slugKey)}
+                      className={`px-2.5 py-2 rounded-lg border text-left transition-colors ${
+                        active
+                          ? 'bg-[#D4AF37]/15 border-[#D4AF37] text-white'
+                          : 'bg-white/[0.02] border-white/10 text-zinc-400 hover:text-white hover:border-white/25'
+                      }`}
+                    >
+                      <div className="text-xs font-bold leading-tight">{plan.name}</div>
+                      <div className="text-[11px] font-semibold text-[#D4AF37] tabular-nums mt-0.5">
+                        {plan.priceLabel}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                {OFFICIAL_REGISTER_PLANS[selectedPlanSlug].limitLabel} · Sem cobrança durante o período de teste.
+              </p>
             </div>
           )}
 
