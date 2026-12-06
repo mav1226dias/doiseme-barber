@@ -18,6 +18,7 @@ import Terms from './pages/public/Terms';
 import Privacy from './pages/public/Privacy';
 import AffiliatePortal from './pages/public/AffiliatePortal';
 import AffiliateSalesPage from './pages/public/AffiliateSalesPage';
+import LashAffiliateSalesPage from './pages/public/LashAffiliateSalesPage';
 import KiwifySalesPage from './pages/public/KiwifySalesPage';
 import MediaKitShowcase from './pages/public/MediaKitShowcase';
 import Login from './pages/admin/Login';
@@ -107,7 +108,7 @@ function AdminIndexRoute() {
   return <Dashboard />;
 }
 
-const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api', 'media-kit']);
+const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api', 'media-kit', 'lash']);
 
 function LegacyShopSubpathRedirect({ subpath }: { subpath: 'loja' | 'cardapio' }) {
   const { slug } = useParams<{ slug: string }>();
@@ -135,6 +136,8 @@ export default function App() {
             <Route path="/afiliado" element={<AffiliatePortal />} />
             <Route path="/parceiros" element={<AffiliatePortal />} />
             <Route path="/r/:code" element={<AffiliateSalesPage />} />
+            <Route path="/lash" element={<LashAffiliateSalesPage />} />
+            <Route path="/lash/:code" element={<LashAffiliateSalesPage />} />
             <Route path="/vendas" element={<KiwifySalesPage defaultChannel="kiwify" />} />
             <Route path="/vendas/delivery" element={<DeliveryLanding />} />
             <Route path="/vendas/:platform" element={<KiwifySalesPage />} />

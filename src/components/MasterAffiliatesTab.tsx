@@ -8,6 +8,7 @@ import {
   Copy,
   DollarSign,
   Edit3,
+  ExternalLink,
   Handshake,
   MessageCircle,
   MousePointerClick,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Sparkles,
   Trash2,
   Users,
   Wallet,
@@ -159,6 +161,27 @@ export default function MasterAffiliatesTab() {
   // Delete Modal
   const [deleteTarget, setDeleteTarget] = useState<AffiliateRow | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Dedicated Muse AI (Lash Designer) Setup Modal
+  const [showMuseModal, setShowMuseModal] = useState(false);
+  const [savingMuse, setSavingMuse] = useState(false);
+  const [museForm, setMuseForm] = useState({
+    name: 'Muse AI · Lash Designer',
+    email: 'muse-lash@doisemepro.com',
+    code: 'muse-lash',
+    password: '',
+    commissionPercent: 25,
+    phoneWhatsapp: '',
+    pixKey: ''
+  });
+  const [museResult, setMuseResult] = useState<{
+    mode: 'created' | 'updated';
+    email: string;
+    code: string;
+    portalUrl: string;
+    lashSalesUrl: string;
+    standardSalesUrl: string;
+  } | null>(null);
 
   const loadData = useCallback(async () => {
     const token = localStorage.getItem('token');
@@ -382,6 +405,91 @@ export default function MasterAffiliatesTab() {
     }
   };
 
+  const handleCopyLashLink = async (aff: AffiliateRow) => {
+    const url = `${window.location.origin}/lash/${aff.code}`;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      }
+      setCopiedId(`lash:${aff.id}`);
+      setTimeout(() => setCopiedId(null), 2000);
+      toast.success(`Link da página Lash /lash/${aff.code} copiado!`);
+    } catch {
+      toast.error('Não foi possível copiar o link Lash');
+    }
+  };
+
+  const openMuseSetupModal = () => {
+    const existingMuse = affiliates.find(
+      (a) =>
+        a.code === 'muse-lash' ||
+        a.email.toLowerCase() === 'muse-lash@doisemepro.com' ||
+        a.name.toLowerCase().includes('muse')
+    );
+    setMuseForm({
+      name: existingMuse?.name || 'Muse AI · Lash Designer',
+      email: existingMuse?.email || 'muse-lash@doisemepro.com',
+      code: existingMuse?.code || 'muse-lash',
+      password: '',
+      commissionPercent: existingMuse?.commissionPercent || 25,
+      phoneWhatsapp: existingMuse?.phoneWhatsapp || '',
+      pixKey: existingMuse?.pixKey || ''
+    });
+    setMuseResult(null);
+    setShowMuseModal(true);
+  };
+
+  const handleSaveMuseAffiliate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const token = localStorage.getItem('token');
+    setSavingMuse(true);
+    try {
+      const res = await fetch('/api/admin/master/affiliates/muse-lash', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          name: museForm.name.trim(),
+          email: museForm.email.trim(),
+          code: toReferralCode(museForm.code) || 'muse-lash',
+          password: museForm.password,
+          commissionPercent: Number(museForm.commissionPercent) || 25,
+          phoneWhatsapp: museForm.phoneWhatsapp.trim() || undefined,
+          pixKey: museForm.pixKey.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || 'Erro ao configurar perfil Muse AI (Lash)');
+        return;
+      }
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      const code = data.affiliate?.code || toReferralCode(museForm.code) || 'muse-lash';
+      setMuseResult({
+        mode: data.mode || 'created',
+        email: data.affiliate?.email || museForm.email.trim(),
+        code,
+        portalUrl: `${origin}${data.urls?.portal || '/afiliado'}`,
+        lashSalesUrl: `${origin}${data.urls?.lashSalesPage || `/lash/${code}`}`,
+        standardSalesUrl: `${origin}${data.urls?.standardSalesPage || `/r/${code}`}`
+      });
+      setMuseForm((prev) => ({ ...prev, password: '' }));
+      toast.success(
+        data.mode === 'updated'
+          ? 'Perfil Muse AI (Lash) atualizado com sucesso!'
+          : 'Perfil Muse AI (Lash) criado com sucesso!'
+      );
+      await loadData();
+    } catch {
+      toast.error('Erro de conexão ao salvar perfil Muse AI');
+    } finally {
+      setSavingMuse(false);
+    }
+  };
+
   const filteredAffiliates = affiliates.filter((a) => {
     if (!search.trim()) return true;
     const q = search.trim().toLowerCase();
@@ -500,7 +608,7 @@ export default function MasterAffiliatesTab() {
           />
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={loadData}
@@ -509,6 +617,15 @@ export default function MasterAffiliatesTab() {
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             Atualizar
+          </button>
+
+          <button
+            type="button"
+            onClick={openMuseSetupModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Perfil Muse AI (Lash)
           </button>
 
           <button
@@ -573,31 +690,55 @@ export default function MasterAffiliatesTab() {
                       </td>
 
                       <td className="py-3.5 px-4">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-xs font-semibold text-gray-800 dark:text-zinc-200 bg-gray-100 dark:bg-zinc-800 px-2 py-1 rounded">
-                            /r/{aff.code}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyReferralLink(aff)}
-                            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-zinc-800"
-                            title="Copiar link de indicação"
-                          >
-                            {copiedId === aff.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                          </button>
-                          {waDigits && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-xs font-semibold text-gray-800 dark:text-zinc-200 bg-gray-100 dark:bg-zinc-800 px-2 py-1 rounded">
+                              /r/{aff.code}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyReferralLink(aff)}
+                              className="p-1.5 rounded-lg text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-zinc-800"
+                              title="Copiar link geral de indicação"
+                            >
+                              {copiedId === aff.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                            {waDigits && (
+                              <a
+                                href={`https://wa.me/${waDigits}?text=${encodeURIComponent(
+                                  `Olá ${aff.name.split(' ')[0]}! Segue seu link oficial de parceiro DoisemePRO (${aff.commissionPercent}% recorrente): ${window.location.origin}/r/${aff.code} — Página Lash: ${window.location.origin}/lash/${aff.code} — Portal: ${portalUrl}`
+                                )}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1.5 rounded-lg text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
+                                title="Enviar links no WhatsApp"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                              </a>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-semibold text-[#8A5A2B] dark:text-[#D4AF37] bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/40 px-2 py-0.5 rounded">
+                              /lash/{aff.code}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyLashLink(aff)}
+                              className="p-1 rounded-lg text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-zinc-800"
+                              title="Copiar página especial Lash Designer"
+                            >
+                              {copiedId === `lash:${aff.id}` ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                            </button>
                             <a
-                              href={`https://wa.me/${waDigits}?text=${encodeURIComponent(
-                                `Olá ${aff.name.split(' ')[0]}! Segue seu link oficial de parceiro DoisemePRO (${aff.commissionPercent}% recorrente): ${window.location.origin}/r/${aff.code} — Portal: ${portalUrl}`
-                              )}`}
+                              href={`/lash/${aff.code}`}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="p-1.5 rounded-lg text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
-                              title="Enviar link no WhatsApp"
+                              className="p-1 rounded-lg text-gray-500 hover:text-gray-900 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-zinc-800"
+                              title="Abrir página Lash Designer"
                             >
-                              <MessageCircle className="w-3.5 h-3.5" />
+                              <ExternalLink className="w-3 h-3" />
                             </a>
-                          )}
+                          </div>
                         </div>
                       </td>
 
@@ -1135,6 +1276,216 @@ export default function MasterAffiliatesTab() {
                 {deleting ? 'Excluindo...' : 'Excluir Parceiro'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Dedicated Muse AI (Lash Designer) Affiliate Setup */}
+      {showMuseModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="bg-white dark:bg-zinc-900 rounded-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-gray-200 dark:border-zinc-800">
+            <div className="p-5 border-b border-gray-100 dark:border-zinc-800 flex items-center justify-between sticky top-0 bg-white dark:bg-zinc-900 z-10">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="w-5 h-5 text-emerald-500" />
+                <div>
+                  <h3 className="text-base font-bold text-gray-900 dark:text-white">
+                    Perfil de Afiliado Muse AI · Lash Designer
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-zinc-400">
+                    Cria ou atualiza o acesso ao Portal (/afiliado com Evolution API) e vincula a página /lash/{museForm.code || 'muse-lash'}.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMuseModal(false)}
+                className="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {museResult ? (
+              <div className="p-5 space-y-4">
+                <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 flex items-start gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="text-xs sm:text-sm text-emerald-900 dark:text-emerald-100">
+                    <p className="font-bold">
+                      Perfil Muse AI {museResult.mode === 'updated' ? 'atualizado' : 'criado'} com sucesso!
+                    </p>
+                    <p className="mt-1 opacity-90">
+                      Login do Portal: <strong className="font-mono">{museResult.email}</strong> (com a senha que você acabou de definir).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {[
+                    { label: 'Página Especial Lash Designer', url: museResult.lashSalesUrl, key: 'muse-lash' },
+                    { label: 'Portal do Afiliado + Evolution API', url: museResult.portalUrl, key: 'muse-portal' },
+                    { label: 'Página Geral de Afiliado', url: museResult.standardSalesUrl, key: 'muse-std' }
+                  ].map((item) => (
+                    <div key={item.key} className="p-3 rounded-xl bg-gray-50 dark:bg-zinc-800/60 border border-gray-200 dark:border-zinc-700 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-semibold text-gray-600 dark:text-zinc-300">
+                        <span>{item.label}</span>
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[#B8941F] dark:text-[#D4AF37] hover:underline"
+                        >
+                          Abrir <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <code className="flex-1 text-xs font-mono text-gray-800 dark:text-zinc-200 truncate">
+                          {item.url}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard?.writeText(item.url);
+                            toast.success(`${item.label} copiada!`);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-[#D4AF37] text-black hover:opacity-90 shrink-0"
+                        >
+                          Copiar
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowMuseModal(false)}
+                    className="px-5 py-2 rounded-xl text-sm font-bold bg-gray-900 dark:bg-white text-white dark:text-black"
+                  >
+                    Concluir
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveMuseAffiliate} className="p-5 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      Nome do Perfil *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={museForm.name}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, name: e.target.value }))}
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      Código do Link *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={museForm.code}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, code: toReferralCode(e.target.value) }))}
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm font-mono outline-none focus:border-[#D4AF37]"
+                    />
+                    <p className="text-[11px] font-mono text-gray-500 mt-1">
+                      Página Lash: /lash/{museForm.code || 'muse-lash'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      E-mail de Acesso (/afiliado) *
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={museForm.email}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, email: e.target.value }))}
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      Definir Senha de Acesso *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={museForm.password}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, password: e.target.value }))}
+                      placeholder="Mín. 8 caracteres (letras + números)"
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      Comissão (%) *
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={50}
+                      required
+                      value={museForm.commissionPercent}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, commissionPercent: Number(e.target.value) || 25 }))}
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm tabular-nums outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      WhatsApp Demo 15 min
+                    </label>
+                    <input
+                      type="text"
+                      value={museForm.phoneWhatsapp}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, phoneWhatsapp: e.target.value }))}
+                      placeholder="5511999999999"
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm tabular-nums outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-600 dark:text-zinc-400 mb-1">
+                      Chave PIX (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={museForm.pixKey}
+                      onChange={(e) => setMuseForm((prev) => ({ ...prev, pixKey: e.target.value }))}
+                      placeholder="CPF, E-mail ou celular"
+                      className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-3 border-t border-gray-100 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowMuseModal(false)}
+                    className="px-4 py-2 rounded-xl text-sm font-medium bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-gray-200"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingMuse}
+                    className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    {savingMuse ? 'Configurando...' : 'Criar / Atualizar Muse AI'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

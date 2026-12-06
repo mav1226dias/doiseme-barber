@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   DollarSign,
+  ExternalLink,
   Eye,
   EyeOff,
   Handshake,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getSegment } from '../../lib/segments';
+import AffiliateEvolutionPanel from '../../components/AffiliateEvolutionPanel';
 import {
   getRememberedEmail,
   saveRememberedEmail,
@@ -129,12 +131,12 @@ export default function AffiliatePortal() {
   const canUseCredentialPicker = supportsPasswordCredentialApi();
 
   // Dashboard tabs & PIX profile edit
-  const [activeListTab, setActiveListTab] = useState<'referrals' | 'commissions'>('referrals');
+  const [activeListTab, setActiveListTab] = useState<'referrals' | 'commissions' | 'whatsapp'>('referrals');
   const [pixKeyInput, setPixKeyInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'link' | 'pitch' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'link' | 'lash' | 'pitch' | null>(null);
 
   const fetchSupportContact = async () => {
     try {
@@ -310,7 +312,12 @@ export default function AffiliatePortal() {
       ? `${window.location.origin}/r/${affiliate.code}`
       : '';
 
-  const copyText = async (text: string, type: 'link' | 'pitch', successLabel: string) => {
+  const lashSalesUrl =
+    typeof window !== 'undefined' && affiliate?.code
+      ? `${window.location.origin}/lash/${affiliate.code}`
+      : '';
+
+  const copyText = async (text: string, type: 'link' | 'lash' | 'pitch', successLabel: string) => {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
@@ -588,39 +595,90 @@ export default function AffiliatePortal() {
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8">
         {/* Link & Pitch Hero */}
-        <section className="bg-[#121212] border border-white/10 rounded-2xl p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#D4AF37]">
-              <Award className="w-4 h-4" />
-              Comissão ativa de {affiliate.commissionPercent}% recorrente
-              {affiliate.niche ? ` · Foco: ${affiliate.niche}` : ''}
+        <section className="bg-[#121212] border border-white/10 rounded-2xl p-6 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-[#D4AF37]">
+                <Award className="w-4 h-4" />
+                Comissão ativa de {affiliate.commissionPercent}% recorrente
+                {affiliate.niche ? ` · Foco: ${affiliate.niche}` : ''}
+              </div>
+              <h1 className="text-xl sm:text-2xl font-bold text-white">Seus Links Exclusivos de Vendas</h1>
+              <p className="text-xs sm:text-sm text-zinc-400">
+                Use a página especial para Lash Designers ou o link geral. Todo teste grátis iniciado por aqui fica vinculado automaticamente à sua conta.
+              </p>
             </div>
-            <h1 className="text-xl sm:text-2xl font-bold text-white">Seu Link Exclusivo de Indicação</h1>
-            <p className="text-xs sm:text-sm text-zinc-400">
-              Compartilhe nos seus Reels, bio, grupos de WhatsApp ou direto no 1-a-1. Todo cadastro iniciado por aqui fica vinculado a você.
-            </p>
+
+            <button
+              type="button"
+              onClick={() => setActiveListTab('whatsapp')}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0"
+            >
+              <MessageCircle className="w-4 h-4" />
+              Disparar WhatsApp (Evolution API)
+            </button>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
-            <div className="bg-black/60 border border-white/10 rounded-xl px-4 py-2.5 text-xs sm:text-sm font-mono text-[#D4AF37] truncate max-w-full sm:max-w-xs">
-              {referralUrl}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-white/10">
+            {/* Dedicated Lash Designer Sales Page */}
+            <div className="bg-black/45 border border-[#D4AF37]/30 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#D4AF37] uppercase tracking-wider">
+                  Página Especial · Lash Designer
+                </span>
+                <Link
+                  to={`/lash/${affiliate.code}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs text-zinc-300 hover:text-white"
+                >
+                  Abrir página <ExternalLink className="w-3.5 h-3.5" />
+                </Link>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="flex-1 bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-[#D4AF37] truncate">
+                  {lashSalesUrl}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(lashSalesUrl, 'lash', 'Link da página Lash Designer copiado!')}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-[#D4AF37] text-black hover:bg-[#e2be4a] transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'lash' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'lash' ? 'Copiado!' : 'Copiar Link Lash'}
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => copyText(referralUrl, 'link', 'Link de indicação copiado!')}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-[#D4AF37] text-black hover:bg-[#e2be4a] transition-colors whitespace-nowrap shrink-0"
-            >
-              {copiedKey === 'link' ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              {copiedKey === 'link' ? 'Copiado!' : 'Copiar Link'}
-            </button>
-            <button
-              type="button"
-              onClick={() => copyText(pitchTemplate, 'pitch', 'Mensagem pronta copiada! Cole no WhatsApp ou Direct.')}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border border-white/15 bg-white/5 text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
-            >
-              {copiedKey === 'pitch' ? <Check className="w-4 h-4 text-emerald-400" /> : <Share2 className="w-4 h-4" />}
-              Copiar Texto Pronto
-            </button>
+
+            {/* General Affiliate Link */}
+            <div className="bg-black/45 border border-white/10 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-zinc-300 uppercase tracking-wider">
+                  Link Geral · Todos os Nichos
+                </span>
+                <button
+                  type="button"
+                  onClick={() => copyText(pitchTemplate, 'pitch', 'Mensagem pronta copiada! Cole no WhatsApp ou Direct.')}
+                  className="inline-flex items-center gap-1 text-xs text-zinc-300 hover:text-white"
+                >
+                  {copiedKey === 'pitch' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Share2 className="w-3.5 h-3.5" />}
+                  Copiar Texto Pronto
+                </button>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="flex-1 bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs font-mono text-zinc-300 truncate">
+                  {referralUrl}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(referralUrl, 'link', 'Link geral copiado!')}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold border border-white/15 bg-white/5 text-white hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'link' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'link' ? 'Copiado!' : 'Copiar Link'}
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -705,37 +763,60 @@ export default function AffiliatePortal() {
           </div>
         </section>
 
-        {/* Main 8/4 Grid: Referrals + Ledger | PIX Settings */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-8 bg-[#121212] border border-white/10 rounded-2xl overflow-hidden">
-            <div className="p-4 sm:p-5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center bg-black/50 border border-white/10 rounded-xl p-1">
-                <button
-                  type="button"
-                  onClick={() => setActiveListTab('referrals')}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
-                    activeListTab === 'referrals' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <Store className="w-3.5 h-3.5" />
-                  Lojas Indicadas ({referrals.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveListTab('commissions')}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
-                    activeListTab === 'commissions' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  <DollarSign className="w-3.5 h-3.5" />
-                  Extrato de Comissões ({commissions.length})
-                </button>
-              </div>
-              <span className="text-xs text-zinc-400">
-                Renovações recorrentes entram automaticamente aqui
-              </span>
+        {/* Workspace Navigation Tabs */}
+        <section className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap items-center bg-[#121212] border border-white/10 rounded-xl p-1 gap-1">
+              <button
+                type="button"
+                onClick={() => setActiveListTab('referrals')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                  activeListTab === 'referrals' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                Lojas Indicadas ({referrals.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveListTab('commissions')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                  activeListTab === 'commissions' ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <DollarSign className="w-3.5 h-3.5" />
+                Extrato de Comissões ({commissions.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveListTab('whatsapp')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                  activeListTab === 'whatsapp'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-emerald-300 hover:text-white hover:bg-emerald-600/20'
+                }`}
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                WhatsApp · Evolution API
+              </button>
             </div>
+            <span className="text-xs text-zinc-400">
+              {activeListTab === 'whatsapp'
+                ? 'Conecte sua instância Evolution API e envie abordagens direto para lash designers'
+                : 'Renovações recorrentes entram automaticamente aqui'}
+            </span>
+          </div>
 
+          {activeListTab === 'whatsapp' && token ? (
+            <AffiliateEvolutionPanel
+              token={token}
+              affiliateCode={affiliate.code}
+              lashSalesUrl={lashSalesUrl}
+              referralUrl={referralUrl}
+            />
+          ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-8 bg-[#121212] border border-white/10 rounded-2xl overflow-hidden">
             {activeListTab === 'referrals' ? (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
@@ -909,6 +990,8 @@ export default function AffiliatePortal() {
               </button>
             </form>
           </div>
+        </div>
+          )}
         </section>
       </main>
     </div>

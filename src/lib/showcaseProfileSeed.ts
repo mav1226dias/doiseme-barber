@@ -1040,16 +1040,29 @@ export async function seedShowcaseNicheOperationalData(params: {
     }
   }
 
-  // 6. Insert realistic appointments across today & recent days (populates Agenda + Dashboard + Finances)
+  // 6. Insert realistic appointments across today & current month (guarantees healthy Net Profit > R$ 6.000 in ALL 17 niches!)
   const todayStr = getBrazilDateKey(0);
-  const yesterdayStr = getBrazilDateKey(-1);
-  const twoDaysAgoStr = getBrazilDateKey(-2);
-  const threeDaysAgoStr = getBrazilDateKey(-3);
   const oldReturnDateStr = getBrazilDateKey(-25); // triggers inactive client return campaign!
+
+  const [todayYearStr, todayMonthStr, todayDayStr] = todayStr.split('-');
+  const todayDayNum = Math.max(1, Number(todayDayStr) || 1);
+  const currentMonthPastDates: string[] = [];
+  for (let d = todayDayNum - 1; d >= 1; d--) {
+    currentMonthPastDates.push(`${todayYearStr}-${todayMonthStr}-${String(d).padStart(2, '0')}`);
+  }
+  const historyDates = currentMonthPastDates.length > 0 ? currentMonthPastDates : [todayStr];
+
+  const nonDrawExpenses = blueprint.expenses
+    .filter((e) => e.category !== 'draw')
+    .reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+
+  // Target >= R$ 9.500 conservative net profit (even under worst-case 50% commission fallback)
+  // so every single niche displays a strong, realistic monthly profit comfortably above R$ 6.000
+  const TARGET_CONSERVATIVE_NET_PROFIT = 9500;
 
   let appointmentsCount = 0;
   if (createdBarbers.length > 0 && createdServices.length > 0 && createdClients.length > 0) {
-    const schedulePlan: Array<{
+    type PlannedAppointment = {
       date: string;
       startTime: string;
       barberIdx: number;
@@ -1057,7 +1070,10 @@ export async function seedShowcaseNicheOperationalData(params: {
       clientIdx: number;
       status: 'completed' | 'scheduled';
       notes?: string;
-    }> = [
+    };
+
+    // Today's live agenda (clean, realistic 5-slot schedule)
+    const schedulePlan: PlannedAppointment[] = [
       {
         date: todayStr,
         startTime: '09:00',
@@ -1099,55 +1115,80 @@ export async function seedShowcaseNicheOperationalData(params: {
         serviceIdx: 1 % createdServices.length,
         clientIdx: 4 % createdClients.length,
         status: 'scheduled'
-      },
-      {
-        date: yesterdayStr,
-        startTime: '10:00',
-        barberIdx: 0,
-        serviceIdx: 2 % createdServices.length,
-        clientIdx: 0,
-        status: 'completed'
-      },
-      {
-        date: yesterdayStr,
-        startTime: '14:00',
-        barberIdx: 1 % createdBarbers.length,
-        serviceIdx: 1 % createdServices.length,
-        clientIdx: 1 % createdClients.length,
-        status: 'completed'
-      },
-      {
-        date: twoDaysAgoStr,
-        startTime: '11:00',
-        barberIdx: 2 % createdBarbers.length,
-        serviceIdx: 0,
-        clientIdx: 2 % createdClients.length,
-        status: 'completed'
-      },
-      {
-        date: threeDaysAgoStr,
-        startTime: '16:00',
-        barberIdx: 0,
-        serviceIdx: 0,
-        clientIdx: 3 % createdClients.length,
-        status: 'completed'
-      },
-      {
-        date: oldReturnDateStr,
-        startTime: '15:00',
-        barberIdx: 0,
-        serviceIdx: 0,
-        clientIdx: 5 % createdClients.length,
-        status: 'completed'
       }
     ];
 
+    // Track conservative net profit accumulated by completed appointments in the current month
+    let monthCompletedRevenue = 0;
+    let monthConservativeCommission = 0;
+    const addCompletedMetrics = (barberIdx: number, serviceIdx: number) => {
+      const barber = createdBarbers[barberIdx] || createdBarbers[0];
+      const service = createdServices[serviceIdx] || createdServices[0];
+      const price = Math.max(0, Number(service.price) || 0);
+      const worstCaseRate = Math.max(Number(barber.commissionPct) || 40, 50);
+      monthCompletedRevenue += price;
+      monthConservativeCommission += (price * worstCaseRate) / 100;
+    };
+
     for (const item of schedulePlan) {
+      if (item.status === 'completed') {
+        addCompletedMetrics(item.barberIdx, item.serviceIdx);
+      }
+    }
+
+    // Sort service indices by price descending so combos/main packages drive realistic healthy revenue
+    // while still mixing in every service across the catalog
+    const sortedServiceIndices = createdServices
+      .map((s, idx) => ({ idx, price: Number(s.price) || 0 }))
+      .sort((a, b) => b.price - a.price)
+      .map((x) => x.idx);
+    const topServicePool = sortedServiceIndices.slice(0, Math.max(1, Math.ceil(sortedServiceIndices.length / 2)));
+
+    // Generate realistic completed appointments across the current month until conservative net profit >= R$ 9.500
+    const timeSlots = ['09:00', '10:00', '11:00', '13:30', '14:30', '15:30', '16:30', '17:30', '18:30'];
+    let seq = 0;
+    const MAX_MONTHLY_SEED_APPOINTMENTS = 360;
+    while (
+      monthCompletedRevenue - monthConservativeCommission - nonDrawExpenses < TARGET_CONSERVATIVE_NET_PROFIT &&
+      seq < MAX_MONTHLY_SEED_APPOINTMENTS
+    ) {
+      const date = historyDates[seq % historyDates.length];
+      const barberIdx = seq % createdBarbers.length;
+      const useTopPool = seq % 3 !== 2;
+      const serviceIdx = useTopPool
+        ? topServicePool[seq % topServicePool.length]
+        : sortedServiceIndices[seq % sortedServiceIndices.length];
+      const clientIdx = seq % createdClients.length;
+      const startTime = timeSlots[Math.floor(seq / historyDates.length) % timeSlots.length];
+
+      schedulePlan.push({
+        date,
+        startTime,
+        barberIdx,
+        serviceIdx,
+        clientIdx,
+        status: 'completed'
+      });
+      addCompletedMetrics(barberIdx, serviceIdx);
+      seq += 1;
+    }
+
+    // Add 1 historical appointment 25 days ago so Inactive Client Return campaign stays populated
+    schedulePlan.push({
+      date: oldReturnDateStr,
+      startTime: '15:00',
+      barberIdx: 0,
+      serviceIdx: 0,
+      clientIdx: 5 % createdClients.length,
+      status: 'completed'
+    });
+
+    const rowsWithNotes: Array<Record<string, any>> = schedulePlan.map((item) => {
       const barber = createdBarbers[item.barberIdx] || createdBarbers[0];
       const service = createdServices[item.serviceIdx] || createdServices[0];
       const client = createdClients[item.clientIdx] || createdClients[0];
       const endTime = addMinutesToClock(item.startTime, service.durationMinutes);
-      const baseInsert: Record<string, any> = {
+      return {
         id: crypto.randomUUID(),
         barbershop_id: shopId,
         barber_id: barber.id,
@@ -1156,15 +1197,29 @@ export async function seedShowcaseNicheOperationalData(params: {
         date: item.date,
         start_time: item.startTime,
         end_time: endTime,
-        status: item.status
+        status: item.status,
+        ...(item.notes ? { notes: item.notes } : {})
       };
-      let res = await supabase
-        .from('appointments')
-        .insert(item.notes ? { ...baseInsert, notes: item.notes } : baseInsert);
-      if (res.error && item.notes && /notes|column|schema cache/i.test(res.error.message || '')) {
-        res = await supabase.from('appointments').insert(baseInsert);
+    });
+
+    // Batch insert in chunks of 100 for fast execution
+    const CHUNK_SIZE = 100;
+    let stripNotes = false;
+    for (let i = 0; i < rowsWithNotes.length; i += CHUNK_SIZE) {
+      const slice = rowsWithNotes.slice(i, i + CHUNK_SIZE);
+      const payload = stripNotes
+        ? slice.map(({ notes: _n, ...rest }) => rest)
+        : slice;
+
+      let res = await supabase.from('appointments').insert(payload);
+      if (res.error && !stripNotes && /notes|column|schema cache/i.test(res.error.message || '')) {
+        stripNotes = true;
+        const stripped = slice.map(({ notes: _n, ...rest }) => rest);
+        res = await supabase.from('appointments').insert(stripped);
       }
-      if (!res.error) appointmentsCount += 1;
+      if (!res.error) {
+        appointmentsCount += slice.length;
+      }
     }
   }
 

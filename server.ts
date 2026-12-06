@@ -130,6 +130,7 @@ import {
   DEFAULT_WHATSAPP_TEMPLATES,
   buildInstanceName,
   formatBrDate,
+  normalizeWhatsAppNumber,
   renderWhatsAppTemplate,
   resolveEvolutionConfig,
   resolveCronSecret,
@@ -1605,11 +1606,13 @@ async function startServer() {
         return res.json({ valid: false });
       }
       const firstName = String(affiliate.name || '').trim().split(/\s+/)[0] || 'Parceiro';
+      const normalizedDemoWa = normalizeWhatsAppNumber(affiliate.phone_whatsapp || '');
       return res.json({
         valid: true,
         code: affiliate.code,
         firstName,
         niche: affiliate.niche || null,
+        demoWhatsapp: normalizedDemoWa.length >= 10 ? normalizedDemoWa : null,
         trialDays: 7,
         plans: buildPublicPlansList(true)
       });
@@ -10480,6 +10483,95 @@ async function startServer() {
     }
   });
 
+  // Master Admin: Create or reset the dedicated Muse AI Lash Designer affiliate profile
+  api.post('/admin/master/affiliates/muse-lash', authenticateToken, requireMaster, async (req, res) => {
+    try {
+      const cleanEmail = String(req.body?.email || 'muse-lash@doisemepro.com').trim().toLowerCase();
+      const rawPassword = String(req.body?.password || '');
+      const cleanName = sanitizePlainText(String(req.body?.name || 'Muse AI · Lash Designer'), 120);
+      const rawCode = String(req.body?.code || 'muse-lash')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9_-]/g, '')
+        .slice(0, 30);
+      const cleanCode = rawCode || 'muse-lash';
+      const phoneWhatsapp = req.body?.phoneWhatsapp ? sanitizePlainText(String(req.body.phoneWhatsapp), 30) : null;
+      const pixKey = req.body?.pixKey ? sanitizePlainText(String(req.body.pixKey), 150) : null;
+      const commissionPercent = Math.min(50, Math.max(5, Number(req.body?.commissionPercent || 25)));
+
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Informe um e-mail válido para o afiliado Muse AI.' });
+      }
+      if (!cleanCode || cleanCode.length < 3 || RESERVED_SLUGS.has(cleanCode)) {
+        return res.status(400).json({ error: 'Código de afiliado inválido ou reservado. Ex: muse-lash' });
+      }
+      const pwdCheck = validatePasswordStrength(rawPassword);
+      if (!pwdCheck.valid) {
+        return res.status(400).json({ error: pwdCheck.error || 'A senha deve ter no mínimo 8 caracteres, com letras e números.' });
+      }
+
+      const [existingByEmail, existingByCode] = await Promise.all([
+        cloudNicheDb.getAffiliateByEmail(cleanEmail),
+        cloudNicheDb.getAffiliateByCode(cleanCode)
+      ]);
+
+      if (existingByEmail && existingByCode && existingByEmail.id !== existingByCode.id) {
+        return res.status(400).json({ error: 'Este código já pertence a outro afiliado com e-mail diferente.' });
+      }
+
+      const passwordHash = await bcrypt.hash(rawPassword, 12);
+      const existingTarget = existingByEmail || existingByCode;
+      let savedAffiliate: any;
+      let mode: 'created' | 'updated' = 'created';
+
+      if (existingTarget) {
+        mode = 'updated';
+        savedAffiliate = await cloudNicheDb.updateAffiliate(existingTarget.id, {
+          name: cleanName,
+          email: cleanEmail,
+          password_hash: passwordHash,
+          phone_whatsapp: phoneWhatsapp ?? existingTarget.phone_whatsapp ?? null,
+          pix_key: pixKey ?? existingTarget.pix_key ?? null,
+          code: cleanCode,
+          commission_rate: Number((commissionPercent / 100).toFixed(4)),
+          niche: 'Lash Design',
+          notes: 'Perfil comercial Muse AI dedicado à prospecção e vendas para Lash Designers (Evolution API habilitada).',
+          active: 1
+        });
+      } else {
+        savedAffiliate = await cloudNicheDb.createAffiliate({
+          id: `aff_${nodeCrypto.randomUUID()}`,
+          name: cleanName,
+          email: cleanEmail,
+          password_hash: passwordHash,
+          phone_whatsapp: phoneWhatsapp,
+          pix_key: pixKey,
+          code: cleanCode,
+          commission_rate: Number((commissionPercent / 100).toFixed(4)),
+          niche: 'Lash Design',
+          notes: 'Perfil comercial Muse AI dedicado à prospecção e vendas para Lash Designers (Evolution API habilitada).',
+          active: 1
+        });
+      }
+
+      return res.json({
+        success: true,
+        mode,
+        affiliate: formatSafeAffiliate(savedAffiliate),
+        urls: {
+          portal: '/afiliado',
+          lashSalesPage: `/lash/${cleanCode}`,
+          standardSalesPage: `/r/${cleanCode}`
+        }
+      });
+    } catch (e: any) {
+      console.error('[MASTER_AFFILIATE_MUSE_LASH_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao configurar perfil de afiliado Muse AI (Lash)'));
+    }
+  });
+
   // Master Admin: Update affiliate profile, commission %, or active toggle
   api.patch('/admin/master/affiliates/:id', authenticateToken, requireMaster, async (req, res) => {
     try {
@@ -10795,6 +10887,410 @@ async function startServer() {
     } catch (e: any) {
       console.error('[AFFILIATE_PROFILE_UPDATE_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao atualizar perfil do parceiro'));
+    }
+  });
+
+  // --- AFFILIATE PARTNER PORTAL: EVOLUTION API WHATSAPP DISPATCH ---
+
+  const validateSafeExternalEvolutionUrl = (rawUrl: string): { valid: boolean; url?: string; error?: string } => {
+    const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+    if (!cleaned) return { valid: false, error: 'Informe a URL do servidor Evolution API.' };
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      return { valid: false, error: 'URL da Evolution API inválida.' };
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, error: 'A URL deve iniciar com https:// ou http://.' };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isBlockedHost =
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+    if (isBlockedHost) {
+      return { valid: false, error: 'Endereços internos ou locais não são permitidos por segurança.' };
+    }
+    return { valid: true, url: `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '') };
+  };
+
+  interface AffiliateEvoStoredConfig {
+    mode: 'platform' | 'custom';
+    apiUrl: string;
+    apiKey: string;
+    instanceName: string;
+    updatedAt: string;
+  }
+
+  interface AffiliateEvoDispatchLog {
+    id: string;
+    phone: string;
+    recipientName: string;
+    preview: string;
+    status: 'sent' | 'failed';
+    messageId?: string;
+    error?: string;
+    createdAt: string;
+  }
+
+  const buildDefaultAffiliateInstanceName = (affiliate: any): string => {
+    const safeCode = String(affiliate?.code || 'aff').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14) || 'aff';
+    const shortId = String(affiliate?.id || '').replace(/[^a-z0-9]/gi, '').slice(-6) || '01';
+    return `doiseme_aff_${safeCode}_${shortId}`;
+  };
+
+  const getAffiliateEvoConfig = async (affiliate: any): Promise<AffiliateEvoStoredConfig> => {
+    const fallback: AffiliateEvoStoredConfig = {
+      mode: 'platform',
+      apiUrl: '',
+      apiKey: '',
+      instanceName: buildDefaultAffiliateInstanceName(affiliate),
+      updatedAt: ''
+    };
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_config:${affiliate.id}`);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return {
+        mode: parsed?.mode === 'custom' ? 'custom' : 'platform',
+        apiUrl: String(parsed?.apiUrl || '').trim(),
+        apiKey: String(parsed?.apiKey || '').trim(),
+        instanceName: String(parsed?.instanceName || '').trim() || fallback.instanceName,
+        updatedAt: String(parsed?.updatedAt || '')
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  const saveAffiliateEvoConfig = async (affiliateId: string, cfg: AffiliateEvoStoredConfig): Promise<void> => {
+    await cloudNicheDb.setPlatformSetting(`affiliate_evo_config:${affiliateId}`, JSON.stringify(cfg));
+  };
+
+  const getAffiliateEvoLogs = async (affiliateId: string): Promise<AffiliateEvoDispatchLog[]> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_logs:${affiliateId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.slice(0, 30) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const appendAffiliateEvoLogs = async (affiliateId: string, entries: AffiliateEvoDispatchLog[]): Promise<AffiliateEvoDispatchLog[]> => {
+    const existing = await getAffiliateEvoLogs(affiliateId);
+    const merged = [...entries, ...existing].slice(0, 30);
+    await cloudNicheDb.setPlatformSetting(`affiliate_evo_logs:${affiliateId}`, JSON.stringify(merged));
+    return merged;
+  };
+
+  const resolveAffiliateEvoRuntime = async (affiliate: any) => {
+    const stored = await getAffiliateEvoConfig(affiliate);
+    const platformCfg = await resolveEvolutionConfig();
+    const platformAvailable = Boolean(platformCfg.apiUrl && platformCfg.apiKey);
+
+    if (stored.mode === 'custom') {
+      return {
+        stored,
+        platformAvailable,
+        runtimeConfig: {
+          apiUrl: stored.apiUrl,
+          apiKey: stored.apiKey,
+          source: 'database' as const
+        },
+        instanceName: stored.instanceName
+      };
+    }
+
+    return {
+      stored,
+      platformAvailable,
+      runtimeConfig: platformCfg,
+      instanceName: stored.instanceName
+    };
+  };
+
+  const maskSecretKey = (key: string): string => {
+    if (!key) return '';
+    if (key.length <= 6) return '••••••';
+    return `${key.slice(0, 4)}${'•'.repeat(Math.min(12, key.length - 6))}${key.slice(-2)}`;
+  };
+
+  api.get('/affiliate/me/evolution', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const [{ stored, platformAvailable, runtimeConfig, instanceName }, logs] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate),
+        getAffiliateEvoLogs(req.affiliate.id)
+      ]);
+
+      const configured = Boolean(runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName);
+      let connectionStatus: 'connected' | 'connecting' | 'disconnected' = 'disconnected';
+      let connectedPhone: string | null = null;
+      let reachable = false;
+
+      if (configured) {
+        const state = await getEvolutionConnectionState(runtimeConfig, instanceName);
+        connectionStatus = state.connectionStatus;
+        connectedPhone = state.connectedPhone;
+        reachable = state.reachable;
+      }
+
+      res.json({
+        mode: stored.mode,
+        configured,
+        platformAvailable,
+        instanceName,
+        apiUrl: stored.mode === 'custom' ? stored.apiUrl : '',
+        hasApiKey: stored.mode === 'custom' ? Boolean(stored.apiKey) : platformAvailable,
+        apiKeyMasked: stored.mode === 'custom' ? maskSecretKey(stored.apiKey) : (platformAvailable ? 'Servidor da plataforma ativo' : ''),
+        connectionStatus,
+        connectedPhone,
+        reachable,
+        logs
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_GET_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar configuração da Evolution API'));
+    }
+  });
+
+  api.put('/affiliate/me/evolution/config', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const current = await getAffiliateEvoConfig(req.affiliate);
+      const nextMode: 'platform' | 'custom' = req.body?.mode === 'custom' ? 'custom' : 'platform';
+      const rawInstance = String(req.body?.instanceName || current.instanceName || '').trim();
+      const safeInstance = rawInstance.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || buildDefaultAffiliateInstanceName(req.affiliate);
+
+      let nextApiUrl = current.apiUrl;
+      let nextApiKey = current.apiKey;
+
+      if (nextMode === 'custom') {
+        const urlCheck = validateSafeExternalEvolutionUrl(String(req.body?.apiUrl || current.apiUrl || ''));
+        if (!urlCheck.valid || !urlCheck.url) {
+          return res.status(400).json({ error: urlCheck.error || 'URL da Evolution API inválida.' });
+        }
+        nextApiUrl = urlCheck.url;
+        const incomingKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+        if (incomingKey) {
+          nextApiKey = incomingKey.slice(0, 200);
+        }
+        if (!nextApiKey) {
+          return res.status(400).json({ error: 'Informe a API Key da sua Evolution API.' });
+        }
+      }
+
+      const saved: AffiliateEvoStoredConfig = {
+        mode: nextMode,
+        apiUrl: nextApiUrl,
+        apiKey: nextApiKey,
+        instanceName: safeInstance,
+        updatedAt: new Date().toISOString()
+      };
+      await saveAffiliateEvoConfig(req.affiliate.id, saved);
+
+      res.json({
+        success: true,
+        mode: saved.mode,
+        instanceName: saved.instanceName,
+        apiUrl: saved.mode === 'custom' ? saved.apiUrl : '',
+        apiKeyMasked: saved.mode === 'custom' ? maskSecretKey(saved.apiKey) : 'Servidor da plataforma'
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_CONFIG_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao salvar configuração Evolution API'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/test', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey) {
+        return res.status(400).json({ ok: false, message: 'Configure a URL e API Key da Evolution API primeiro.' });
+      }
+      const serverCheck = await testEvolutionServer(runtimeConfig);
+      if (!serverCheck.ok) {
+        return res.json({ ok: false, message: serverCheck.message, connectionStatus: 'disconnected' });
+      }
+      const state = await getEvolutionConnectionState(runtimeConfig, instanceName);
+      res.json({
+        ok: true,
+        message: state.connectionStatus === 'connected'
+          ? 'Servidor Evolution API online e WhatsApp conectado!'
+          : 'Servidor Evolution API autenticado. Conecte o QR Code para iniciar os disparos.',
+        connectionStatus: state.connectionStatus,
+        connectedPhone: state.connectedPhone
+      });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao testar Evolution API'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/connect', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey) {
+        return res.status(400).json({ error: 'Configure a Evolution API (servidor próprio ou da plataforma) antes de conectar.' });
+      }
+      const pairingPhone = typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : undefined;
+      const result = await connectEvolutionInstance(runtimeConfig, instanceName, pairingPhone);
+      if (!result.ok) {
+        return res.status(502).json({ error: result.error || 'Não foi possível iniciar a conexão do WhatsApp na Evolution API.' });
+      }
+      res.json(result);
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_CONNECT_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao gerar QR Code na Evolution API'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/disconnect', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      if (runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName) {
+        await logoutEvolutionInstance(runtimeConfig, instanceName);
+      }
+      res.json({ success: true, connectionStatus: 'disconnected' });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao desconectar WhatsApp'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/send', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API antes de enviar mensagens.' });
+      }
+
+      const phone = String(req.body?.phone || '').trim();
+      const recipientName = sanitizePlainText(String(req.body?.recipientName || ''), 80);
+      const message = String(req.body?.message || '').trim();
+
+      if (!phone || phone.replace(/\D/g, '').length < 10) {
+        return res.status(400).json({ error: 'Informe um número de WhatsApp válido com DDD.' });
+      }
+      if (!message || message.length > 4000) {
+        return res.status(400).json({ error: 'A mensagem precisa ter entre 1 e 4.000 caracteres.' });
+      }
+
+      const sendResult = await sendEvolutionTextMessage(runtimeConfig, instanceName, phone, message);
+      const logEntry: AffiliateEvoDispatchLog = {
+        id: nodeCrypto.randomUUID(),
+        phone: normalizeWhatsAppNumber(phone),
+        recipientName: recipientName || normalizeWhatsAppNumber(phone),
+        preview: message.slice(0, 120),
+        status: sendResult.ok ? 'sent' : 'failed',
+        messageId: sendResult.messageId,
+        error: sendResult.error,
+        createdAt: new Date().toISOString()
+      };
+      const logs = await appendAffiliateEvoLogs(req.affiliate.id, [logEntry]);
+
+      if (!sendResult.ok) {
+        return res.status(502).json({
+          error: sendResult.error || 'Falha ao enviar mensagem pela Evolution API.',
+          logs
+        });
+      }
+
+      res.json({
+        success: true,
+        messageId: sendResult.messageId,
+        logs
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_SEND_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao enviar mensagem via Evolution API'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/send-batch', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API antes de disparar.' });
+      }
+
+      const rawContacts = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
+      const template = String(req.body?.template || '').trim();
+      const baseOrigin = String(req.body?.origin || '').trim().replace(/\/+$/, '');
+      const lashUrl = baseOrigin && /^https?:\/\//i.test(baseOrigin)
+        ? `${baseOrigin}/lash/${req.affiliate.code}`
+        : `https://doisemepro.vercel.app/lash/${req.affiliate.code}`;
+
+      if (rawContacts.length === 0 || rawContacts.length > 25) {
+        return res.status(400).json({ error: 'Envie entre 1 e 25 contatos por lote para manter a conta segura.' });
+      }
+      if (!template || template.length > 4000) {
+        return res.status(400).json({ error: 'Informe um texto válido (até 4.000 caracteres).' });
+      }
+
+      const newLogs: AffiliateEvoDispatchLog[] = [];
+      let sent = 0;
+      let failed = 0;
+
+      for (let i = 0; i < rawContacts.length; i++) {
+        const contact = rawContacts[i];
+        const cleanPhone = normalizeWhatsAppNumber(String(contact?.phone || ''));
+        const cleanName = sanitizePlainText(String(contact?.name || ''), 80) || 'tudo bem';
+        if (!cleanPhone || cleanPhone.length < 10) {
+          failed += 1;
+          newLogs.push({
+            id: nodeCrypto.randomUUID(),
+            phone: String(contact?.phone || 'inválido'),
+            recipientName: cleanName,
+            preview: 'Número inválido ignorado',
+            status: 'failed',
+            error: 'Número inválido',
+            createdAt: new Date().toISOString()
+          });
+          continue;
+        }
+
+        const personalized = template
+          .replace(/\{nome\}/gi, cleanName)
+          .replace(/\{link\}/gi, lashUrl);
+
+        const result = await sendEvolutionTextMessage(runtimeConfig, instanceName, cleanPhone, personalized);
+        if (result.ok) sent += 1;
+        else failed += 1;
+
+        newLogs.push({
+          id: nodeCrypto.randomUUID(),
+          phone: cleanPhone,
+          recipientName: cleanName,
+          preview: personalized.slice(0, 120),
+          status: result.ok ? 'sent' : 'failed',
+          messageId: result.messageId,
+          error: result.error,
+          createdAt: new Date().toISOString()
+        });
+
+        if (i < rawContacts.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+        }
+      }
+
+      const logs = await appendAffiliateEvoLogs(req.affiliate.id, newLogs);
+      res.json({
+        success: true,
+        total: rawContacts.length,
+        sent,
+        failed,
+        logs
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_EVO_BATCH_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao processar lote via Evolution API'));
     }
   });
 
