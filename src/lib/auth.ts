@@ -119,10 +119,21 @@ export function readStoredUserSegment(): string | null {
   }
 }
 
+export function readStoredUserShowcaseMode(): boolean {
+  try {
+    const raw = localStorage.getItem('user');
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed?.showcase_mode);
+  } catch {
+    return false;
+  }
+}
+
 export function getHomePathForRole(role: SessionRole | null, segment?: string | null): string {
   if (role === 'barber') return '/admin/agenda';
   const resolvedSegment = segment !== undefined ? segment : readStoredUserSegment();
-  if (role === 'admin' && isDeliverySegment(resolvedSegment)) {
+  if (role === 'admin' && isDeliverySegment(resolvedSegment) && !readStoredUserShowcaseMode()) {
     return '/admin/cardapio/dashboard';
   }
   if (role === 'admin' || role === 'master') return '/admin';
@@ -130,6 +141,7 @@ export function getHomePathForRole(role: SessionRole | null, segment?: string | 
 }
 
 export function getLoginPathForSegment(segment?: string | null): string {
+  if (readStoredUserShowcaseMode()) return '/admin/login';
   const resolvedSegment = segment !== undefined ? segment : readStoredUserSegment();
   return isDeliverySegment(resolvedSegment) ? '/delivery/login' : '/admin/login';
 }

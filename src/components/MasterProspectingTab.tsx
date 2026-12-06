@@ -42,9 +42,33 @@ interface FirstApproachVariation {
   enabled: boolean;
 }
 
+type ProspectingPreferredProvider = 'auto' | 'meta_cloud' | 'evolution';
+type MetaTemplateCategory = 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+
+interface MetaApprovedTemplateItem {
+  id: string;
+  name: string;
+  language: string;
+  category: string;
+  status: string;
+  parameterFormat: 'POSITIONAL' | 'NAMED';
+  bodyText: string;
+  bodyParameterCount: number;
+  bodyParameterNames: string[];
+  requiresHeaderParameters: boolean;
+  requiresButtonParameters: boolean;
+}
+
 interface ProspectingConfig {
   enabled: boolean;
   organizationId: string;
+  preferredProvider: ProspectingPreferredProvider;
+  metaTemplateName: string;
+  metaTemplateLanguage: string;
+  metaTemplateCategory: MetaTemplateCategory;
+  metaTemplateBodyParams: string[];
+  metaTemplatePreviewText: string;
+  metaOwnerAlertTemplateName: string;
   ownerAlertWhatsapp: string;
   offerUrl: string;
   trialDays: number;
@@ -200,11 +224,18 @@ interface ProspectingStateResponse {
   channelStatus: {
     configuredOrg: boolean;
     connected: boolean;
+    provider?: 'meta_cloud' | 'evolution' | null;
+    isOfficial?: boolean;
     channelId: string | null;
     channelName: string | null;
     phoneE164: string | null;
     riskAccepted: boolean;
+    metaPhoneNumberId?: string | null;
+    metaWabaId?: string | null;
+    hasMetaChannel?: boolean;
+    hasEvolutionChannel?: boolean;
     webhookBaseUrl?: string | null;
+    metaWebhookUrl?: string | null;
   };
   daily: {
     dateStr: string;
@@ -324,6 +355,12 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
     'approach' | 'businessType' | 'source' | 'plans'
   >('approach');
 
+  // Official Meta Cloud API templates
+  const [loadingMetaTemplates, setLoadingMetaTemplates] = useState(false);
+  const [metaTemplates, setMetaTemplates] = useState<MetaApprovedTemplateItem[]>([]);
+  const [metaTemplatesNotice, setMetaTemplatesNotice] = useState<string | null>(null);
+  const [metaParamsText, setMetaParamsText] = useState('');
+
   // Manus token & bulk import
   const [rotatingToken, setRotatingToken] = useState(false);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
@@ -391,6 +428,11 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
       setState(data);
       if (!opts?.preserveDraft) {
         setConfigDraft(data.config);
+        setMetaParamsText(
+          Array.isArray(data.config.metaTemplateBodyParams)
+            ? data.config.metaTemplateBodyParams.join(' | ')
+            : ''
+        );
       }
     } catch {
       if (!opts?.silent) {
@@ -468,9 +510,92 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
     loadState
   ]);
 
+  const parseMetaParamsInput = (raw: string): string[] =>
+    raw
+      .split('|')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .slice(0, 20);
+
+  const handleLoadMetaTemplates = async () => {
+    setLoadingMetaTemplates(true);
+    setMetaTemplatesNotice(null);
+    const token = localStorage.getItem('token');
+    try {
+      const res = await fetch('/api/admin/master/prospecting/meta-templates', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.error || data.userMessage || 'Erro ao carregar templates aprovados da Meta.';
+        setMetaTemplatesNotice(msg);
+        toast.error(msg);
+        return;
+      }
+      const list = Array.isArray(data.templates) ? (data.templates as MetaApprovedTemplateItem[]) : [];
+      setMetaTemplates(list);
+      setMetaTemplatesNotice(
+        data.userMessage ||
+          (list.length > 0
+            ? `${list.length} template(s) aprovado(s) carregado(s) da Meta.`
+            : 'Nenhum template aprovado encontrado nesta conta WABA.')
+      );
+      if (data.ok) {
+        toast.success(`${list.length} template(s) aprovado(s) encontrado(s) na Meta!`);
+      } else {
+        toast.warning(data.userMessage || 'Verifique o WABA ID e o token do canal Meta.');
+      }
+    } catch {
+      const msg = 'Erro de rede ao consultar templates da Meta.';
+      setMetaTemplatesNotice(msg);
+      toast.error(msg);
+    } finally {
+      setLoadingMetaTemplates(false);
+    }
+  };
+
+  const handleApplyMetaTemplate = (tpl: MetaApprovedTemplateItem) => {
+    if (!configDraft) return;
+    const defaultPlaceholders = ['{estabelecimento}', '{cidade}', '{bairro}', '{nicho}'];
+    let suggestedParams: string[] = [];
+    if (tpl.parameterFormat === 'NAMED' && tpl.bodyParameterNames.length > 0) {
+      suggestedParams = tpl.bodyParameterNames.map((name, idx) => {
+        const lower = name.toLowerCase();
+        const value = lower.includes('cidade')
+          ? '{cidade}'
+          : lower.includes('bairro')
+            ? '{bairro}'
+            : lower.includes('nicho') || lower.includes('segment')
+              ? '{nicho}'
+              : defaultPlaceholders[idx] || '{estabelecimento}';
+        return `${name}=${value}`;
+      });
+    } else if (tpl.bodyParameterCount > 0) {
+      suggestedParams = Array.from({ length: tpl.bodyParameterCount }, (_, idx) => {
+        return defaultPlaceholders[idx] || '{estabelecimento}';
+      });
+    }
+
+    const catUpper = String(tpl.category || 'MARKETING').toUpperCase();
+    const normalizedCat: MetaTemplateCategory =
+      catUpper === 'UTILITY' || catUpper === 'AUTHENTICATION' ? catUpper : 'MARKETING';
+
+    setConfigDraft({
+      ...configDraft,
+      metaTemplateName: tpl.name,
+      metaTemplateLanguage: tpl.language || 'pt_BR',
+      metaTemplateCategory: normalizedCat,
+      metaTemplateBodyParams: suggestedParams,
+      metaTemplatePreviewText: tpl.bodyText || configDraft.metaTemplatePreviewText
+    });
+    setMetaParamsText(suggestedParams.join(' | '));
+    toast.success(`Template "${tpl.name}" aplicado! Clique em "Salvar Configuração" para ativar.`);
+  };
+
   const handleSaveConfig = async (override?: Partial<ProspectingConfig>) => {
     if (!configDraft) return;
     const payload = { ...configDraft, ...(override || {}) };
+    const parsedMetaParams = parseMetaParamsInput(metaParamsText);
     setSavingConfig(true);
     const token = localStorage.getItem('token');
     try {
@@ -483,6 +608,13 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
         body: JSON.stringify({
           enabled: payload.enabled,
           organizationId: payload.organizationId,
+          preferredProvider: payload.preferredProvider || 'auto',
+          metaTemplateName: payload.metaTemplateName || '',
+          metaTemplateLanguage: payload.metaTemplateLanguage || 'pt_BR',
+          metaTemplateCategory: payload.metaTemplateCategory || 'MARKETING',
+          metaTemplateBodyParams: parsedMetaParams,
+          metaTemplatePreviewText: payload.metaTemplatePreviewText || '',
+          metaOwnerAlertTemplateName: payload.metaOwnerAlertTemplateName || '',
           ownerAlertWhatsapp: payload.ownerAlertWhatsapp,
           offerUrl: payload.offerUrl,
           trialDays: Number(payload.trialDays),
@@ -1164,18 +1296,71 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                     )}
                   </div>
                   {state?.channelStatus.configuredOrg && (
-                    <p
-                      className={`text-xs ${
+                    <div
+                      className={`rounded-xl border p-3 text-xs space-y-1.5 ${
                         state.channelStatus.connected
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-700 dark:text-amber-400'
+                          ? state.channelStatus.isOfficial
+                            ? 'border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300'
+                            : 'border-sky-200 dark:border-sky-900/60 bg-sky-50/60 dark:bg-sky-950/20 text-sky-800 dark:text-sky-300'
+                          : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/60 dark:bg-amber-950/20 text-amber-800 dark:text-amber-300'
                       }`}
                     >
-                      {state.channelStatus.connected
-                        ? `Canal Evolution pronto: ${state.channelStatus.channelName || 'WhatsApp'} (${formatBrPhone(state.channelStatus.phoneE164 || '')})`
-                        : 'Nenhum canal Evolution conectado com termo aceito neste perfil.'}
-                    </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold inline-flex items-center gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                          {state.channelStatus.connected
+                            ? state.channelStatus.isOfficial
+                              ? `API Oficial da Meta pronta: ${state.channelStatus.channelName || 'WhatsApp Oficial'} (${formatBrPhone(state.channelStatus.phoneE164 || '')})`
+                              : `Evolution API pronta: ${state.channelStatus.channelName || 'WhatsApp'} (${formatBrPhone(state.channelStatus.phoneE164 || '')})`
+                            : configDraft.preferredProvider === 'meta_cloud'
+                              ? 'Nenhum canal API Oficial da Meta conectado neste perfil. Abra a Central desse perfil → API Oficial da Meta.'
+                              : 'Nenhum canal WhatsApp (API Oficial da Meta ou Evolution com termo aceito) conectado neste perfil.'}
+                        </span>
+                        {state.channelStatus.metaWebhookUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyText(
+                                state.channelStatus.metaWebhookUrl!,
+                                'URL do Webhook Oficial da Meta'
+                              )
+                            }
+                            className="text-[11px] font-semibold underline inline-flex items-center gap-1"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>Copiar Webhook Meta</span>
+                          </button>
+                        )}
+                      </div>
+                      {state.channelStatus.isOfficial && state.channelStatus.metaPhoneNumberId && (
+                        <div className="text-[11px] opacity-90 font-mono">
+                          Phone Number ID: {state.channelStatus.metaPhoneNumberId}
+                          {state.channelStatus.metaWabaId ? ` · WABA: ${state.channelStatus.metaWabaId}` : ''}
+                        </div>
+                      )}
+                    </div>
                   )}
+
+                  <div className="pt-1">
+                    <label className="block text-xs font-semibold text-zinc-700 dark:text-zinc-300 mb-1.5">
+                      Provedor WhatsApp da Luna
+                    </label>
+                    <select
+                      value={configDraft.preferredProvider || 'auto'}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          preferredProvider: e.target.value as ProspectingPreferredProvider
+                        })
+                      }
+                      className="w-full min-h-[42px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-2 text-sm bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    >
+                      <option value="auto">Automático (Recomendado: prioriza API Oficial da Meta, fallback Evolution)</option>
+                      <option value="meta_cloud">Somente API Oficial da Meta (WhatsApp Cloud API — anti-banimento)</option>
+                      <option value="evolution">Somente Evolution API (QR Code)</option>
+                    </select>
+                  </div>
+
                   {configDraft.organizationId && (
                     <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-relaxed">
                       {state?.config.organizationId === configDraft.organizationId
@@ -1350,12 +1535,201 @@ export default function MasterProspectingTab({ shops, onImpersonateShop }: Props
                 </span>
               </label>
 
-              {/* 5 First-Approach Variations */}
+              {/* Official Meta Cloud API First-Approach Approved Template */}
+              <div className="space-y-3 pt-3 border-t border-zinc-100 dark:border-zinc-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-zinc-900 dark:text-white inline-flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>1ª Abordagem via API Oficial da Meta (Template Aprovado)</span>
+                    </h4>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 leading-relaxed">
+                      Na API Oficial da Meta, a 1ª mensagem proativa deve usar um template aprovado no WhatsApp Manager. Assim que a dona responder, a janela de 24h abre e a Luna conversa livremente em texto natural.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingMetaTemplates || !configDraft.organizationId}
+                    onClick={() => void handleLoadMetaTemplates()}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 text-xs font-bold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingMetaTemplates ? 'animate-spin' : ''}`} />
+                    <span>{loadingMetaTemplates ? 'Consultando...' : 'Carregar Templates da Meta'}</span>
+                  </button>
+                </div>
+
+                {metaTemplatesNotice && (
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-300 bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 py-2">
+                    {metaTemplatesNotice}
+                  </p>
+                )}
+
+                {metaTemplates.length > 0 && (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {metaTemplates.map((tpl) => {
+                      const isSelected =
+                        configDraft.metaTemplateName === tpl.name &&
+                        configDraft.metaTemplateLanguage === tpl.language;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => handleApplyMetaTemplate(tpl)}
+                          className={`w-full text-left rounded-xl border p-2.5 text-xs transition-colors ${
+                            isSelected
+                              ? 'border-emerald-500 bg-emerald-50/60 dark:bg-emerald-950/30'
+                              : 'border-zinc-200 dark:border-zinc-800 hover:border-[#D4AF37]/60 bg-zinc-50/40 dark:bg-zinc-950/30'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono font-bold text-zinc-900 dark:text-white">
+                              {tpl.name}
+                            </span>
+                            <span className="text-[10px] text-zinc-500 font-semibold">
+                              {tpl.language} · {tpl.category} · {tpl.bodyParameterCount} variável(is)
+                            </span>
+                          </div>
+                          {tpl.bodyText && (
+                            <p className="text-[11px] text-zinc-600 dark:text-zinc-400 mt-1 line-clamp-2">
+                              {tpl.bodyText}
+                            </p>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-1">
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                      Nome do Template (ex.: luna_abordagem_1)
+                    </label>
+                    <input
+                      type="text"
+                      value={configDraft.metaTemplateName || ''}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          metaTemplateName: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')
+                        })
+                      }
+                      placeholder="luna_abordagem_1"
+                      className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-xs font-mono bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                      Idioma
+                    </label>
+                    <input
+                      type="text"
+                      value={configDraft.metaTemplateLanguage || 'pt_BR'}
+                      onChange={(e) =>
+                        setConfigDraft({ ...configDraft, metaTemplateLanguage: e.target.value })
+                      }
+                      placeholder="pt_BR"
+                      className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-xs font-mono bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                      Categoria
+                    </label>
+                    <select
+                      value={configDraft.metaTemplateCategory || 'MARKETING'}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          metaTemplateCategory: e.target.value as MetaTemplateCategory
+                        })
+                      }
+                      className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    >
+                      <option value="MARKETING">MARKETING</option>
+                      <option value="UTILITY">UTILITY</option>
+                      <option value="AUTHENTICATION">AUTHENTICATION</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                      Variáveis do corpo (separe com | )
+                    </label>
+                    <input
+                      type="text"
+                      value={metaParamsText}
+                      onChange={(e) => setMetaParamsText(e.target.value)}
+                      placeholder="{estabelecimento} | {cidade}"
+                      className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-xs font-mono bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-1">
+                      Deixe vazio se o template não tiver variáveis {'{{1}}'}. Placeholders: {'{estabelecimento}'}, {'{cidade}'}, {'{bairro}'}, {'{nicho}'}.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400 mb-1">
+                      Template de Alerta p/ Marcus (opcional, sem variáveis)
+                    </label>
+                    <input
+                      type="text"
+                      value={configDraft.metaOwnerAlertTemplateName || ''}
+                      onChange={(e) =>
+                        setConfigDraft({
+                          ...configDraft,
+                          metaOwnerAlertTemplateName: e.target.value
+                            .toLowerCase()
+                            .replace(/[^a-z0-9_]/g, '')
+                        })
+                      }
+                      placeholder="alerta_lead_quente_luna"
+                      className="w-full min-h-[40px] border border-zinc-200 dark:border-zinc-700 rounded-xl px-3 py-1.5 text-xs font-mono bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-1">
+                      Usado como fallback se você não tiver enviado msg ao bot nas últimas 24h.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-semibold text-zinc-600 dark:text-zinc-400">
+                      Texto exato do template (salvo na memória da Luna para continuar a conversa)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyText(
+                          'Oi, tudo bem? Aqui é a Luna, assistente do Marcus 😊 Vi o perfil de {{1}} e adorei o trabalho. Pergunta rápida: quando chamam no WhatsApp fora do horário, quem responde e agenda?',
+                          'Modelo de template da Luna para aprovar na Meta'
+                        )
+                      }
+                      className="text-[11px] text-[#B69121] dark:text-[#D4AF37] font-semibold hover:underline inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copiar modelo p/ aprovar na Meta</span>
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={configDraft.metaTemplatePreviewText || ''}
+                    onChange={(e) =>
+                      setConfigDraft({ ...configDraft, metaTemplatePreviewText: e.target.value })
+                    }
+                    placeholder="Oi, tudo bem? Aqui é a Luna, assistente do Marcus 😊 Vi o perfil de {{1}} e adorei o trabalho. Pergunta rápida: quando chamam no WhatsApp fora do horário, quem responde e agenda?"
+                    className="w-full border border-zinc-200 dark:border-zinc-700 rounded-xl p-2.5 text-xs bg-white dark:bg-zinc-950 text-zinc-900 dark:text-white outline-none focus:border-[#D4AF37]"
+                  />
+                </div>
+              </div>
+
+              {/* 5 First-Approach Variations (Evolution API) */}
               <div className="space-y-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="text-xs font-bold text-zinc-800 dark:text-zinc-200">
-                      5 Mensagens de 1ª Abordagem (Luna · Seleção Rotativa / Aleatória)
+                      5 Mensagens de 1ª Abordagem — Evolution API (Seleção Rotativa / Aleatória)
                     </h4>
                     <p className="text-[11px] text-zinc-500">
                       Adapta automaticamente contexto pertinente ao nicho do lead (salão, estética, cílios ou unhas). Placeholders: {'{estabelecimento}'}, {'{cidade}'}, {'{bairro}'}.

@@ -19,6 +19,7 @@ import Privacy from './pages/public/Privacy';
 import AffiliatePortal from './pages/public/AffiliatePortal';
 import AffiliateSalesPage from './pages/public/AffiliateSalesPage';
 import KiwifySalesPage from './pages/public/KiwifySalesPage';
+import MediaKitShowcase from './pages/public/MediaKitShowcase';
 import Login from './pages/admin/Login';
 import DeliveryLogin from './pages/admin/DeliveryLogin';
 import Register from './pages/admin/Register';
@@ -51,7 +52,7 @@ import MenuItems from './pages/admin/MenuItems';
 import CommunicationHub from './pages/admin/CommunicationHub';
 import ErrorBoundary from './components/ErrorBoundary';
 import { BusinessConfigProvider } from './context/BusinessConfigContext';
-import { getSessionAuth, getHomePathForRole, readStoredUserSegment } from './lib/auth';
+import { getSessionAuth, getHomePathForRole, readStoredUserSegment, readStoredUserShowcaseMode } from './lib/auth';
 import { isDeliverySegment } from './lib/segments';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -100,13 +101,13 @@ function AdminIndexRoute() {
   if (session.role === 'barber') {
     return <Navigate to="/admin/agenda" replace />;
   }
-  if (session.role === 'admin' && isDeliverySegment(readStoredUserSegment())) {
+  if (session.role === 'admin' && isDeliverySegment(readStoredUserSegment()) && !readStoredUserShowcaseMode()) {
     return <Navigate to="/admin/cardapio/dashboard" replace />;
   }
   return <Dashboard />;
 }
 
-const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api']);
+const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api', 'media-kit']);
 
 function LegacyShopSubpathRedirect({ subpath }: { subpath: 'loja' | 'cardapio' }) {
   const { slug } = useParams<{ slug: string }>();
@@ -140,6 +141,7 @@ export default function App() {
             <Route path="/kiwify" element={<KiwifySalesPage defaultChannel="kiwify" />} />
             <Route path="/eduzz" element={<KiwifySalesPage defaultChannel="eduzz" />} />
             <Route path="/hotmart" element={<KiwifySalesPage defaultChannel="hotmart" />} />
+            <Route path="/media-kit" element={<MediaKitShowcase />} />
             <Route path="/b/:slug" element={<PublicLayout />}>
               <Route index element={<Booking />} />
             </Route>

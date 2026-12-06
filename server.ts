@@ -80,6 +80,11 @@ import {
   type DigitalMenuOrderStatus
 } from './src/lib/digitalMenu.js';
 import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
+import {
+  isValidShowcaseSegment,
+  seedShowcaseCommunicationHub,
+  seedShowcaseNicheOperationalData
+} from './src/lib/showcaseProfileSeed.js';
 import { createCommunicationRouter } from './src/modules/communication/routes.js';
 import {
   communicationService,
@@ -487,7 +492,7 @@ async function startServer() {
   app.use((req, res, next) => {
     const p = (req.path || '').toLowerCase();
     if (
-      /(\/\.env|\/\.git|\.db($|-)|\.sql$|\/data\/|\/package(-lock)?\.json$|\/tsconfig\.json$|\/server\.ts$|\/vercel\.json$)/i.test(
+      /(\/\.env|\/\.git|\.db($|-)|\.sql$|^\/data(\/|$)|\/package(-lock)?\.json$|\/tsconfig\.json$|\/server\.ts$|\/vercel\.json$)/i.test(
         p
       )
     ) {
@@ -1352,11 +1357,13 @@ async function startServer() {
     if (isAuthorizedMaster) {
       return next();
     }
-    const [enabledForAll, enabledShopIds] = await Promise.all([
+    const [enabledForAll, enabledShopIds, rawConfig] = await Promise.all([
       isVirtualStoreEnabledForAllAdmins(),
-      getVirtualStoreEnabledShopIds()
+      getVirtualStoreEnabledShopIds(),
+      req.user?.barbershopId ? getRawShopConfig(req.user.barbershopId) : Promise.resolve({} as Record<string, any>)
     ]);
     if (
+      Boolean((rawConfig as Record<string, any>)?._showcaseMode) ||
       canAccessVirtualStorePanel({
         role: req.user?.role,
         barbershopId: req.user?.barbershopId,
@@ -1415,14 +1422,16 @@ async function startServer() {
     if (isAuthorizedMaster) {
       return next();
     }
-    const [enabledForAll, enabledShopIds, shopSegmentRes] = await Promise.all([
+    const [enabledForAll, enabledShopIds, shopSegmentRes, rawConfig] = await Promise.all([
       isDigitalMenuEnabledForAllAdmins(),
       getDigitalMenuEnabledShopIds(),
       req.user?.barbershopId
         ? supabase.from('barbershops').select('segment').eq('id', req.user.barbershopId).maybeSingle()
-        : Promise.resolve({ data: null })
+        : Promise.resolve({ data: null }),
+      req.user?.barbershopId ? getRawShopConfig(req.user.barbershopId) : Promise.resolve({} as Record<string, any>)
     ]);
     if (
+      Boolean((rawConfig as Record<string, any>)?._showcaseMode) ||
       canAccessDigitalMenuPanel({
         role: req.user?.role,
         barbershopId: req.user?.barbershopId,
@@ -2400,21 +2409,28 @@ async function startServer() {
       const resolvedPlanId = resolveShopPlanId(data, plansMap);
       const planMeta = getPlanMeta(resolvedPlanId);
       const { returnDays, isCustom: isReturnDaysCustom } = resolveReturnDays(rawConfig);
-      const virtualStoreEnabledForShop = virtualStoreEnabledShopIds.includes(String(req.user.barbershopId));
-      const canAccessVirtualStore = canAccessVirtualStorePanel({
-        role: req.user?.role,
-        barbershopId: req.user?.barbershopId,
-        enabledForAll: virtualStoreEnabledForAll,
-        enabledShopIds: virtualStoreEnabledShopIds
-      });
-      const digitalMenuEnabledForShop = digitalMenuEnabledShopIds.includes(String(req.user.barbershopId));
-      const canAccessDigitalMenu = canAccessDigitalMenuPanel({
-        role: req.user?.role,
-        barbershopId: req.user?.barbershopId,
-        segment: data?.segment || null,
-        enabledForAll: digitalMenuEnabledForAll,
-        enabledShopIds: digitalMenuEnabledShopIds
-      });
+      const isShowcaseMode = Boolean(rawConfig?._showcaseMode);
+      const virtualStoreEnabledForShop =
+        isShowcaseMode || virtualStoreEnabledShopIds.includes(String(req.user.barbershopId));
+      const canAccessVirtualStore =
+        isShowcaseMode ||
+        canAccessVirtualStorePanel({
+          role: req.user?.role,
+          barbershopId: req.user?.barbershopId,
+          enabledForAll: virtualStoreEnabledForAll,
+          enabledShopIds: virtualStoreEnabledShopIds
+        });
+      const digitalMenuEnabledForShop =
+        isShowcaseMode || digitalMenuEnabledShopIds.includes(String(req.user.barbershopId));
+      const canAccessDigitalMenu =
+        isShowcaseMode ||
+        canAccessDigitalMenuPanel({
+          role: req.user?.role,
+          barbershopId: req.user?.barbershopId,
+          segment: data?.segment || null,
+          enabledForAll: digitalMenuEnabledForAll,
+          enabledShopIds: digitalMenuEnabledShopIds
+        });
 
       res.json({
         ...data,
@@ -2423,6 +2439,7 @@ async function startServer() {
         inactivity_return_days: returnDays,
         inactivityReturnDays: returnDays,
         isReturnDaysCustom,
+        showcase_mode: isShowcaseMode,
         virtual_store_enabled_for_all: virtualStoreEnabledForAll,
         virtual_store_enabled_for_shop: virtualStoreEnabledForShop,
         can_access_virtual_store: canAccessVirtualStore,
@@ -2439,6 +2456,55 @@ async function startServer() {
         textColor
       });
     } catch (e) { res.status(500).json({ error: 'Erro ao buscar dados do estabelecimento' }); }
+  });
+
+  // Switch niche inside a Showcase / Demo account (strictly restricted to shops flagged with _showcaseMode=true)
+  api.post('/admin/showcase/switch-niche', authenticateToken, requireOwnerOrMaster, async (req: any, res) => {
+    try {
+      const shopId = String(req.user?.barbershopId || '').trim();
+      if (!shopId) {
+        return res.status(400).json({ error: 'Estabelecimento inválido.' });
+      }
+      const rawConfig = await getRawShopConfig(shopId);
+      if (!rawConfig?._showcaseMode) {
+        return res.status(403).json({
+          error: 'A troca rápida entre todos os nichos só está disponível para contas de Demonstração (Showcase).'
+        });
+      }
+
+      const targetSegment = String(req.body?.segment || '').trim().toLowerCase();
+      if (!isValidShowcaseSegment(targetSegment)) {
+        return res.status(400).json({ error: 'Nicho inválido selecionado.' });
+      }
+
+      const { data: shopRow, error: shopErr } = await supabase
+        .from('barbershops')
+        .select('id, slug')
+        .eq('id', shopId)
+        .maybeSingle();
+
+      if (shopErr || !shopRow) {
+        return res.status(404).json({ error: 'Estabelecimento de demonstração não encontrado.' });
+      }
+
+      const seeded = await seedShowcaseNicheOperationalData({
+        supabase,
+        shopId,
+        segmentId: targetSegment,
+        shopSlug: String(shopRow.slug || 'doiseme-demo'),
+        existingConfig: rawConfig,
+        defaultSettings: DEFAULT_SETTINGS,
+        saveRawShopConfig
+      });
+
+      res.json({
+        success: true,
+        ...seeded
+      });
+    } catch (e: any) {
+      console.error('[SHOWCASE_SWITCH_NICHE_ERROR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao trocar nicho da conta de demonstração'));
+    }
   });
 
   // Get active barbers for a shop (legacy route - omits internal userId and barbershopId)
@@ -3722,6 +3788,16 @@ async function startServer() {
       const token = jwt.sign(tokenPayload, JWT_SECRET, { expiresIn: rememberMe ? '30d' : '7d' });
       setSessionCookie(res, req, token, (rememberMe ? 30 : 7) * 24 * 60 * 60 * 1000);
 
+      let isShowcaseModeLogin = false;
+      if (user.role === 'admin' && user.barbershop_id) {
+        try {
+          const loginShopConfig = await getRawShopConfig(String(user.barbershop_id));
+          isShowcaseModeLogin = Boolean(loginShopConfig?._showcaseMode);
+        } catch {
+          isShowcaseModeLogin = false;
+        }
+      }
+
       res.json({
         token,
         subscriptionExpired,
@@ -3732,7 +3808,8 @@ async function startServer() {
           role: user.role,
           barbershopId: user.barbershop_id,
           ...(shopSegment ? { segment: shopSegment } : {}),
-          ...(resolvedBarberId ? { barberId: resolvedBarberId } : {})
+          ...(resolvedBarberId ? { barberId: resolvedBarberId } : {}),
+          ...(isShowcaseModeLogin ? { showcase_mode: true } : {})
         }
       });
     } catch (error: any) {
@@ -7869,6 +7946,170 @@ async function startServer() {
     } catch (e: any) {
       console.error('[MASTER_CREATE_SHOP_ERROR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao criar estabelecimento'));
+    }
+  });
+
+  // Create or reset a Full Showcase / Demo Admin Profile (all 17 niches, Virtual Store, Delivery Menu, WhatsApp Bots — strictly NO Master Panel access)
+  api.post('/admin/master/showcase-profile', authenticateToken, requireMaster, async (req: any, res) => {
+    try {
+      const cleanEmail = String(req.body?.email || 'demo@doisemepro.com').trim().toLowerCase();
+      const rawPassword = String(req.body?.password || '');
+      const cleanSlug = standardizeSlug(String(req.body?.slug || 'doiseme-demo'));
+      const requestedSegment = String(req.body?.initialSegment || 'beauty_salon').trim().toLowerCase();
+      const targetSegment = isValidShowcaseSegment(requestedSegment) ? requestedSegment : 'beauty_salon';
+
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ error: 'Informe um e-mail válido para o perfil de demonstração.' });
+      }
+      if (AUTHORIZED_MASTER_EMAILS.includes(cleanEmail)) {
+        return res.status(400).json({ error: 'Não use um e-mail Master para o perfil de demonstração.' });
+      }
+      if (!cleanSlug || cleanSlug.length < 3 || RESERVED_SLUGS.has(cleanSlug)) {
+        return res.status(400).json({ error: 'Slug inválido ou reservado. Ex: doiseme-demo' });
+      }
+      const pwCheck = validatePasswordStrength(rawPassword);
+      if (!pwCheck.valid) {
+        return res.status(400).json({
+          error: pwCheck.error || 'A senha deve ter no mínimo 8 caracteres, com letras e números.'
+        });
+      }
+
+      const passwordHash = await bcrypt.hash(rawPassword, 12);
+      const tenYearsFromNow = new Date(Date.now() + 3650 * 24 * 60 * 60 * 1000).toISOString();
+
+      // Check if user or showcase shop already exists
+      const [{ data: existingUser }, { data: existingShopBySlug }] = await Promise.all([
+        supabase.from('users').select('id, barbershop_id, role, email').ilike('email', cleanEmail).maybeSingle(),
+        supabase.from('barbershops').select('id, slug, name').eq('slug', cleanSlug).maybeSingle()
+      ]);
+
+      if (existingUser && existingUser.role === 'master') {
+        return res.status(400).json({ error: 'Este e-mail pertence a um administrador Master e não pode ser convertido em conta demo.' });
+      }
+
+      let shopId: string;
+      let actionMode: 'created' | 'updated' = 'created';
+
+      if (existingUser?.barbershop_id) {
+        shopId = String(existingUser.barbershop_id);
+        actionMode = 'updated';
+        // Guard against slug collision with another shop
+        if (existingShopBySlug && existingShopBySlug.id !== shopId) {
+          return res.status(400).json({ error: 'Este link (slug) já pertence a outro estabelecimento.' });
+        }
+        await supabase
+          .from('users')
+          .update({
+            name: 'Gestora Demo · DoisemePRO',
+            password_hash: passwordHash,
+            role: 'admin'
+          })
+          .eq('id', existingUser.id);
+        await supabase
+          .from('barbershops')
+          .update({
+            slug: cleanSlug,
+            is_blocked: false,
+            expires_at: tenYearsFromNow
+          })
+          .eq('id', shopId);
+      } else {
+        if (existingShopBySlug) {
+          return res.status(400).json({ error: 'Este link (slug) já está em uso por outro estabelecimento. Escolha outro ou informe o e-mail da conta demo já criada.' });
+        }
+
+        shopId = crypto.randomUUID();
+        const preset = getSegment(targetSegment);
+        const insertShopPayload: Record<string, any> = {
+          id: shopId,
+          name: 'Studio Bella · Salão & Estética',
+          slug: cleanSlug,
+          segment: preset.id,
+          plan_id: 'anual',
+          whatsapp: '5541999000100',
+          phone: '5541999000100',
+          primary_color: preset.defaultColors.primary,
+          secondary_color: preset.defaultColors.secondary,
+          is_blocked: false,
+          expires_at: tenYearsFromNow
+        };
+
+        let { error: shopErr } = await supabase.from('barbershops').insert(insertShopPayload);
+        if (shopErr && (shopErr.code === 'PGRST204' || shopErr.message?.includes('plan_id') || shopErr.message?.includes('schema cache'))) {
+          delete insertShopPayload.plan_id;
+          const retry = await supabase.from('barbershops').insert(insertShopPayload);
+          shopErr = retry.error;
+        }
+        if (shopErr) throw shopErr;
+
+        const { error: userErr } = await supabase.from('users').insert({
+          id: crypto.randomUUID(),
+          barbershop_id: shopId,
+          name: 'Gestora Demo · DoisemePRO',
+          email: cleanEmail,
+          password_hash: passwordHash,
+          role: 'admin'
+        });
+        if (userErr) {
+          await supabase.from('barbershops').delete().eq('id', shopId);
+          throw userErr;
+        }
+      }
+
+      // Activate annual plan, Virtual Store, and Digital Menu/Delivery on this showcase shop
+      await Promise.all([
+        setShopPlan(shopId, 'anual'),
+        setVirtualStoreEnabledForShop(shopId, true),
+        setDigitalMenuEnabledForShop(shopId, true)
+      ]);
+
+      const existingConfig = await getRawShopConfig(shopId);
+      const seeded = await seedShowcaseNicheOperationalData({
+        supabase,
+        shopId,
+        segmentId: targetSegment,
+        shopSlug: cleanSlug,
+        existingConfig,
+        defaultSettings: DEFAULT_SETTINGS,
+        saveRawShopConfig
+      });
+
+      const commResult = await seedShowcaseCommunicationHub({
+        shopId,
+        shopName: seeded.brandName,
+        shopSlug: cleanSlug,
+        actorUserId: String(req.user?.id || 'master')
+      });
+
+      res.json({
+        success: true,
+        mode: actionMode,
+        shop: {
+          id: shopId,
+          name: seeded.brandName,
+          slug: cleanSlug,
+          segment: seeded.segmentId
+        },
+        credentials: {
+          email: cleanEmail,
+          role: 'admin'
+        },
+        seeded: {
+          ...seeded,
+          virtualStoreEnabled: true,
+          digitalMenuEnabled: true,
+          communicationHubSeeded: commResult.seeded
+        },
+        urls: {
+          login: '/admin/login',
+          booking: `/b/${cleanSlug}`,
+          store: `/b/${cleanSlug}/loja`,
+          menu: `/b/${cleanSlug}/cardapio`
+        }
+      });
+    } catch (e: any) {
+      console.error('[MASTER_SHOWCASE_PROFILE_ERROR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao criar perfil de demonstração completo'));
     }
   });
 

@@ -87,6 +87,32 @@ export default function MasterAdmin() {
   const [shops, setShops] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [showForm, setShowForm] = useState(false);
+  const [showShowcasePanel, setShowShowcasePanel] = useState(false);
+  const [creatingShowcase, setCreatingShowcase] = useState(false);
+  const [showcaseForm, setShowcaseForm] = useState({
+    email: 'demo@doisemepro.com',
+    slug: 'doiseme-demo',
+    password: '',
+    initialSegment: 'beauty_salon'
+  });
+  const [showcaseResult, setShowcaseResult] = useState<{
+    mode: 'created' | 'updated';
+    shop: { id: string; name: string; slug: string; segment: string };
+    credentials: { email: string; role: string };
+    seeded: {
+      segmentId: string;
+      brandName: string;
+      professionalsCount: number;
+      servicesCount: number;
+      clientsCount: number;
+      appointmentsCount: number;
+      packagesCount: number;
+      virtualStoreEnabled: boolean;
+      digitalMenuEnabled: boolean;
+      communicationHubSeeded: boolean;
+    };
+    urls: { login: string; booking: string; store: string; menu: string };
+  } | null>(null);
 
   // Analytics filters & data
   const [datePreset, setDatePreset] = useState<'all' | '7d' | 'month' | '30d' | 'custom'>('all');
@@ -1490,15 +1516,254 @@ export default function MasterAdmin() {
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={() => {
+              setShowShowcasePanel(!showShowcasePanel);
+              if (!showShowcasePanel) setShowForm(false);
+            }}
+            className="inline-flex items-center gap-2 bg-amber-500/15 dark:bg-[#D4AF37]/20 text-amber-900 dark:text-[#D4AF37] border border-amber-500/35 dark:border-[#D4AF37]/40 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold hover:bg-amber-500/25 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="w-4 h-4" /> Perfil Demo (Muse)
+          </button>
+
           <button 
             type="button"
-            onClick={() => setShowForm(!showForm)}
+            onClick={() => {
+              setShowForm(!showForm);
+              if (!showForm) setShowShowcasePanel(false);
+            }}
             className="inline-flex items-center gap-2 bg-black dark:bg-[#D4AF37] text-white dark:text-black px-5 py-2.5 rounded-xl text-xs sm:text-sm font-bold hover:opacity-90 transition-opacity shadow-sm whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" /> Cadastrar Loja
           </button>
         </div>
       </div>
+
+      {showShowcasePanel && (
+        <div className="bg-white dark:bg-zinc-900 p-6 rounded-3xl border border-amber-500/35 dark:border-[#D4AF37]/40 shadow-sm space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-amber-700 dark:text-[#D4AF37] mb-1">
+                <Sparkles className="w-4 h-4" />
+                <span>Perfil Demonstração Completo · Muse AI</span>
+              </div>
+              <h2 className="text-xl font-bold text-gray-900 dark:text-white">
+                Criar ou Resetar Conta Demo (Todos os 17 Nichos + Loja + Delivery + Bots)
+              </h2>
+              <p className="text-xs sm:text-sm text-gray-600 dark:text-zinc-400 mt-1 max-w-3xl">
+                Cria uma conta exclusiva de <strong>Administrador comum (sem acesso ao Painel Master)</strong> já populada com equipe, serviços, clientes, agenda, financeiro, Loja Virtual, Cardápio Delivery e Central de Comunicação/Bots. Ao entrar nessa conta, um seletor na barra lateral permite alternar entre os 17 nichos em 1 clique.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowShowcasePanel(false)}
+              className="self-end sm:self-start p-2 text-gray-400 hover:text-gray-700 dark:hover:text-white rounded-xl"
+              aria-label="Fechar painel demo"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setCreatingShowcase(true);
+              try {
+                const token = localStorage.getItem('token');
+                const res = await fetch('/api/admin/master/showcase-profile', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`,
+                    'X-Requested-With': 'XMLHttpRequest'
+                  },
+                  body: JSON.stringify(showcaseForm)
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  toast.error(data?.error || 'Erro ao criar perfil demonstração.');
+                  return;
+                }
+                setShowcaseResult(data);
+                setShowcaseForm((prev) => ({ ...prev, password: '' }));
+                toast.success(
+                  data.mode === 'updated'
+                    ? 'Perfil Demo atualizado e repopulado com sucesso!'
+                    : 'Perfil Demo completo criado com sucesso!'
+                );
+                await Promise.all([fetchMasterData(), fetchAnalytics()]);
+              } catch {
+                toast.error('Erro de conexão ao criar perfil demonstração.');
+              } finally {
+                setCreatingShowcase(false);
+              }
+            }}
+            className="grid grid-cols-1 md:grid-cols-2 gap-4"
+          >
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                E-mail de Login do Perfil Demo
+              </label>
+              <div className="relative">
+                <Mail className="absolute left-3 top-3 w-4 h-4 text-gray-400" />
+                <input
+                  type="email"
+                  required
+                  value={showcaseForm.email}
+                  onChange={(e) => setShowcaseForm({ ...showcaseForm, email: e.target.value })}
+                  placeholder="demo@doisemepro.com"
+                  className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl pl-10 pr-4 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                />
+              </div>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Se este e-mail já existir como conta demo, ele será atualizado e repopulado.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                Link Público (Slug)
+              </label>
+              <div className="relative">
+                <Globe className="absolute left-3 top-3 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  required
+                  value={showcaseForm.slug}
+                  onChange={(e) => setShowcaseForm({ ...showcaseForm, slug: e.target.value })}
+                  placeholder="doiseme-demo"
+                  className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl pl-10 pr-4 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                />
+              </div>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Agenda: /b/{showcaseForm.slug || 'doiseme-demo'} · Loja: /loja · Delivery: /cardapio
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                Nicho Inicial (trocável depois dentro do painel)
+              </label>
+              <div className="relative">
+                <Sparkles className="absolute left-3 top-3 w-4 h-4 text-[#D4AF37]" />
+                <select
+                  value={showcaseForm.initialSegment}
+                  onChange={(e) => setShowcaseForm({ ...showcaseForm, initialSegment: e.target.value })}
+                  className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl pl-10 pr-4 py-2.5 text-sm outline-none focus:border-[#D4AF37] text-gray-900 dark:text-gray-100"
+                >
+                  {Object.values(SEGMENTS).map((seg) => (
+                    <option key={seg.id} value={seg.id}>
+                      {seg.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                Senha de Acesso (mín. 8 caracteres, letras e números)
+              </label>
+              <div className="relative">
+                <Key className="absolute left-3 top-3 w-4 h-4 text-gray-400" />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={showcaseForm.password}
+                  onChange={(e) => setShowcaseForm({ ...showcaseForm, password: e.target.value })}
+                  placeholder="Defina uma senha forte para usar no Muse"
+                  className="w-full bg-gray-50 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 rounded-xl pl-10 pr-4 py-2.5 text-sm outline-none focus:border-[#D4AF37]"
+                />
+              </div>
+            </div>
+
+            <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="inline-flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span>Isolado com permissão apenas de Administrador (zero acesso ao Painel Master).</span>
+              </div>
+              <button
+                type="submit"
+                disabled={creatingShowcase}
+                className="inline-flex items-center gap-2 bg-black dark:bg-[#D4AF37] text-white dark:text-black px-6 py-2.5 rounded-xl text-sm font-bold hover:opacity-90 transition-opacity disabled:opacity-50"
+              >
+                <Sparkles className="w-4 h-4" />
+                {creatingShowcase ? 'Preparando Perfil Demo...' : 'Criar / Resetar Perfil Demo'}
+              </button>
+            </div>
+          </form>
+
+          {showcaseResult && (
+            <div className="rounded-2xl border border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold text-sm">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {showcaseResult.mode === 'updated' ? 'Perfil Demo Atualizado' : 'Perfil Demo Pronto para Uso'} — {showcaseResult.shop.name}
+                  </span>
+                </div>
+                <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-600/15 text-emerald-800 dark:text-emerald-300">
+                  Perfil: admin (sem Painel Master)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="bg-white dark:bg-zinc-900/90 rounded-xl p-2.5 border border-emerald-200/70 dark:border-zinc-800">
+                  <div className="text-gray-500 dark:text-zinc-400">E-mail de Login</div>
+                  <div className="font-bold text-gray-900 dark:text-white truncate">{showcaseResult.credentials.email}</div>
+                </div>
+                <div className="bg-white dark:bg-zinc-900/90 rounded-xl p-2.5 border border-emerald-200/70 dark:border-zinc-800">
+                  <div className="text-gray-500 dark:text-zinc-400">Equipe &amp; Serviços</div>
+                  <div className="font-bold text-gray-900 dark:text-white">
+                    {showcaseResult.seeded.professionalsCount} prof. · {showcaseResult.seeded.servicesCount} serv.
+                  </div>
+                </div>
+                <div className="bg-white dark:bg-zinc-900/90 rounded-xl p-2.5 border border-emerald-200/70 dark:border-zinc-800">
+                  <div className="text-gray-500 dark:text-zinc-400">Clientes &amp; Agenda</div>
+                  <div className="font-bold text-gray-900 dark:text-white">
+                    {showcaseResult.seeded.clientsCount} clientes · {showcaseResult.seeded.appointmentsCount} agend.
+                  </div>
+                </div>
+                <div className="bg-white dark:bg-zinc-900/90 rounded-xl p-2.5 border border-emerald-200/70 dark:border-zinc-800">
+                  <div className="text-gray-500 dark:text-zinc-400">Módulos Liberados</div>
+                  <div className="font-bold text-gray-900 dark:text-white">
+                    17 Nichos · Loja · Delivery · Bots
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                {[
+                  { label: 'Copiar Login do Painel', path: showcaseResult.urls.login },
+                  { label: 'Copiar Agendamento Público', path: showcaseResult.urls.booking },
+                  { label: 'Copiar Loja Virtual', path: showcaseResult.urls.store },
+                  { label: 'Copiar Cardápio Delivery', path: showcaseResult.urls.menu }
+                ].map((linkItem) => (
+                  <button
+                    key={linkItem.path}
+                    type="button"
+                    onClick={async () => {
+                      const fullUrl = `${window.location.origin}${linkItem.path}`;
+                      try {
+                        await navigator.clipboard.writeText(fullUrl);
+                        toast.success(`Link copiado: ${fullUrl}`);
+                      } catch {
+                        toast.info(fullUrl);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-700 text-gray-800 dark:text-zinc-200 hover:border-[#D4AF37] transition-colors"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[#D4AF37]" />
+                    {linkItem.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {showForm && (
         <div className="bg-white dark:bg-zinc-900 p-6 rounded-3xl border border-gray-200 dark:border-zinc-800 shadow-sm">

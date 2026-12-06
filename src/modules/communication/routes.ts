@@ -158,6 +158,13 @@ const firstApproachVariationSchema = z.object({
 const masterProspectingConfigSchema = z.object({
   enabled: z.boolean().optional(),
   organizationId: z.string().trim().max(80).optional(),
+  preferredProvider: z.enum(['auto', 'meta_cloud', 'evolution']).optional(),
+  metaTemplateName: z.string().trim().max(512).optional(),
+  metaTemplateLanguage: z.string().trim().min(2).max(16).optional(),
+  metaTemplateCategory: z.enum(['UTILITY', 'MARKETING', 'AUTHENTICATION']).optional(),
+  metaTemplateBodyParams: z.array(z.string().trim().max(200)).max(20).optional(),
+  metaTemplatePreviewText: z.string().trim().max(1600).optional(),
+  metaOwnerAlertTemplateName: z.string().trim().max(512).optional(),
   ownerAlertWhatsapp: z.string().trim().max(32).optional(),
   offerUrl: z.string().trim().max(300).optional(),
   trialDays: z.number().int().min(1).max(60).optional(),
@@ -1251,6 +1258,21 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
         const parsed = masterProspectingConfigSchema.parse(req.body || {});
         const config = await masterProspectingService.updateConfig(parsed);
         res.json({ config });
+      } catch (err) {
+        sendCommError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/admin/master/prospecting/meta-templates',
+    commRateLimiter,
+    deps.authenticateToken,
+    deps.requireMaster,
+    async (_req, res) => {
+      try {
+        const result = await masterProspectingService.listMetaTemplatesForProspecting();
+        res.json(result);
       } catch (err) {
         sendCommError(res, err);
       }

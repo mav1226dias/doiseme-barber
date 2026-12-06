@@ -24,7 +24,10 @@ import {
   validateCommercialOffer
 } from '../src/modules/communication/core/masterProspectingCatalog.js';
 import { setBotOrganizationContextLoaderForTests } from '../src/modules/communication/core/botEngine.js';
+import crypto from 'crypto';
 import { setEvolutionAdapterFetchForTests } from '../src/modules/communication/adapters/evolutionAdapter.js';
+import { setMetaCloudAdapterFetchForTests } from '../src/modules/communication/adapters/metaCloudAdapter.js';
+import { encryptChannelSecret } from '../src/modules/communication/core/crypto.js';
 import { createCommunicationRouter } from '../src/modules/communication/routes.js';
 import type { AuthenticatedCommActor } from '../src/modules/communication/core/permissions.js';
 
@@ -51,7 +54,8 @@ const SAVED_ENV_KEYS = [
   'COMM_WEBHOOK_PUBLIC_URL',
   'GEMINI_API_KEY',
   'GOOGLE_GEMINI_API_KEY',
-  'GEMINI_PROSPECTING_API_KEY'
+  'GEMINI_PROSPECTING_API_KEY',
+  'META_APP_SECRET'
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -105,6 +109,7 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     delete process.env.GEMINI_PROSPECTING_API_KEY;
 
     setEvolutionAdapterFetchForTests(null);
+    setMetaCloudAdapterFetchForTests(null);
     setMasterProspectingAiGeneratorForTests(null);
     setGeminiClientFactoryForTests(null);
     setBotOrganizationContextLoaderForTests(null);
@@ -115,6 +120,7 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
 
   afterEach(() => {
     setEvolutionAdapterFetchForTests(null);
+    setMetaCloudAdapterFetchForTests(null);
     setMasterProspectingAiGeneratorForTests(null);
     setGeminiClientFactoryForTests(null);
     setBotOrganizationContextLoaderForTests(null);
@@ -1533,6 +1539,243 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
       tenantConv.id
     );
     assert.equal(eligibility.allowed, true);
+  });
+
+  it('13. supports Official Meta WhatsApp Cloud API (meta_cloud): auto-priority, template listing, approved template 1st outreach, and 24h window Luna AI text reply', async () => {
+    process.env.META_APP_SECRET = 'meta_test_app_secret_123';
+    const phoneNumberId = '109876543210987';
+    const wabaId = '987654321098765';
+    const nowIso = new Date().toISOString();
+
+    // Register BOTH an Evolution channel AND a connected Official Meta Cloud API channel on the commercial org
+    await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'comm_b2b_fallback_evo',
+      phone: '41911110055',
+      secret: 'whsec_fallback_evo'
+    });
+
+    // Enable Official Meta Cloud API module on the commercial org (Master action)
+    await communicationService.setOfficialModuleAccess(
+      { userId: 'master-1', organizationId: 'master', role: 'master', email: 'master@doiseme.com' },
+      b2bCommercialAdmin.organizationId,
+      { enabled: true, status: 'enabled' }
+    );
+
+    await commRepository.upsertChannel({
+      id: 'ch-meta-official-b2b',
+      organization_id: b2bCommercialAdmin.organizationId,
+      provider: 'meta_cloud',
+      display_name: 'WhatsApp Oficial Doiseme',
+      phone_e164: '+5541922223333',
+      status: 'connected',
+      external_instance_id: null,
+      meta_waba_id: wabaId,
+      meta_phone_number_id: phoneNumberId,
+      credentials_encrypted: encryptChannelSecret(
+        JSON.stringify({ accessToken: 'EAAG_test_meta_system_user_token_999999' })
+      ),
+      webhook_secret_hash: null,
+      risk_ack_accepted_at: null,
+      risk_ack_user_id: null,
+      risk_ack_version: null,
+      coexistence_eligible: false,
+      last_checked_at: nowIso,
+      last_error_code: null,
+      last_error_message: null,
+      created_at: nowIso,
+      updated_at: nowIso
+    });
+
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      preferredProvider: 'auto',
+      ownerAlertWhatsapp: '41999990000'
+    });
+
+    // 1) Public state automatically prioritizes Official Meta Cloud API over Evolution
+    let state = await masterProspectingService.getPublicState();
+    assert.equal(state.channelStatus.connected, true);
+    assert.equal(state.channelStatus.provider, 'meta_cloud');
+    assert.equal(state.channelStatus.isOfficial, true);
+    assert.equal(state.channelStatus.metaPhoneNumberId, phoneNumberId);
+    assert.equal(state.channelStatus.metaWabaId, wabaId);
+    assert.equal(state.channelStatus.metaWebhookUrl, 'https://doisemepro.vercel.app/api/comm/webhooks/meta');
+
+    await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Studio Bella Hair',
+          businessType: 'salon',
+          phone: '41987776655',
+          city: 'Curitiba'
+        }
+      ],
+      'manual'
+    );
+
+    // 2) Dispatch without metaTemplateName configured MUST block with META_TEMPLATE_REQUIRED
+    const blockedNoTpl = await masterProspectingService.dispatchNextOutreach({
+      bypassCadenceCheck: true
+    });
+    assert.equal(blockedNoTpl.dispatched, false);
+    assert.equal(blockedNoTpl.reasonCode, 'META_TEMPLATE_REQUIRED');
+
+    // 3) Mock Meta Graph API for template listing, template sending, and 24h free-text reply
+    const metaGraphCalls: Array<{ url: string; method: string; body: any }> = [];
+    setMetaCloudAdapterFetchForTests(async (input, init) => {
+      const url = String(input);
+      const method = String(init?.method || 'GET');
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      metaGraphCalls.push({ url, method, body });
+
+      if (url.includes(`/${wabaId}/message_templates`)) {
+        return makeJsonResponse({
+          data: [
+            {
+              id: 'tpl_1',
+              name: 'luna_abordagem_1',
+              status: 'APPROVED',
+              language: 'pt_BR',
+              category: 'MARKETING',
+              parameter_format: 'POSITIONAL',
+              components: [
+                {
+                  type: 'BODY',
+                  text: 'Oi, tudo bem? Aqui é a Luna, assistente do Marcus 😊 Vi o perfil de {{1}} e adorei o trabalho. Quando chamam no WhatsApp fora do horário, quem responde e agenda?'
+                }
+              ]
+            }
+          ]
+        });
+      }
+
+      if (url.includes(`/${phoneNumberId}/messages`)) {
+        return makeJsonResponse({
+          messaging_product: 'whatsapp',
+          messages: [{ id: `wamid.TEST_${metaGraphCalls.length}` }]
+        });
+      }
+
+      return makeJsonResponse({});
+    });
+
+    // 4) List approved templates from Meta WABA
+    const tplList = await masterProspectingService.listMetaTemplatesForProspecting();
+    assert.equal(tplList.ok, true);
+    assert.equal(tplList.templates.length, 1);
+    assert.equal(tplList.templates[0].name, 'luna_abordagem_1');
+    assert.equal(tplList.templates[0].bodyParameterCount, 1);
+
+    // 5) Configure approved template and dispatch 1st outreach via Meta Cloud API
+    await masterProspectingService.updateConfig({
+      metaTemplateName: 'luna_abordagem_1',
+      metaTemplateLanguage: 'pt_BR',
+      metaTemplateCategory: 'MARKETING',
+      metaTemplateBodyParams: ['{estabelecimento}'],
+      metaTemplatePreviewText: tplList.templates[0].bodyText
+    });
+
+    const dispatched = await masterProspectingService.dispatchNextOutreach({
+      bypassCadenceCheck: true
+    });
+    assert.equal(dispatched.dispatched, true);
+    assert.equal(dispatched.lead?.status, 'contacted');
+    assert.match(dispatched.lead?.firstMessageSent || '', /Studio Bella Hair/);
+
+    const templateSendCall = metaGraphCalls.find(
+      (c) => c.method === 'POST' && c.body?.type === 'template'
+    );
+    assert.ok(templateSendCall, 'Expected Meta Graph API POST /messages with type="template"');
+    assert.equal(templateSendCall!.body.template.name, 'luna_abordagem_1');
+    assert.equal(templateSendCall!.body.template.language.code, 'pt_BR');
+    assert.equal(
+      templateSendCall!.body.template.components[0].parameters[0].text,
+      'Studio Bella Hair'
+    );
+
+    // 6) Lead replies via official Meta Webhook -> Luna receives 1st template text in history & replies via Meta type="text"
+    let capturedHistory: ProspectAiTurnInput['history'] = [];
+    setMasterProspectingAiGeneratorForTests(async (input) => {
+      capturedHistory = input.history;
+      return {
+        reply: 'Imagino! Quem chama à noite e não recebe resposta costuma marcar em outro lugar. Quantas mensagens assim ficam sem resposta por semana?',
+        stage: 'qualifying',
+        decisionMakerStatus: 'decision_maker',
+        handoffToOwner: false,
+        shouldPauseAutomation: false,
+        contactRole: 'Proprietária',
+        identifiedNeed: 'Atendimento WhatsApp fora do horário',
+        summaryForOwner: 'Dona responde sozinha quando consegue.',
+        discoveredContactName: 'Renata'
+      };
+    });
+
+    const webhookPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: wabaId,
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messaging_product: 'whatsapp',
+                metadata: {
+                  display_phone_number: '5541922223333',
+                  phone_number_id: phoneNumberId
+                },
+                contacts: [
+                  {
+                    profile: { name: 'Renata' },
+                    wa_id: '5541987776655'
+                  }
+                ],
+                messages: [
+                  {
+                    from: '5541987776655',
+                    id: 'wamid.INBOUND_RENATA_1',
+                    timestamp: String(Math.floor(Date.now() / 1000)),
+                    type: 'text',
+                    text: { body: 'Eu mesma, quando consigo' }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    };
+    const rawWebhookBody = Buffer.from(JSON.stringify(webhookPayload), 'utf8');
+    const sig = `sha256=${crypto
+      .createHmac('sha256', process.env.META_APP_SECRET)
+      .update(rawWebhookBody)
+      .digest('hex')}`;
+
+    const webhookRes = await communicationService.processMetaWebhook({
+      rawBody: rawWebhookBody,
+      signatureHeader: sig,
+      payload: webhookPayload
+    });
+    assert.equal(webhookRes.accepted, true);
+    assert.equal(webhookRes.processedCount, 1);
+
+    // Luna saw the rendered 1st Meta template in her memory!
+    assert.equal(capturedHistory.length, 1);
+    assert.equal(capturedHistory[0].role, 'assistant');
+    assert.match(capturedHistory[0].text, /Studio Bella Hair/);
+
+    // Luna replied via Official Meta Cloud API free-text (inside 24h customer window)
+    const textReplyCall = metaGraphCalls.find(
+      (c) => c.method === 'POST' && c.body?.type === 'text'
+    );
+    assert.ok(textReplyCall, 'Expected Meta Graph API POST /messages with type="text"');
+    assert.match(textReplyCall!.body.text.body, /Quantas mensagens assim ficam sem resposta/);
+
+    state = await masterProspectingService.getPublicState();
+    const updatedLead = state.leads.find((l) => l.businessName === 'Studio Bella Hair')!;
+    assert.equal(updatedLead.status, 'talking');
+    assert.equal(updatedLead.discoveredContactName, 'Renata');
   });
 });
 

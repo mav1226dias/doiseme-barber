@@ -4,6 +4,14 @@ import { cloudNicheDb } from '../../../db/cloudNicheDb.js';
 import { isBackendSupabaseConfigured } from '../../../db/supabaseAdmin.js';
 import { getProviderAdapter } from '../adapters/registry.js';
 import { resolvePublicWebhookBaseUrl } from '../adapters/evolutionAdapter.js';
+import {
+  fetchMetaApprovedTemplates,
+  isValidMetaLanguageCode,
+  isValidMetaNumericId,
+  isValidMetaTemplateName,
+  resolveMetaChannelCredentials,
+  type MetaApprovedTemplateSummary
+} from '../adapters/metaCloudAdapter.js';
 import { commRepository } from '../storage/commRepository.js';
 import { commSqliteDevStore } from '../storage/commSqliteDevStore.js';
 import type { CommChannelRecord, CommContact, CommConversation, CommMessage } from '../types.js';
@@ -57,9 +65,19 @@ export type ProspectLeadStatus =
   | 'opted_out'
   | 'closed';
 
+export type ProspectingPreferredProvider = 'auto' | 'meta_cloud' | 'evolution';
+export type MetaTemplateCategory = 'UTILITY' | 'MARKETING' | 'AUTHENTICATION';
+
 export interface MasterProspectingConfig {
   enabled: boolean;
   organizationId: string;
+  preferredProvider: ProspectingPreferredProvider;
+  metaTemplateName: string;
+  metaTemplateLanguage: string;
+  metaTemplateCategory: MetaTemplateCategory;
+  metaTemplateBodyParams: string[];
+  metaTemplatePreviewText: string;
+  metaOwnerAlertTemplateName: string;
   ownerAlertWhatsapp: string;
   offerUrl: string;
   trialDays: number;
@@ -233,11 +251,11 @@ interface DailyOutreachTracker {
 const DEFAULT_FIRST_APPROACH_TEMPLATE = DEFAULT_LUNA_APPROACH_VARIATIONS[0].template;
 
 const DEFAULT_SALES_PLAYBOOK = [
-  'Você é a Luna, assistente comercial virtual da Doiseme para negócios de beleza feminina (salões de beleza, clínicas de estética, lash designers e manicures/nail designers).',
-  '1) Se não estiver falando com a(o) proprietária(o) ou responsável pela decisão, seja educada, pergunte quem cuida da agenda e ferramentas e peça encaminhamento ou melhor horário — não faça pitch para recepcionistas/funcionários sem autonomia.',
-  '2) Com o responsável, conduza venda consultiva natural (1 pergunta por vez): entenda como organiza agenda, equipe/sozinha, faltas, remarcações e retorno de clientes. Apresente apenas recursos verificados da Doiseme alinhados à dor real.',
-  '3) Planos autorizados: Agenda Individual (R$ 79,90/mês | R$ 958,80/ano · 1 profissional), Plano Pro (R$ 119,90/mês | R$ 1.438,80/ano · até 4 profissionais), Plano Completo (R$ 139,90/mês | R$ 1.678,80/ano · ilimitado + remarketing + pacotes + financeiro completo). Teste grátis de 7 dias quando aplicável.',
-  '4) Política de desconto progressivo: comece pelo preço cheio (0%). Apenas após objeção real de preço, negocie progressivamente (10%, 15%, 20% até o máximo absoluto de 30%). Sempre informe valor normal, desconto (%), valor final e periodicidade, e explique que o responsável humano formalizará o pagamento e o cadastro.'
+  'Você é a Luna, assistente virtual do Marcus (Doiseme), conversando por WhatsApp com donas de salões de beleza, clínicas de estética, lash designers, maquiadoras e manicures.',
+  '1) Regras de Ouro: mensagens curtas (máx 3 frases / ~300 caracteres), máx 1 emoji por mensagem, termine com UMA pergunta fácil de responder. Nunca fale preço antes de ela perguntar ou antes de mostrar valor.',
+  '2) Diante de objeção, siga sempre: VALIDAR ("faz sentido") -> PERGUNTAR -> REBATER por último. Nunca ataque sistema concorrente (posicione como complemento que cobre o atendimento automático no WhatsApp 24h).',
+  '3) Diferenciais e Fatos: Bot de WhatsApp 24h que agenda sozinho e pausa quando humano assume; Serviços "Sob Avaliação" (mechas/luzes/progressiva com tempo máximo reservado na agenda e valor sob consulta); comandos no WhatsApp (/agenda, /resultado, /agendar); pacotes com contagem automática; financeiro com comissões automáticas e remarketing de inativos. O Marcus cadastra serviços e equipe para a cliente começar sem trabalho.',
+  '4) Planos e Descontos: Agenda Individual (R$ 79,90/mês · 1 profissional), Plano Pro (R$ 119,90/mês · até 4 profissionais), Plano Completo (R$ 139,90/mês · ilimitado), todos com 7 dias de teste grátis. 1ª objeção de preço: mostre a conta (R$ 139,90 ≈ R$ 4,60/dia, recuperar 2 clientes paga o plano) sem dar desconto. 2ª insistência: até 10% (anual/indicação). 3ª vez: até 20%. Teto absoluto: 30% (fechamento imediato no anual via PIX). Quando aceitar testar/fechar ou pedir humano, avise o Marcus e pause.'
 ].join('\n');
 
 let leadsWriteChain: Promise<unknown> = Promise.resolve();
@@ -425,9 +443,40 @@ function normalizeConfig(raw: Partial<MasterProspectingConfig> | null): MasterPr
     variations[0]?.template ||
     DEFAULT_FIRST_APPROACH_TEMPLATE;
 
+  const preferredProvider: ProspectingPreferredProvider =
+    r.preferredProvider === 'meta_cloud' || r.preferredProvider === 'evolution'
+      ? r.preferredProvider
+      : 'auto';
+  const rawMetaTplName = String(r.metaTemplateName || '').trim().toLowerCase().slice(0, 512);
+  const rawMetaTplLang = String(r.metaTemplateLanguage || 'pt_BR').trim().slice(0, 16);
+  const metaTemplateLanguage = isValidMetaLanguageCode(rawMetaTplLang) ? rawMetaTplLang : 'pt_BR';
+  const rawMetaCategory = String(r.metaTemplateCategory || 'MARKETING').trim().toUpperCase();
+  const metaTemplateCategory: MetaTemplateCategory =
+    rawMetaCategory === 'UTILITY' || rawMetaCategory === 'AUTHENTICATION'
+      ? rawMetaCategory
+      : 'MARKETING';
+  const metaTemplateBodyParams = Array.isArray(r.metaTemplateBodyParams)
+    ? r.metaTemplateBodyParams
+        .map((item) => String(item ?? '').trim().slice(0, 200))
+        .filter((item) => item.length > 0)
+        .slice(0, 20)
+    : [];
+  const metaTemplatePreviewText = String(r.metaTemplatePreviewText || '').trim().slice(0, 1600);
+  const metaOwnerAlertTemplateName = String(r.metaOwnerAlertTemplateName || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, 512);
+
   return {
     enabled: Boolean(r.enabled),
     organizationId: String(r.organizationId || '').trim().slice(0, 80),
+    preferredProvider,
+    metaTemplateName: rawMetaTplName,
+    metaTemplateLanguage,
+    metaTemplateCategory,
+    metaTemplateBodyParams,
+    metaTemplatePreviewText,
+    metaOwnerAlertTemplateName,
     ownerAlertWhatsapp: normalizeBrE164(r.ownerAlertWhatsapp),
     offerUrl: String(r.offerUrl || '').trim().slice(0, 300) || getDefaultOfferUrl(),
     trialDays: clampInt(r.trialDays, 1, 60, 7),
@@ -551,18 +600,139 @@ function formatBrPhoneDisplay(e164: string): string {
   return digits;
 }
 
-async function resolveActiveEvolutionChannel(
-  organizationId: string
+function isMetaChannelReady(channel: CommChannelRecord): boolean {
+  return (
+    channel.provider === 'meta_cloud' &&
+    channel.status === 'connected' &&
+    isValidMetaNumericId(channel.meta_phone_number_id) &&
+    resolveMetaChannelCredentials(channel).ok
+  );
+}
+
+function isEvolutionChannelReady(channel: CommChannelRecord): boolean {
+  return (
+    channel.provider === 'evolution' &&
+    channel.status === 'connected' &&
+    Boolean(channel.risk_ack_accepted_at)
+  );
+}
+
+function pickProspectingChannelFromList(
+  channels: CommChannelRecord[],
+  preferredProvider: ProspectingPreferredProvider
+): CommChannelRecord | null {
+  const readyMeta = channels.find(isMetaChannelReady) || null;
+  const connectedMeta =
+    channels.find((c) => c.provider === 'meta_cloud' && c.status === 'connected') || null;
+  const anyMeta = channels.find((c) => c.provider === 'meta_cloud') || null;
+
+  const readyEvo = channels.find(isEvolutionChannelReady) || null;
+  const connectedEvo =
+    channels.find((c) => c.provider === 'evolution' && c.status === 'connected') || null;
+  const anyEvo = channels.find((c) => c.provider === 'evolution') || null;
+
+  if (preferredProvider === 'meta_cloud') {
+    return readyMeta || connectedMeta || anyMeta;
+  }
+  if (preferredProvider === 'evolution') {
+    return readyEvo || connectedEvo || anyEvo;
+  }
+  return readyMeta || readyEvo || connectedMeta || connectedEvo || anyMeta || anyEvo;
+}
+
+async function resolveActiveProspectingChannel(
+  organizationId: string,
+  preferredProvider: ProspectingPreferredProvider
 ): Promise<CommChannelRecord | null> {
   if (!organizationId) return null;
   const channels = await commRepository.listChannels(organizationId);
-  return (
-    channels.find(
-      (c) => c.provider === 'evolution' && c.status === 'connected' && Boolean(c.risk_ack_accepted_at)
-    ) ||
-    channels.find((c) => c.provider === 'evolution' && c.status === 'connected') ||
-    null
-  );
+  return pickProspectingChannelFromList(channels, preferredProvider);
+}
+
+function sanitizeMetaTemplateParamValue(val: string): string {
+  return String(val || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/ {5,}/g, '    ')
+    .trim()
+    .slice(0, 1024);
+}
+
+function renderMetaParamForLead(rawParam: string, lead: MasterProspectingLead): string {
+  const businessLabel = String(lead.businessName || '').trim() || 'seu espaço';
+  const cityLabel = String(lead.city || '').trim() || 'sua região';
+  const neighborhoodLabel = String(lead.neighborhood || '').trim() || cityLabel;
+  const nicheLabel = BEAUTY_BUSINESS_LABELS[lead.businessType] || 'espaço de beleza';
+
+  const replaced = String(rawParam || '')
+    .replace(/\{estabelecimento\}/gi, businessLabel)
+    .replace(/\{barbearia\}/gi, businessLabel)
+    .replace(/\{negocio\}/gi, businessLabel)
+    .replace(/\{cidade\}/gi, cityLabel)
+    .replace(/\{bairro\}/gi, neighborhoodLabel)
+    .replace(/\{nicho\}/gi, nicheLabel);
+
+  return sanitizeMetaTemplateParamValue(replaced) || businessLabel;
+}
+
+function buildMetaTemplateComponents(renderedParams: string[]): unknown[] | undefined {
+  if (!renderedParams || renderedParams.length === 0) return undefined;
+  const allNamed = renderedParams.every((item) => /^[a-z][a-z0-9_]*=.+/.test(item));
+  if (allNamed) {
+    return [
+      {
+        type: 'body',
+        parameters: renderedParams.map((item) => {
+          const eqIdx = item.indexOf('=');
+          return {
+            type: 'text',
+            parameter_name: item.slice(0, eqIdx).trim(),
+            text: sanitizeMetaTemplateParamValue(item.slice(eqIdx + 1)) || 'seu espaço'
+          };
+        })
+      }
+    ];
+  }
+  return [
+    {
+      type: 'body',
+      parameters: renderedParams.map((text) => ({
+        type: 'text',
+        text: sanitizeMetaTemplateParamValue(text) || 'seu espaço'
+      }))
+    }
+  ];
+}
+
+function renderMetaPreviewBody(
+  cfg: MasterProspectingConfig,
+  lead: MasterProspectingLead,
+  renderedParams: string[]
+): string {
+  const rawPreview = String(cfg.metaTemplatePreviewText || '').trim();
+  if (!rawPreview) {
+    const cleanParams = renderedParams.map((p) => {
+      const eqIdx = p.indexOf('=');
+      return /^[a-z][a-z0-9_]*=.+/.test(p) ? p.slice(eqIdx + 1).trim() : p;
+    });
+    return `[Template Oficial Meta: ${cfg.metaTemplateName}]${
+      cleanParams.length > 0 ? ` — ${cleanParams.join(' · ')}` : ''
+    }`;
+  }
+
+  let text = rawPreview;
+  renderedParams.forEach((rawVal, idx) => {
+    const isNamed = /^[a-z][a-z0-9_]*=.+/.test(rawVal);
+    if (isNamed) {
+      const eqIdx = rawVal.indexOf('=');
+      const paramName = rawVal.slice(0, eqIdx).trim();
+      const paramValue = rawVal.slice(eqIdx + 1).trim();
+      text = text.replace(new RegExp(`\\{\\{\\s*${paramName}\\s*\\}\\}`, 'gi'), paramValue);
+      text = text.replace(new RegExp(`\\{\\{\\s*${idx + 1}\\s*\\}\\}`, 'g'), paramValue);
+    } else {
+      text = text.replace(new RegExp(`\\{\\{\\s*${idx + 1}\\s*\\}\\}`, 'g'), rawVal);
+    }
+  });
+  return renderApproachMessageForLead(text, lead);
 }
 
 async function readLeadsUnsafe(): Promise<MasterProspectingLead[]> {
@@ -772,7 +942,32 @@ async function sendOwnerHotLeadAlert(params: {
       body: alertBody,
       idempotencyKey: `b2b:alert:${params.lead.id}:${nowMs()}`
     });
-    return { sent: Boolean(res.ok), error: res.ok ? undefined : res.userMessage, alertBody };
+    if (res.ok) {
+      return { sent: true, alertBody };
+    }
+    // On Official Meta Cloud API, if the owner hasn't messaged the bot in the last 24h,
+    // optionally fall back to an approved alert template so Marcus still gets notified.
+    if (
+      params.channel.provider === 'meta_cloud' &&
+      res.code === 'META_OUTSIDE_24H_WINDOW' &&
+      params.config.metaOwnerAlertTemplateName &&
+      isValidMetaTemplateName(params.config.metaOwnerAlertTemplateName) &&
+      adapter.sendTemplate
+    ) {
+      const tplRes = await adapter.sendTemplate({
+        channel: params.channel,
+        toPhoneE164: ownerPhone,
+        templateName: params.config.metaOwnerAlertTemplateName,
+        languageCode: params.config.metaTemplateLanguage || 'pt_BR',
+        idempotencyKey: `b2b:alert:tpl:${params.lead.id}:${nowMs()}`
+      });
+      return {
+        sent: Boolean(tplRes.ok),
+        error: tplRes.ok ? undefined : tplRes.userMessage,
+        alertBody
+      };
+    }
+    return { sent: false, error: res.userMessage, alertBody };
   } catch (err: any) {
     return {
       sent: false,
@@ -1017,11 +1212,18 @@ export const masterProspectingService = {
     channelStatus: {
       configuredOrg: boolean;
       connected: boolean;
+      provider: 'meta_cloud' | 'evolution' | null;
+      isOfficial: boolean;
       channelId: string | null;
       channelName: string | null;
       phoneE164: string | null;
       riskAccepted: boolean;
+      metaPhoneNumberId: string | null;
+      metaWabaId: string | null;
+      hasMetaChannel: boolean;
+      hasEvolutionChannel: boolean;
       webhookBaseUrl: string | null;
+      metaWebhookUrl: string | null;
     };
     daily: DailyOutreachTracker;
     scheduler: {
@@ -1061,10 +1263,26 @@ export const masterProspectingService = {
       cfg.organizationId ? commRepository.listConversations(cfg.organizationId, 500) : Promise.resolve([])
     ]);
 
+    const metaChannel =
+      channels.find(isMetaChannelReady) ||
+      channels.find((c) => c.provider === 'meta_cloud' && c.status === 'connected') ||
+      channels.find((c) => c.provider === 'meta_cloud') ||
+      null;
+
     const evoChannel =
+      channels.find(isEvolutionChannelReady) ||
       channels.find((c) => c.provider === 'evolution' && c.status === 'connected') ||
       channels.find((c) => c.provider === 'evolution') ||
       null;
+
+    const activeChannel = pickProspectingChannelFromList(channels, cfg.preferredProvider);
+    const activeConnected = Boolean(
+      activeChannel &&
+        (activeChannel.provider === 'meta_cloud'
+          ? isMetaChannelReady(activeChannel)
+          : isEvolutionChannelReady(activeChannel))
+    );
+    const webhookBaseUrl = resolvePublicWebhookBaseUrl() || null;
 
     const convById = new Map(conversations.map((c) => [c.id, c]));
     const enrichedLeads: MasterProspectingLead[] = leads.map((lead) => {
@@ -1125,14 +1343,24 @@ export const masterProspectingService = {
       config: toPublicConfig(cfg),
       channelStatus: {
         configuredOrg: Boolean(cfg.organizationId),
-        connected: Boolean(
-          evoChannel && evoChannel.status === 'connected' && evoChannel.risk_ack_accepted_at
-        ),
-        channelId: evoChannel?.id || null,
-        channelName: evoChannel?.display_name || null,
-        phoneE164: evoChannel?.phone_e164 || null,
-        riskAccepted: Boolean(evoChannel?.risk_ack_accepted_at),
-        webhookBaseUrl: resolvePublicWebhookBaseUrl() || null
+        connected: activeConnected,
+        provider: activeChannel?.provider || null,
+        isOfficial: activeChannel?.provider === 'meta_cloud',
+        channelId: activeChannel?.id || null,
+        channelName: activeChannel?.display_name || null,
+        phoneE164: activeChannel?.phone_e164 || null,
+        riskAccepted:
+          activeChannel?.provider === 'meta_cloud'
+            ? true
+            : Boolean(activeChannel?.risk_ack_accepted_at),
+        metaPhoneNumberId: metaChannel?.meta_phone_number_id || null,
+        metaWabaId: metaChannel?.meta_waba_id || null,
+        hasMetaChannel: Boolean(metaChannel),
+        hasEvolutionChannel: Boolean(evoChannel),
+        webhookBaseUrl,
+        metaWebhookUrl: webhookBaseUrl
+          ? `${webhookBaseUrl.replace(/\/+$/, '')}/api/comm/webhooks/meta`
+          : null
       },
       daily,
       scheduler: {
@@ -1220,6 +1448,48 @@ export const masterProspectingService = {
     }
     await writePlatformJson(CONFIG_KEY, next);
     return toPublicConfig(next);
+  },
+
+  async listMetaTemplatesForProspecting(): Promise<{
+    ok: boolean;
+    code: string;
+    userMessage: string;
+    channelId: string;
+    channelName: string;
+    wabaId: string | null;
+    templates: MetaApprovedTemplateSummary[];
+  }> {
+    const cfg = await this.getConfig();
+    if (!cfg.organizationId) {
+      throw new CommDomainError(
+        400,
+        'PROSPECTING_ORG_REQUIRED',
+        'Selecione e salve o estabelecimento comercial antes de consultar templates aprovados da Meta.'
+      );
+    }
+
+    const channels = await commRepository.listChannels(cfg.organizationId);
+    const metaChannel =
+      channels.find(isMetaChannelReady) ||
+      channels.find((c) => c.provider === 'meta_cloud' && c.status === 'connected') ||
+      channels.find((c) => c.provider === 'meta_cloud') ||
+      null;
+
+    if (!metaChannel) {
+      throw new CommDomainError(
+        404,
+        'META_CHANNEL_NOT_FOUND',
+        'Nenhum canal WhatsApp Oficial (API Oficial da Meta) está cadastrado no perfil selecionado. Abra a Central de Comunicação desse perfil na aba API Oficial da Meta e conecte seu número primeiro.'
+      );
+    }
+
+    const result = await fetchMetaApprovedTemplates(metaChannel);
+    return {
+      ...result,
+      channelId: metaChannel.id,
+      channelName: metaChannel.display_name,
+      wabaId: metaChannel.meta_waba_id
+    };
   },
 
   async rotateIngestToken(): Promise<{ token: string; config: MasterProspectingPublicConfig }> {
@@ -1580,14 +1850,57 @@ export const masterProspectingService = {
       };
     }
 
-    const channel = await resolveActiveEvolutionChannel(cfg.organizationId);
-    if (!channel || !channel.risk_ack_accepted_at) {
+    const channel = await resolveActiveProspectingChannel(
+      cfg.organizationId,
+      cfg.preferredProvider
+    );
+    if (!channel) {
+      return {
+        dispatched: false,
+        reasonCode:
+          cfg.preferredProvider === 'meta_cloud'
+            ? 'META_CHANNEL_NOT_READY'
+            : 'EVOLUTION_CHANNEL_NOT_READY',
+        message:
+          cfg.preferredProvider === 'meta_cloud'
+            ? 'Conecte o canal WhatsApp Oficial (API Oficial da Meta) na Central de Comunicação do estabelecimento comercial selecionado.'
+            : 'Conecte o WhatsApp Oficial (Meta Cloud API) ou o canal Evolution API (com termo aceito) na Central de Comunicação do estabelecimento selecionado.'
+      };
+    }
+
+    if (channel.provider === 'evolution' && !isEvolutionChannelReady(channel)) {
       return {
         dispatched: false,
         reasonCode: 'EVOLUTION_CHANNEL_NOT_READY',
         message:
           'Conecte o canal Evolution API e aceite o termo de uso na Central de Comunicação do estabelecimento comercial selecionado.'
       };
+    }
+
+    if (channel.provider === 'meta_cloud') {
+      if (!isMetaChannelReady(channel)) {
+        return {
+          dispatched: false,
+          reasonCode: 'META_CHANNEL_NOT_READY',
+          message:
+            'Valide a conexão do canal WhatsApp Oficial (Phone Number ID + Token da Meta) na Central de Comunicação antes de disparar.'
+        };
+      }
+      if (!cfg.metaTemplateName || !isValidMetaTemplateName(cfg.metaTemplateName)) {
+        return {
+          dispatched: false,
+          reasonCode: 'META_TEMPLATE_REQUIRED',
+          message:
+            'Para iniciar 1ª abordagem pela API Oficial da Meta, informe ou selecione um Template Aprovado na configuração da Luna e salve.'
+        };
+      }
+      if (!isValidMetaLanguageCode(cfg.metaTemplateLanguage)) {
+        return {
+          dispatched: false,
+          reasonCode: 'META_INVALID_LANGUAGE_CODE',
+          message: 'Código de idioma do template da Meta inválido (use ex.: pt_BR).'
+        };
+      }
     }
 
     const lockId = crypto.randomUUID();
@@ -1604,6 +1917,8 @@ export const masterProspectingService = {
       contact?: CommContact;
       conversation?: CommConversation;
       body?: string;
+      metaTemplateComponents?: unknown[];
+      metaRenderedParams?: string[];
       plannedAt?: string;
       approachIndex?: number | null;
       approachKey?: string | null;
@@ -1726,8 +2041,28 @@ export const masterProspectingService = {
         };
       }
 
-      const picked = pickApproachForLead(cfg, scheduler);
-      const body = renderApproachMessageForLead(picked.template, lead);
+      let body: string;
+      let approachIndex: number | null = null;
+      let approachKey: string | null = null;
+      let nextRotationCursor = scheduler.rotationCursor;
+      let metaTemplateComponents: unknown[] | undefined;
+      let metaRenderedParams: string[] = [];
+
+      if (channel.provider === 'meta_cloud') {
+        metaRenderedParams = cfg.metaTemplateBodyParams.map((rawParam) =>
+          renderMetaParamForLead(rawParam, lead)
+        );
+        metaTemplateComponents = buildMetaTemplateComponents(metaRenderedParams);
+        body = renderMetaPreviewBody(cfg, lead, metaRenderedParams);
+        approachIndex = null;
+        approachKey = `meta:${cfg.metaTemplateName}`;
+      } else {
+        const picked = pickApproachForLead(cfg, scheduler);
+        body = renderApproachMessageForLead(picked.template, lead);
+        approachIndex = picked.variation ? picked.variation.index : null;
+        approachKey = picked.variation ? picked.variation.key : null;
+        nextRotationCursor = picked.nextRotationCursor;
+      }
 
       const existingContact = await commRepository.getContactByPhone(
         cfg.organizationId,
@@ -1806,10 +2141,12 @@ export const masterProspectingService = {
         contact,
         conversation,
         body,
+        metaTemplateComponents,
+        metaRenderedParams,
         plannedAt,
-        approachIndex: picked.variation ? picked.variation.index : null,
-        approachKey: picked.variation ? picked.variation.key : null,
-        nextRotationCursor: picked.nextRotationCursor
+        approachIndex,
+        approachKey,
+        nextRotationCursor
       };
     });
 
@@ -1817,8 +2154,30 @@ export const masterProspectingService = {
       return prepared.blocked;
     }
 
-    const { lead, contact, conversation, body, plannedAt, approachIndex, approachKey, nextRotationCursor } =
-      prepared as Required<Omit<PreparedDispatch, 'blocked'>>;
+    const {
+      lead,
+      contact,
+      conversation,
+      body,
+      metaTemplateComponents,
+      metaRenderedParams,
+      plannedAt,
+      approachIndex,
+      approachKey,
+      nextRotationCursor
+    } = prepared as {
+      lead: MasterProspectingLead;
+      leadIdx: number;
+      contact: CommContact;
+      conversation: CommConversation;
+      body: string;
+      metaTemplateComponents?: unknown[];
+      metaRenderedParams?: string[];
+      plannedAt: string;
+      approachIndex: number | null;
+      approachKey: string | null;
+      nextRotationCursor: number;
+    };
 
     // Phase B: Send 1st approach message outside mutation lock while inFlight=true prevents concurrency
     const idempotencyKey = `b2b:first:${lead.id}`;
@@ -1826,12 +2185,23 @@ export const masterProspectingService = {
     let sendRes: Awaited<ReturnType<typeof adapter.sendText>>;
     try {
       markBotOutboundSent(channel.id, body);
-      sendRes = await adapter.sendText({
-        channel,
-        toPhoneE164: lead.phoneE164,
-        body,
-        idempotencyKey
-      });
+      if (channel.provider === 'meta_cloud' && adapter.sendTemplate) {
+        sendRes = await adapter.sendTemplate({
+          channel,
+          toPhoneE164: lead.phoneE164,
+          templateName: cfg.metaTemplateName,
+          languageCode: cfg.metaTemplateLanguage,
+          components: metaTemplateComponents,
+          idempotencyKey
+        });
+      } else {
+        sendRes = await adapter.sendText({
+          channel,
+          toPhoneE164: lead.phoneE164,
+          body,
+          idempotencyKey
+        });
+      }
     } catch (err: any) {
       sendRes = {
         ok: false,
@@ -1840,7 +2210,7 @@ export const masterProspectingService = {
       };
     }
 
-    // Phase C: Persist execution log, 1-5 min random interval schedule, and release lock
+    // Phase C: Persist execution log, random interval schedule, and release lock
     return enqueueLeadsMutation(async () => {
       const sentAt = nowDate().toISOString();
       const scheduler = await readSchedulerUnsafe();
@@ -1850,6 +2220,7 @@ export const masterProspectingService = {
         scheduler.inFlightStartedAt = null;
       }
 
+      const isMetaTemplate = channel.provider === 'meta_cloud';
       await commRepository.insertMessageIdempotent({
         id: crypto.randomUUID(),
         organization_id: cfg.organizationId,
@@ -1862,10 +2233,10 @@ export const masterProspectingService = {
             ? sendRes.details.externalMessageId
             : null,
         direction: 'outbound',
-        message_type: 'text',
+        message_type: isMetaTemplate ? 'template' : 'text',
         body,
-        template_name: null,
-        template_category: null,
+        template_name: isMetaTemplate ? cfg.metaTemplateName : null,
+        template_category: isMetaTemplate ? cfg.metaTemplateCategory : null,
         status: sendRes.ok ? 'sent' : 'failed',
         error_code: sendRes.ok ? null : sendRes.code,
         error_message: sendRes.ok ? null : sendRes.userMessage,
@@ -1875,9 +2246,17 @@ export const masterProspectingService = {
         metadata_json: {
           b2b_prospecting: true,
           b2b_stage: 'first_approach',
+          provider: channel.provider,
           approach_index: approachIndex,
           approach_key: approachKey,
-          lead_id: lead.id
+          lead_id: lead.id,
+          ...(isMetaTemplate
+            ? {
+                meta_template_name: cfg.metaTemplateName,
+                meta_template_language: cfg.metaTemplateLanguage,
+                meta_template_params: metaRenderedParams || []
+              }
+            : {})
         },
         created_at: sentAt,
         updated_at: sentAt
@@ -1901,7 +2280,11 @@ export const masterProspectingService = {
         return {
           dispatched: false,
           reasonCode: sendRes.code,
-          message: sendRes.userMessage || 'Falha ao enviar abordagem pela Evolution API.',
+          message:
+            sendRes.userMessage ||
+            (isMetaTemplate
+              ? 'Falha ao enviar template pela API Oficial da Meta.'
+              : 'Falha ao enviar abordagem pela Evolution API.'),
           plannedAt
         };
       }
@@ -1929,9 +2312,11 @@ export const masterProspectingService = {
         nextAllowedAt,
         result: 'sent',
         reasonCode: 'DISPATCHED',
-        detail: approachIndex
-          ? `Abordagem ${approachIndex} enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
-          : `1ª abordagem enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
+        detail: isMetaTemplate
+          ? `Template oficial "${cfg.metaTemplateName}" enviado via Meta API · próximo em ${Math.round(intervalMs / 1000)}s.`
+          : approachIndex
+            ? `Abordagem ${approachIndex} enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
+            : `1ª abordagem enviada · próximo em ${Math.round(intervalMs / 1000)}s.`
       });
       await writeSchedulerUnsafe(scheduler);
 

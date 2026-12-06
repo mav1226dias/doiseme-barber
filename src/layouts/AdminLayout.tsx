@@ -26,19 +26,23 @@ import {
   Package,
   UtensilsCrossed,
   SlidersHorizontal,
-  MessageSquare
+  MessageSquare,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { toast } from 'sonner';
 import { useTheme } from '../context/ThemeContext';
 import RealTimeNotifications from '../components/RealTimeNotifications';
-import { getSegment, isDeliverySegment } from '../lib/segments';
+import { SEGMENTS, getSegment, isDeliverySegment } from '../lib/segments';
 import { SegmentIcon } from '../components/SegmentIcon';
 import {
   clearSessionStorage,
   getSessionAuth,
   getHomePathForRole,
   getLoginPathForSegment,
-  readStoredUserSegment
+  readStoredUserSegment,
+  readStoredUserShowcaseMode
 } from '../lib/auth';
 import { shouldShowTrialModal } from '../lib/onboarding';
 import { useBusinessConfig } from '../hooks/useBusinessConfig';
@@ -65,6 +69,8 @@ export default function AdminLayout() {
   const [canAccessVirtualStore, setCanAccessVirtualStore] = useState(initialSession.role === 'master');
   const [digitalMenuEnabledForAll, setDigitalMenuEnabledForAll] = useState(false);
   const [canAccessDigitalMenu, setCanAccessDigitalMenu] = useState(initialSession.role === 'master');
+  const [isShowcaseMode, setIsShowcaseMode] = useState<boolean>(readStoredUserShowcaseMode());
+  const [switchingShowcaseNiche, setSwitchingShowcaseNiche] = useState(false);
   const [shopInfoLoaded, setShopInfoLoaded] = useState(false);
 
   useEffect(() => {
@@ -89,6 +95,7 @@ export default function AdminLayout() {
     const barberAllowedPaths = ['/admin/agenda', '/admin/clients', '/admin/comissoes'];
     const deliveryDisallowedPaths = ['/admin', '/admin/', '/admin/agenda', '/admin/barbers', '/admin/services'];
     const storedSegment = readStoredUserSegment();
+    const storedShowcase = readStoredUserShowcaseMode();
     if (resolvedRole === 'barber' && !barberAllowedPaths.includes(window.location.pathname)) {
       navigate('/admin/agenda', { replace: true });
     } else if (
@@ -99,6 +106,7 @@ export default function AdminLayout() {
     } else if (
       resolvedRole === 'admin' &&
       isDeliverySegment(storedSegment) &&
+      !storedShowcase &&
       deliveryDisallowedPaths.includes(window.location.pathname)
     ) {
       navigate('/admin/cardapio/dashboard', { replace: true });
@@ -126,30 +134,39 @@ export default function AdminLayout() {
       })
       .then((data) => {
         if (!data) return;
+        const showcaseFlag = Boolean(data?.showcase_mode);
+        setIsShowcaseMode(showcaseFlag);
         if (data?.segment) {
           setShopSegment(data.segment);
-          try {
-            const rawUser = localStorage.getItem('user');
-            if (rawUser) {
-              const parsedUser = JSON.parse(rawUser);
-              if (parsedUser && parsedUser.segment !== data.segment) {
-                localStorage.setItem('user', JSON.stringify({ ...parsedUser, segment: data.segment }));
-              }
+        }
+        try {
+          const rawUser = localStorage.getItem('user');
+          if (rawUser) {
+            const parsedUser = JSON.parse(rawUser);
+            const nextSegment = data?.segment || parsedUser?.segment;
+            if (parsedUser && (parsedUser.segment !== nextSegment || Boolean(parsedUser.showcase_mode) !== showcaseFlag)) {
+              localStorage.setItem('user', JSON.stringify({
+                ...parsedUser,
+                ...(nextSegment ? { segment: nextSegment } : {}),
+                showcase_mode: showcaseFlag
+              }));
             }
-          } catch {
-            // ignore storage errors
           }
+        } catch {
+          // ignore storage errors
         }
         if (data?.name) setShopName(data.name);
         if (data?.plan_id) setShopPlanId(String(data.plan_id));
         const enabledForAll = Boolean(data?.virtual_store_enabled_for_all);
         const canAccessStore =
           resolvedRole === 'master' ||
+          showcaseFlag ||
           Boolean(data?.can_access_virtual_store);
         const menuEnabledForAll = Boolean(data?.digital_menu_enabled_for_all);
         const isDeliveryShop = isDeliverySegment(data?.segment);
         const canAccessMenu =
           resolvedRole === 'master' ||
+          showcaseFlag ||
           isDeliveryShop ||
           Boolean(data?.can_access_digital_menu);
         setVirtualStoreEnabledForAll(enabledForAll);
@@ -160,6 +177,7 @@ export default function AdminLayout() {
         if (
           resolvedRole === 'admin' &&
           isDeliveryShop &&
+          !showcaseFlag &&
           deliveryDisallowedPaths.includes(window.location.pathname)
         ) {
           navigate('/admin/cardapio/dashboard', { replace: true });
@@ -228,15 +246,16 @@ export default function AdminLayout() {
         digitalMenuEnabledForAll?: boolean;
       }>;
       const session = getSessionAuth();
+      const showcaseActive = readStoredUserShowcaseMode();
       if (typeof customEvt.detail?.virtualStoreEnabledForAll === 'boolean') {
         const nextFlag = customEvt.detail.virtualStoreEnabledForAll;
         setVirtualStoreEnabledForAll(nextFlag);
-        setCanAccessVirtualStore(session.role === 'master' || (session.role === 'admin' && nextFlag));
+        setCanAccessVirtualStore(session.role === 'master' || showcaseActive || (session.role === 'admin' && nextFlag));
       }
       if (typeof customEvt.detail?.digitalMenuEnabledForAll === 'boolean') {
         const nextMenuFlag = customEvt.detail.digitalMenuEnabledForAll;
         setDigitalMenuEnabledForAll(nextMenuFlag);
-        setCanAccessDigitalMenu(session.role === 'master' || (session.role === 'admin' && nextMenuFlag));
+        setCanAccessDigitalMenu(session.role === 'master' || showcaseActive || (session.role === 'admin' && nextMenuFlag));
       }
     };
     window.addEventListener('doiseme:feature-flags-updated', onFlagsUpdated);
@@ -260,6 +279,7 @@ export default function AdminLayout() {
     if (
       currentRole !== 'barber' &&
       isDeliverySegment(shopSegment) &&
+      !isShowcaseMode &&
       ['/admin', '/admin/', '/admin/agenda', '/admin/barbers', '/admin/services'].includes(location.pathname)
     ) {
       navigate('/admin/cardapio/dashboard', { replace: true });
@@ -299,7 +319,61 @@ export default function AdminLayout() {
     ) {
       navigate('/admin/assinatura', { replace: true });
     }
-  }, [location.pathname, isMaster, userRole, shopSegment, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, canAccessDigitalMenu, navigate]);
+  }, [location.pathname, isMaster, userRole, shopSegment, isShowcaseMode, shopExpiresAt, shopInfoLoaded, canAccessVirtualStore, canAccessDigitalMenu, navigate]);
+
+  const handleSwitchShowcaseNiche = async (nextSegment: string) => {
+    if (!nextSegment || nextSegment === shopSegment || switchingShowcaseNiche) return;
+    const session = getSessionAuth();
+    if (!session.token) return;
+
+    setSwitchingShowcaseNiche(true);
+    const toastId = toast.loading(`Carregando nicho ${getSegment(nextSegment).name}...`);
+    try {
+      const res = await fetch('/api/admin/showcase/switch-niche', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${session.token}`,
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({ segment: nextSegment })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(data?.error || 'Não foi possível trocar o nicho da demonstração.', { id: toastId });
+        return;
+      }
+
+      setShopSegment(nextSegment);
+      if (data?.brandName) setShopName(String(data.brandName));
+      try {
+        const rawUser = localStorage.getItem('user');
+        if (rawUser) {
+          const parsed = JSON.parse(rawUser);
+          localStorage.setItem('user', JSON.stringify({
+            ...parsed,
+            segment: nextSegment,
+            showcase_mode: true
+          }));
+        }
+      } catch {
+        // ignore storage errors
+      }
+      await refreshBusinessConfig();
+      toast.success(`Nicho alterado para ${getSegment(nextSegment).name}! Dados fictícios atualizados.`, { id: toastId });
+
+      const targetPath = nextSegment === 'delivery'
+        ? '/admin/cardapio/dashboard'
+        : (location.pathname.startsWith('/admin/cardapio') || location.pathname.startsWith('/admin/loja')
+            ? '/admin'
+            : location.pathname);
+      window.location.href = targetPath;
+    } catch {
+      toast.error('Erro de conexão ao trocar de nicho.', { id: toastId });
+    } finally {
+      setSwitchingShowcaseNiche(false);
+    }
+  };
 
   const handleLogout = async () => {
     const loginTarget = isDeliverySegment(shopSegment) ? '/delivery/login' : '/admin/login';
@@ -353,7 +427,7 @@ export default function AdminLayout() {
   };
 
   const currentPreset = getSegment(shopSegment);
-  const isDeliveryNiche = isDeliverySegment(shopSegment) && userRole !== 'barber';
+  const isDeliveryNiche = isDeliverySegment(shopSegment) && userRole !== 'barber' && !isShowcaseMode;
 
   const navSections = userRole === 'barber'
     ? [
@@ -452,7 +526,8 @@ export default function AdminLayout() {
     navSections.push({
       title: 'Administração',
       items: [
-        { path: '/admin/master', icon: Shield, label: 'Painel Master' }
+        { path: '/admin/master', icon: Shield, label: 'Painel Master' },
+        { path: '/media-kit', icon: Palette, label: 'Telas Reais (Media Kit)' }
       ]
     });
   }
@@ -587,6 +662,36 @@ export default function AdminLayout() {
           )}
         </div>
         
+        {isShowcaseMode && userRole !== 'barber' && (
+          <div className="px-3 pt-3 pb-2 border-b border-gray-200 dark:border-zinc-800 bg-amber-50/70 dark:bg-amber-950/20">
+            <div className="flex items-center justify-between gap-1.5 mb-1.5">
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-[#D4AF37]">
+                <Sparkles className="w-3 h-3" />
+                Demo · 17 Nichos
+              </span>
+              {switchingShowcaseNiche && (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700 dark:text-[#D4AF37]" />
+              )}
+            </div>
+            <select
+              aria-label="Alternar nicho do perfil demonstração"
+              value={shopSegment}
+              disabled={switchingShowcaseNiche}
+              onChange={(e) => handleSwitchShowcaseNiche(e.target.value)}
+              className="w-full rounded-lg border border-amber-300/80 dark:border-[#D4AF37]/35 bg-white dark:bg-zinc-900 px-2.5 py-2 text-xs font-semibold text-gray-900 dark:text-zinc-100 outline-none focus:border-[#D4AF37] disabled:opacity-60 cursor-pointer"
+            >
+              {Object.values(SEGMENTS).map((seg) => (
+                <option key={seg.id} value={seg.id}>
+                  {seg.name}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-[10px] leading-tight text-amber-900/75 dark:text-zinc-400">
+              Troca equipe, serviços, agenda e financeiro em 1 clique.
+            </p>
+          </div>
+        )}
+
         <nav className="flex-1 py-4 px-3 space-y-5 overflow-y-auto">
           {navSections.map((section, idx) => (
             <div key={idx} className="space-y-1">
