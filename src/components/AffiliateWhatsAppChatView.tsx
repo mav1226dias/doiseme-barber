@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   Bot,
+  CheckCircle2,
+  FileBarChart2,
   Loader2,
   MessageCircle,
   PauseCircle,
@@ -11,9 +13,23 @@ import {
   Search,
   Send,
   Sparkles,
-  User
+  User,
+  UserPlus,
+  X
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+export type AffiliateWhatsAppSlot = 'prospecting' | 'coaching';
+
+export interface ProposedAffiliateInsight {
+  readyToCreate: boolean;
+  name: string;
+  email: string;
+  phoneWhatsapp?: string;
+  commissionPercent?: number;
+  code?: string;
+  niche?: string;
+}
 
 export interface AffiliateChatSummary {
   remoteJid: string;
@@ -29,6 +45,8 @@ export interface AffiliateChatSummary {
     stage: string;
     summaryForOwner: string;
     handoffToOwner: boolean;
+    proposedAffiliate?: ProposedAffiliateInsight | null;
+    createdAffiliateCode?: string | null;
     updatedAt: string;
   } | null;
 }
@@ -45,6 +63,7 @@ export interface AffiliateChatMessage {
 export interface AffiliateLunaConfig {
   enabled: boolean;
   autoReplyIncoming: boolean;
+  prospectingMode?: 'micro_influencers_beauty' | 'lash_clients';
   offerUrl: string;
   businessType: string;
   customInstructions: string;
@@ -55,6 +74,8 @@ export interface AffiliateLunaConfig {
       stage: string;
       summaryForOwner: string;
       handoffToOwner: boolean;
+      proposedAffiliate?: ProposedAffiliateInsight | null;
+      createdAffiliateCode?: string | null;
       updatedAt: string;
     }
   >;
@@ -63,9 +84,14 @@ export interface AffiliateLunaConfig {
 
 interface AffiliateWhatsAppChatViewProps {
   token: string;
+  slot?: AffiliateWhatsAppSlot;
   isConnected: boolean;
   luna: AffiliateLunaConfig | null;
+  canManageSubAffiliates?: boolean;
+  defaultSubAffiliateCommission?: number;
   onLunaUpdated: (next: AffiliateLunaConfig) => void;
+  onCoachingUpdated?: (coaching: any) => void;
+  onSubAffiliateCreated?: () => void;
   initialPhoneToOpen?: { phone: string; name: string } | null;
   onClearInitialPhone?: () => void;
   onGoToConnection: () => void;
@@ -91,13 +117,13 @@ function stageLabel(stage?: string) {
     case 'qualifying':
       return 'Qualificando';
     case 'pitching':
-      return 'Apresentando';
+      return 'Apresentando parceria';
     case 'negotiating':
       return 'Negociando';
     case 'sale_accepted':
-      return 'Aceitou testar/fechar';
+      return 'Aceitou parceria';
     case 'hot_handoff':
-      return 'Lead quente (humano)';
+      return 'Lead quente';
     case 'gatekeeper':
       return 'Recepção';
     case 'opted_out':
@@ -111,13 +137,20 @@ function stageLabel(stage?: string) {
 
 export default function AffiliateWhatsAppChatView({
   token,
+  slot = 'prospecting',
   isConnected,
   luna,
+  canManageSubAffiliates = false,
+  defaultSubAffiliateCommission = 30,
   onLunaUpdated,
+  onCoachingUpdated,
+  onSubAffiliateCreated,
   initialPhoneToOpen,
   onClearInitialPhone,
   onGoToConnection
 }: AffiliateWhatsAppChatViewProps) {
+  const isCoachingSlot = slot === 'coaching';
+
   const [chats, setChats] = useState<AffiliateChatSummary[]>([]);
   const [loadingChats, setLoadingChats] = useState(true);
   const [chatsError, setChatsError] = useState<string | null>(null);
@@ -139,6 +172,16 @@ export default function AffiliateWhatsAppChatView({
   const [syncingLuna, setSyncingLuna] = useState(false);
   const [togglingPause, setTogglingPause] = useState(false);
 
+  // Quick Create Sub-Affiliate from WhatsApp #1 conversation modal
+  const [showCreateAffModal, setShowCreateAffModal] = useState(false);
+  const [affName, setAffName] = useState('');
+  const [affEmail, setAffEmail] = useState('');
+  const [affCode, setAffCode] = useState('');
+  const [affCommission, setAffCommission] = useState<number>(defaultSubAffiliateCommission);
+  const [affNiche, setAffNiche] = useState('Beleza Feminina (Microinfluenciadora)');
+  const [affSendWelcome, setAffSendWelcome] = useState(true);
+  const [creatingAff, setCreatingAff] = useState(false);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const authHeaders = useMemo(
@@ -150,11 +193,19 @@ export default function AffiliateWhatsAppChatView({
     [token]
   );
 
+  // Reset selected chat when switching between WhatsApp 1 and WhatsApp 2
+  useEffect(() => {
+    setSelectedChat(null);
+    setMessages([]);
+    setComposeText('');
+    setShowCreateAffModal(false);
+  }, [slot]);
+
   const loadChats = useCallback(
     async (silent = false) => {
       if (!silent) setLoadingChats(true);
       try {
-        const res = await fetch('/api/affiliate/me/evolution/chats', {
+        const res = await fetch(`/api/affiliate/me/evolution/chats?slot=${encodeURIComponent(slot)}`, {
           headers: {
             Authorization: `Bearer ${token}`,
             'X-Requested-With': 'XMLHttpRequest'
@@ -182,7 +233,7 @@ export default function AffiliateWhatsAppChatView({
         if (!silent) setLoadingChats(false);
       }
     },
-    [token, onLunaUpdated]
+    [token, slot, onLunaUpdated]
   );
 
   const loadMessages = useCallback(
@@ -190,12 +241,15 @@ export default function AffiliateWhatsAppChatView({
       if (!phone) return;
       if (!silent) setLoadingMessages(true);
       try {
-        const res = await fetch(`/api/affiliate/me/evolution/chats/${encodeURIComponent(phone)}/messages`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'X-Requested-With': 'XMLHttpRequest'
+        const res = await fetch(
+          `/api/affiliate/me/evolution/chats/${encodeURIComponent(phone)}/messages?slot=${encodeURIComponent(slot)}`,
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'X-Requested-With': 'XMLHttpRequest'
+            }
           }
-        });
+        );
         const data = await res.json();
         if (!res.ok) {
           if (!silent) toast.error(data.error || 'Não foi possível carregar as mensagens.');
@@ -208,14 +262,14 @@ export default function AffiliateWhatsAppChatView({
         if (!silent) setLoadingMessages(false);
       }
     },
-    [token]
+    [token, slot]
   );
 
   useEffect(() => {
     loadChats(false);
   }, [loadChats]);
 
-  // Open chat triggered from Contacts tab
+  // Open chat triggered from Contacts tab or Network tab
   useEffect(() => {
     if (!initialPhoneToOpen?.phone) return;
     const cleanPhone = initialPhoneToOpen.phone.replace(/\D/g, '');
@@ -229,13 +283,13 @@ export default function AffiliateWhatsAppChatView({
       lastMessageFromMe: true,
       lastTimestamp: Date.now(),
       unreadCount: 0,
-      lunaPaused: Boolean(luna?.pausedPhones?.includes(cleanPhone)),
-      lunaInsight: luna?.chatInsights?.[cleanPhone] || null
+      lunaPaused: !isCoachingSlot && Boolean(luna?.pausedPhones?.includes(cleanPhone)),
+      lunaInsight: !isCoachingSlot ? luna?.chatInsights?.[cleanPhone] || null : null
     };
     setSelectedChat(target);
     loadMessages(cleanPhone, false);
     onClearInitialPhone?.();
-  }, [initialPhoneToOpen, chats, luna, loadMessages, onClearInitialPhone]);
+  }, [initialPhoneToOpen, chats, luna, isCoachingSlot, loadMessages, onClearInitialPhone]);
 
   // Auto-refresh active chat & inbox every 10s while connected
   useEffect(() => {
@@ -277,8 +331,8 @@ export default function AffiliateWhatsAppChatView({
       lastMessageFromMe: true,
       lastTimestamp: Date.now(),
       unreadCount: 0,
-      lunaPaused: Boolean(luna?.pausedPhones?.includes(normalized)),
-      lunaInsight: luna?.chatInsights?.[normalized] || null
+      lunaPaused: !isCoachingSlot && Boolean(luna?.pausedPhones?.includes(normalized)),
+      lunaInsight: !isCoachingSlot ? luna?.chatInsights?.[normalized] || null : null
     };
     if (!existing) {
       setChats((prev) => [target, ...prev]);
@@ -300,6 +354,7 @@ export default function AffiliateWhatsAppChatView({
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
+          slot,
           phone: selectedChat.phone,
           recipientName: selectedChat.name,
           message: textToSend
@@ -330,17 +385,22 @@ export default function AffiliateWhatsAppChatView({
     }
   };
 
-  const handleLunaReply = async (sendImmediately: boolean) => {
+  const handleLunaReply = async (sendImmediately: boolean, overridePrompt?: string) => {
     if (!selectedChat) return;
     setGeneratingLuna(true);
     try {
-      const res = await fetch('/api/affiliate/me/evolution/luna/reply', {
+      const endpoint = isCoachingSlot
+        ? '/api/affiliate/me/evolution/coaching/reply'
+        : '/api/affiliate/me/evolution/luna/reply';
+
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
           phone: selectedChat.phone,
           contactName: selectedChat.name,
           sendImmediately,
+          overridePrompt: overridePrompt || undefined,
           origin: typeof window !== 'undefined' ? window.location.origin : ''
         })
       });
@@ -352,8 +412,18 @@ export default function AffiliateWhatsAppChatView({
       if (data.luna) {
         onLunaUpdated(data.luna);
       }
+      if (data.coaching) {
+        onCoachingUpdated?.(data.coaching);
+      }
+      if (data.createdAffiliate) {
+        toast.success(`Luna criou o afiliado ${data.createdAffiliate.name} (${data.createdAffiliate.commissionPercent}%)!`);
+        onSubAffiliateCreated?.();
+      }
+      if (data.addedNote) {
+        toast.success('Novo treinamento salvo pela Luna para o WhatsApp 1!');
+      }
       if (sendImmediately && data.sent) {
-        toast.success('Luna respondeu a cliente no WhatsApp!');
+        toast.success(isCoachingSlot ? 'Luna respondeu no WhatsApp 2!' : 'Luna respondeu no WhatsApp 1!');
         setMessages((prev) => [
           ...prev,
           {
@@ -378,7 +448,7 @@ export default function AffiliateWhatsAppChatView({
   };
 
   const handleToggleChatLunaPause = async () => {
-    if (!selectedChat) return;
+    if (!selectedChat || isCoachingSlot) return;
     const nextPaused = !selectedChat.lunaPaused;
     setTogglingPause(true);
     try {
@@ -411,10 +481,13 @@ export default function AffiliateWhatsAppChatView({
     }
   };
 
-  const handleRunLunaSyncNow = async () => {
+  const handleRunSyncNow = async () => {
     setSyncingLuna(true);
     try {
-      const res = await fetch('/api/affiliate/me/evolution/luna/sync', {
+      const endpoint = isCoachingSlot
+        ? '/api/affiliate/me/evolution/coaching/sync'
+        : '/api/affiliate/me/evolution/luna/sync';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -427,10 +500,21 @@ export default function AffiliateWhatsAppChatView({
         return;
       }
       if (data.luna) onLunaUpdated(data.luna);
+      if (data.coaching) onCoachingUpdated?.(data.coaching);
       if (data.repliedCount > 0) {
-        toast.success(`Luna respondeu ${data.repliedCount} conversa(s) automaticamente!`);
+        toast.success(
+          isCoachingSlot
+            ? `Luna processou ${data.repliedCount} comando(s)/treinamento(s) no WhatsApp 2!`
+            : `Luna respondeu ${data.repliedCount} conversa(s) no WhatsApp 1!`
+        );
         loadChats(true);
         if (selectedChat?.phone) loadMessages(selectedChat.phone, true);
+        if (
+          Array.isArray(data.replies) && data.replies.some((r: any) => r.createdAffiliateCode) ||
+          Array.isArray(data.events) && data.events.some((e: any) => e.createdAffiliateCode)
+        ) {
+          onSubAffiliateCreated?.();
+        }
       } else {
         toast.info('Nenhuma nova mensagem pendente para a Luna responder agora.');
       }
@@ -438,6 +522,66 @@ export default function AffiliateWhatsAppChatView({
       toast.error('Erro de conexão ao verificar novas mensagens.');
     } finally {
       setSyncingLuna(false);
+    }
+  };
+
+  const openCreateAffiliateModalFromChat = () => {
+    if (!selectedChat) return;
+    const proposed = selectedChat.lunaInsight?.proposedAffiliate;
+    setAffName(proposed?.name || (selectedChat.name !== selectedChat.phone ? selectedChat.name : ''));
+    setAffEmail(proposed?.email || '');
+    setAffCode(proposed?.code || '');
+    setAffCommission(Math.min(40, Math.max(5, proposed?.commissionPercent || defaultSubAffiliateCommission)));
+    setAffNiche(proposed?.niche || 'Beleza Feminina (Microinfluenciadora)');
+    setAffSendWelcome(true);
+    setShowCreateAffModal(true);
+  };
+
+  const handleCreateAffiliateFromChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedChat) return;
+    if (!affName.trim() || !affEmail.trim()) {
+      toast.error('Informe o nome e o e-mail da nova afiliada.');
+      return;
+    }
+    if (affCommission < 5 || affCommission > 40) {
+      toast.error('A comissão deve ficar entre 5% e 40%.');
+      return;
+    }
+    setCreatingAff(true);
+    try {
+      const res = await fetch('/api/affiliate/me/sub-affiliates/from-evolution', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: affName.trim(),
+          email: affEmail.trim().toLowerCase(),
+          phone: selectedChat.phone,
+          code: affCode.trim() || undefined,
+          commissionPercent: Number(affCommission),
+          niche: affNiche.trim() || 'Beleza Feminina (Microinfluenciadora)',
+          sendWhatsAppWelcome: affSendWelcome,
+          origin: typeof window !== 'undefined' ? window.location.origin : ''
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || 'Erro ao criar afiliado.');
+        return;
+      }
+      toast.success(
+        data.welcomeSent
+          ? `Afiliado ${data.affiliate.name} (${data.affiliate.commissionPercent}%) criado e acesso enviado no WhatsApp!`
+          : `Afiliado ${data.affiliate.name} (${data.affiliate.commissionPercent}%) criado! Senha: ${data.temporaryPassword}`
+      );
+      setShowCreateAffModal(false);
+      onSubAffiliateCreated?.();
+      loadChats(true);
+      loadMessages(selectedChat.phone, true);
+    } catch {
+      toast.error('Erro de conexão ao criar afiliado.');
+    } finally {
+      setCreatingAff(false);
     }
   };
 
@@ -459,9 +603,15 @@ export default function AffiliateWhatsAppChatView({
           <MessageCircle className="w-6 h-6" />
         </div>
         <div className="max-w-md mx-auto space-y-1.5">
-          <h3 className="text-base font-bold text-white">Conecte seu WhatsApp primeiro</h3>
+          <h3 className="text-base font-bold text-white">
+            {isCoachingSlot
+              ? 'Conecte o WhatsApp 2 (Luna ↔ Muse) primeiro'
+              : 'Conecte o WhatsApp 1 (Prospecção) primeiro'}
+          </h3>
           <p className="text-xs sm:text-sm text-zinc-400">
-            Para visualizar as mensagens recebidas, responder clientes por aqui e ativar a IA Luna, conecte sua instância na aba <strong>Conexão (Evolution API)</strong>.
+            {isCoachingSlot
+              ? 'Conecte o segundo número na aba Conexão & Envios para ler todas as mensagens entre você e a Luna, receber relatórios ao vivo e treinar a abordagem direto pelo navegador ou WhatsApp.'
+              : 'Para abrir conversa por conversa, supervisionar a Luna falando com microinfluenciadoras e enviar mensagens por aqui, conecte o WhatsApp 1 na aba Conexão & Envios.'}
           </p>
         </div>
         <button
@@ -477,7 +627,7 @@ export default function AffiliateWhatsAppChatView({
 
   return (
     <div className="bg-[#121212] border border-white/10 rounded-2xl overflow-hidden">
-      <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[560px]">
+      <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[580px]">
         {/* Left Pane: Conversations List */}
         <div
           className={`lg:col-span-4 border-b lg:border-b-0 lg:border-r border-white/10 flex flex-col ${
@@ -486,8 +636,17 @@ export default function AffiliateWhatsAppChatView({
         >
           <div className="p-3.5 border-b border-white/10 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-white">Conversas ({chats.length})</h3>
-              <div className="flex items-center gap-1.5">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white truncate">
+                  {isCoachingSlot ? 'WhatsApp 2 · Luna ↔ Muse' : 'WhatsApp 1 · Prospecção'} ({chats.length})
+                </h3>
+                <p className="text-[11px] text-zinc-400 truncate">
+                  {isCoachingSlot
+                    ? 'Abra as mensagens para ler relatórios e treinar a Luna'
+                    : 'Clique em cada conversa para supervisionar mensagem por mensagem'}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setShowNewChat((v) => !v)}
@@ -526,7 +685,7 @@ export default function AffiliateWhatsAppChatView({
                   type="text"
                   value={newChatName}
                   onChange={(e) => setNewChatName(e.target.value)}
-                  placeholder="Nome da cliente (opcional)"
+                  placeholder={isCoachingSlot ? 'Nome do contato (ex: Meu WhatsApp)' : 'Nome da microinfluenciadora'}
                   className="w-full bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-[#D4AF37]"
                 />
                 <div className="flex justify-end gap-2">
@@ -558,19 +717,27 @@ export default function AffiliateWhatsAppChatView({
               />
             </div>
 
-            {luna?.enabled && luna.autoReplyIncoming && (
+            {(isCoachingSlot || (luna?.enabled && luna.autoReplyIncoming)) && (
               <button
                 type="button"
-                onClick={handleRunLunaSyncNow}
+                onClick={handleRunSyncNow}
                 disabled={syncingLuna}
-                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold hover:bg-emerald-600/25 transition-colors disabled:opacity-50"
+                className={`w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-semibold transition-colors disabled:opacity-50 ${
+                  isCoachingSlot
+                    ? 'bg-[#D4AF37]/15 border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/25'
+                    : 'bg-emerald-600/15 border-emerald-500/30 text-emerald-300 hover:bg-emerald-600/25'
+                }`}
               >
                 {syncingLuna ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="w-3.5 h-3.5" />
                 )}
-                {syncingLuna ? 'Luna verificando novas mensagens...' : 'Luna: verificar e responder agora'}
+                {syncingLuna
+                  ? 'Luna verificando novas mensagens...'
+                  : isCoachingSlot
+                  ? 'Luna: ler treinamentos e comandos agora'
+                  : 'Luna: verificar e responder agora'}
               </button>
             )}
           </div>
@@ -589,8 +756,17 @@ export default function AffiliateWhatsAppChatView({
               </div>
             ) : filteredChats.length === 0 ? (
               <div className="p-8 text-center text-xs text-zinc-500 space-y-2">
-                <p>Nenhuma conversa encontrada ainda.</p>
-                <p>Clique em <strong>Nova</strong> acima ou importe contatos na aba <strong>Contatos (Arquivo)</strong>.</p>
+                <p>Nenhuma conversa encontrada ainda neste número.</p>
+                <p>
+                  Clique em <strong>Nova</strong> acima para abrir uma conversa
+                  {!isCoachingSlot && (
+                    <>
+                      {' '}
+                      ou importe contatos na aba <strong>Contatos (Arquivo)</strong>
+                    </>
+                  )}
+                  .
+                </p>
               </div>
             ) : (
               filteredChats.map((chat) => {
@@ -615,14 +791,22 @@ export default function AffiliateWhatsAppChatView({
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                        {chat.lastMessageFromMe ? 'Você: ' : ''}
+                        {chat.lastMessageFromMe ? 'Enviada: ' : ''}
                         {chat.lastMessage || `+${chat.phone}`}
                       </p>
-                      <div className="flex items-center gap-2 mt-1">
+                      <div className="flex flex-wrap items-center gap-2 mt-1">
                         {chat.lunaInsight?.stage && (
                           <span className="text-[10px] font-semibold text-[#D4AF37]">
                             {stageLabel(chat.lunaInsight.stage)}
                           </span>
+                        )}
+                        {chat.lunaInsight?.createdAffiliateCode && (
+                          <span className="text-[10px] font-bold text-emerald-400">
+                            Afiliada /{chat.lunaInsight.createdAffiliateCode}
+                          </span>
+                        )}
+                        {chat.lunaInsight?.proposedAffiliate?.readyToCreate && !chat.lunaInsight?.createdAffiliateCode && (
+                          <span className="text-[10px] font-bold text-pink-300">Pronta p/ cadastrar</span>
                         )}
                         {chat.lunaPaused && (
                           <span className="text-[10px] font-medium text-amber-300">Luna pausada</span>
@@ -647,7 +831,9 @@ export default function AffiliateWhatsAppChatView({
               <MessageCircle className="w-8 h-8 text-zinc-600" />
               <p className="text-sm font-semibold text-zinc-300">Selecione uma conversa ao lado</p>
               <p className="text-xs text-zinc-500 max-w-sm">
-                Veja todas as mensagens do WhatsApp conectado, responda manualmente ou use a IA Luna para responder com um clique.
+                {isCoachingSlot
+                  ? 'Abra sua conversa com a Luna no WhatsApp 2 para ler relatórios completos, enviar regras de treinamento ou criar novos afiliados.'
+                  : 'Supervisione mensagem por mensagem o que a Luna conversa com as microinfluenciadoras, responda manualmente ou converta em afiliada com 1 clique.'}
               </p>
             </div>
           ) : (
@@ -669,29 +855,43 @@ export default function AffiliateWhatsAppChatView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleToggleChatLunaPause}
-                    disabled={togglingPause}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                      selectedChat.lunaPaused
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                    }`}
-                  >
-                    {selectedChat.lunaPaused ? (
-                      <>
-                        <PlayCircle className="w-3.5 h-3.5" />
-                        Reativar Luna aqui
-                      </>
-                    ) : (
-                      <>
-                        <PauseCircle className="w-3.5 h-3.5" />
-                        Pausar Luna aqui
-                      </>
-                    )}
-                  </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isCoachingSlot && canManageSubAffiliates && (
+                    <button
+                      type="button"
+                      onClick={openCreateAffiliateModalFromChat}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border border-pink-500/40 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25 transition-colors"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      Criar Afiliado
+                    </button>
+                  )}
+
+                  {!isCoachingSlot && (
+                    <button
+                      type="button"
+                      onClick={handleToggleChatLunaPause}
+                      disabled={togglingPause}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        selectedChat.lunaPaused
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      {selectedChat.lunaPaused ? (
+                        <>
+                          <PlayCircle className="w-3.5 h-3.5" />
+                          Reativar Luna aqui
+                        </>
+                      ) : (
+                        <>
+                          <PauseCircle className="w-3.5 h-3.5" />
+                          Pausar Luna aqui
+                        </>
+                      )}
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => loadMessages(selectedChat.phone, false)}
@@ -704,21 +904,115 @@ export default function AffiliateWhatsAppChatView({
                 </div>
               </div>
 
-              {/* Luna Insight Strip */}
-              {selectedChat.lunaInsight && (
-                <div className="px-4 py-2 bg-[#D4AF37]/10 border-b border-[#D4AF37]/25 text-xs text-zinc-200 flex flex-wrap items-center justify-between gap-2">
+              {/* Luna Insight Strip (WhatsApp 1) */}
+              {!isCoachingSlot && selectedChat.lunaInsight && (
+                <div className="px-4 py-2.5 bg-[#D4AF37]/10 border-b border-[#D4AF37]/25 text-xs text-zinc-200 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <strong className="text-[#D4AF37]">Luna ({stageLabel(selectedChat.lunaInsight.stage)}):</strong>{' '}
                     {selectedChat.lunaInsight.summaryForOwner}
                   </div>
-                  {selectedChat.lunaInsight.handoffToOwner && (
-                    <span className="text-[11px] font-bold text-emerald-300">Pronto para atendimento humano</span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {selectedChat.lunaInsight.createdAffiliateCode ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Afiliada /{selectedChat.lunaInsight.createdAffiliateCode}
+                      </span>
+                    ) : selectedChat.lunaInsight.proposedAffiliate?.readyToCreate && canManageSubAffiliates ? (
+                      <button
+                        type="button"
+                        onClick={openCreateAffiliateModalFromChat}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-pink-500 text-white text-[11px] font-bold hover:bg-pink-400"
+                      >
+                        <UserPlus className="w-3 h-3" />
+                        Cadastrar {selectedChat.lunaInsight.proposedAffiliate.name} agora
+                      </button>
+                    ) : selectedChat.lunaInsight.handoffToOwner ? (
+                      <span className="text-[11px] font-bold text-emerald-300">Lead quente</span>
+                    ) : null}
+                  </div>
                 </div>
               )}
 
-              {/* Messages Feed */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[400px] min-h-[300px]">
+              {/* Inline Create Affiliate Drawer inside WhatsApp #1 Chat */}
+              {showCreateAffModal && !isCoachingSlot && (
+                <form
+                  onSubmit={handleCreateAffiliateFromChat}
+                  className="p-4 bg-[#171216] border-b border-pink-500/30 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-pink-200">
+                      <UserPlus className="w-4 h-4 text-pink-400" />
+                      Cadastrar Microinfluenciadora como Afiliada (até 40%)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateAffModal(false)}
+                      className="text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={affName}
+                      onChange={(e) => setAffName(e.target.value)}
+                      placeholder="Nome da microinfluenciadora *"
+                      className="bg-black/60 border border-white/15 rounded-lg px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-pink-400"
+                    />
+                    <input
+                      type="email"
+                      required
+                      value={affEmail}
+                      onChange={(e) => setAffEmail(e.target.value)}
+                      placeholder="E-mail de acesso *"
+                      className="bg-black/60 border border-white/15 rounded-lg px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-pink-400"
+                    />
+                    <input
+                      type="text"
+                      value={affCode}
+                      onChange={(e) => setAffCode(e.target.value)}
+                      placeholder="Código do link (opcional, ex: ana-lash)"
+                      className="bg-black/60 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-white placeholder:text-zinc-500 outline-none focus:border-pink-400"
+                    />
+                    <div className="flex items-center gap-2 bg-black/60 border border-white/15 rounded-lg px-3 py-1.5">
+                      <span className="text-[11px] text-zinc-400 whitespace-nowrap">Comissão (5–40%):</span>
+                      <input
+                        type="number"
+                        min={5}
+                        max={40}
+                        value={affCommission}
+                        onChange={(e) => setAffCommission(Math.min(40, Math.max(5, Number(e.target.value) || 5)))}
+                        className="w-16 bg-transparent text-xs font-bold text-[#D4AF37] outline-none tabular-nums"
+                      />
+                      <span className="text-xs font-bold text-[#D4AF37]">%</span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={affSendWelcome}
+                        onChange={(e) => setAffSendWelcome(e.target.checked)}
+                        className="accent-pink-500"
+                      />
+                      Enviar acesso, senha e links prontos nesta conversa agora
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={creatingAff}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-pink-600 hover:bg-pink-500 text-white text-xs font-bold disabled:opacity-50"
+                    >
+                      {creatingAff ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
+                      Criar Afiliado Agora
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Messages Feed — Clear Message-by-Message Browser Reading */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-3 max-h-[420px] min-h-[300px]">
                 {loadingMessages && messages.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-zinc-400 py-12">
                     <Loader2 className="w-5 h-5 animate-spin text-[#D4AF37]" />
@@ -735,14 +1029,23 @@ export default function AffiliateWhatsAppChatView({
                       className={`flex ${msg.fromMe ? 'justify-end' : 'justify-start'}`}
                     >
                       <div
-                        className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                        className={`max-w-[85%] sm:max-w-[78%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
                           msg.fromMe
-                            ? 'bg-emerald-700/80 text-white rounded-br-sm'
+                            ? isCoachingSlot
+                              ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/40 text-white rounded-br-sm'
+                              : 'bg-emerald-700/80 text-white rounded-br-sm'
                             : 'bg-[#1D1D1D] border border-white/10 text-zinc-100 rounded-bl-sm'
                         }`}
                       >
+                        <div className="text-[10px] font-semibold opacity-75 mb-0.5">
+                          {msg.fromMe
+                            ? isCoachingSlot
+                              ? 'Luna / WhatsApp 2'
+                              : 'Luna / Você (WhatsApp 1)'
+                            : msg.pushName || selectedChat.name}
+                        </div>
                         <p>{msg.text}</p>
-                        <div className="text-[10px] opacity-70 text-right mt-1 tabular-nums">
+                        <div className="text-[10px] opacity-65 text-right mt-1 tabular-nums">
                           {formatChatTime(msg.timestamp)}
                         </div>
                       </div>
@@ -755,24 +1058,57 @@ export default function AffiliateWhatsAppChatView({
               {/* Luna Quick Actions + Manual Message Composer */}
               <div className="p-3.5 border-t border-white/10 bg-[#121212] space-y-2.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleLunaReply(false)}
-                    disabled={generatingLuna}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/5 border border-white/15 text-zinc-200 hover:bg-white/10 disabled:opacity-50"
-                  >
-                    {generatingLuna ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5 text-[#D4AF37]" />}
-                    Sugerir resposta com Luna
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleLunaReply(true)}
-                    disabled={generatingLuna}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/25 disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Responder agora com Luna
-                  </button>
+                  {isCoachingSlot ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleLunaReply(true, '/relatorio')}
+                        disabled={generatingLuna}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/25 disabled:opacity-50"
+                      >
+                        {generatingLuna ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FileBarChart2 className="w-3.5 h-3.5" />
+                        )}
+                        Luna: Enviar Relatório Aqui
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleLunaReply(true)}
+                        disabled={generatingLuna}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/5 border border-white/15 text-zinc-200 hover:bg-white/10 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        Luna: Processar Última Msg (Treino/Comando)
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleLunaReply(false)}
+                        disabled={generatingLuna}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/5 border border-white/15 text-zinc-200 hover:bg-white/10 disabled:opacity-50"
+                      >
+                        {generatingLuna ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Bot className="w-3.5 h-3.5 text-[#D4AF37]" />
+                        )}
+                        Sugerir resposta com Luna
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleLunaReply(true)}
+                        disabled={generatingLuna}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-[#D4AF37]/15 border border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/25 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Responder agora com Luna
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 <form onSubmit={handleSendMessage} className="flex items-end gap-2">
@@ -788,7 +1124,11 @@ export default function AffiliateWhatsAppChatView({
                         }
                       }
                     }}
-                    placeholder="Digite uma mensagem ou peça uma sugestão da Luna acima..."
+                    placeholder={
+                      isCoachingSlot
+                        ? 'Envie mensagem no WhatsApp 2 (ex: treinamento para a Luna, "relatório" ou /criar-afiliado Nome | email@x.com | 30%)...'
+                        : 'Digite uma mensagem manual ou peça uma sugestão da Luna acima...'
+                    }
                     className="flex-1 bg-black/60 border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 focus:border-[#D4AF37] outline-none resize-none"
                   />
                   <button

@@ -287,6 +287,29 @@ export interface ProviderOverviewItem {
   officialModuleStatus?: CommOfficialModuleStatus;
 }
 
+export const EVOLUTION_TERMS_VERSION = '2026-12-comm-evolution-terms-v1';
+const EVOLUTION_TERMS_CONFIG_KEY = 'comm_evolution_terms_acceptance';
+
+export interface EvolutionTermsAcceptanceStatus {
+  accepted: boolean;
+  acceptedAt: string | null;
+  acceptedByUserId: string | null;
+  acceptedByEmail: string | null;
+  acceptedByRole: string | null;
+  version: string;
+}
+
+interface StoredEvolutionTermsAcceptance extends EvolutionTermsAcceptanceStatus {
+  acceptances?: Array<{
+    userId: string;
+    email: string;
+    role: string;
+    acceptedAt: string;
+    version: string;
+    ip: string | null;
+  }>;
+}
+
 export interface CommunicationOverview {
   organizationId: string;
   permissions: CommPermissions;
@@ -295,6 +318,7 @@ export interface CommunicationOverview {
   storage: StorageBackendStatus;
   providers: ProviderOverviewItem[];
   channels: CommChannelPublicView[];
+  evolutionTermsAcceptance: EvolutionTermsAcceptanceStatus;
   foundationNotice: string;
 }
 
@@ -391,14 +415,146 @@ export const communicationService = {
     return items;
   },
 
+  async getEvolutionTermsAcceptance(
+    actor: AuthenticatedCommActor
+  ): Promise<EvolutionTermsAcceptanceStatus> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(permissions, 'canViewOverview');
+
+    try {
+      const stored = await commRepository.getShopConfigKey<StoredEvolutionTermsAcceptance>(
+        actor.organizationId,
+        EVOLUTION_TERMS_CONFIG_KEY
+      );
+      if (stored && stored.accepted === true && typeof stored.acceptedAt === 'string' && stored.acceptedAt) {
+        return {
+          accepted: true,
+          acceptedAt: stored.acceptedAt,
+          acceptedByUserId: stored.acceptedByUserId || null,
+          acceptedByEmail: stored.acceptedByEmail || null,
+          acceptedByRole: stored.acceptedByRole || null,
+          version: stored.version || EVOLUTION_TERMS_VERSION
+        };
+      }
+    } catch {
+      // Fallback safely when shop_settings is unavailable in isolated test fixtures
+    }
+
+    return {
+      accepted: false,
+      acceptedAt: null,
+      acceptedByUserId: null,
+      acceptedByEmail: null,
+      acceptedByRole: null,
+      version: EVOLUTION_TERMS_VERSION
+    };
+  },
+
+  async acceptEvolutionTerms(
+    actor: AuthenticatedCommActor,
+    accepted: boolean,
+    ip?: string | null
+  ): Promise<EvolutionTermsAcceptanceStatus> {
+    const { permissions } = await this.getPermissionsForActor(actor);
+    assertPermission(permissions, 'canViewOverview');
+
+    if (!accepted) {
+      throw new CommDomainError(
+        400,
+        'EVOLUTION_TERMS_REQUIRED',
+        'É necessário marcar que aceita os termos de uso antes de iniciar a ferramenta.'
+      );
+    }
+
+    const timestamp = nowIso();
+    let existingHistory: NonNullable<StoredEvolutionTermsAcceptance['acceptances']> = [];
+    try {
+      const existing = await commRepository.getShopConfigKey<StoredEvolutionTermsAcceptance>(
+        actor.organizationId,
+        EVOLUTION_TERMS_CONFIG_KEY
+      );
+      if (existing && Array.isArray(existing.acceptances)) {
+        existingHistory = existing.acceptances.slice(-49);
+      }
+    } catch {
+      existingHistory = [];
+    }
+
+    const record: StoredEvolutionTermsAcceptance = {
+      accepted: true,
+      acceptedAt: timestamp,
+      acceptedByUserId: actor.userId,
+      acceptedByEmail: actor.email,
+      acceptedByRole: actor.role,
+      version: EVOLUTION_TERMS_VERSION,
+      acceptances: [
+        ...existingHistory,
+        {
+          userId: actor.userId,
+          email: actor.email,
+          role: actor.role,
+          acceptedAt: timestamp,
+          version: EVOLUTION_TERMS_VERSION,
+          ip: ip || null
+        }
+      ]
+    };
+
+    await commRepository.setShopConfigKey(
+      actor.organizationId,
+      EVOLUTION_TERMS_CONFIG_KEY,
+      record
+    );
+
+    // Stamp any existing Evolution channels in this organization so users do not have to accept twice
+    const existingChannels = await commRepository.listChannels(actor.organizationId);
+    for (const channel of existingChannels) {
+      if (channel.provider === 'evolution' && !channel.risk_ack_accepted_at) {
+        await commRepository.upsertChannel({
+          ...channel,
+          risk_ack_accepted_at: timestamp,
+          risk_ack_user_id: actor.userId,
+          risk_ack_version: EVOLUTION_RISK_ACK_VERSION,
+          updated_at: timestamp
+        });
+      }
+    }
+
+    await writeAudit({
+      organizationId: actor.organizationId,
+      actor,
+      action: 'comm.evolution_terms.accepted',
+      resourceType: 'comm_evolution_terms',
+      resourceId: actor.organizationId,
+      details: {
+        accepted: true,
+        acceptedAt: timestamp,
+        acceptedByEmail: actor.email,
+        acceptedByRole: actor.role,
+        version: EVOLUTION_TERMS_VERSION
+      },
+      ip
+    });
+
+    return {
+      accepted: true,
+      acceptedAt: timestamp,
+      acceptedByUserId: actor.userId,
+      acceptedByEmail: actor.email,
+      acceptedByRole: actor.role,
+      version: EVOLUTION_TERMS_VERSION
+    };
+  },
+
   async getOverview(actor: AuthenticatedCommActor): Promise<CommunicationOverview> {
     const { settings, permissions } = await this.getPermissionsForActor(actor);
     assertPermission(permissions, 'canViewOverview');
 
-    const [channels, providers, storage] = await Promise.all([
+    const [channels, providers, storage, evolutionTermsAcceptance] = await Promise.all([
       commRepository.listChannels(actor.organizationId),
       this.listProvidersMetadata(actor),
-      commRepository.getStorageStatus()
+      commRepository.getStorageStatus(),
+      this.getEvolutionTermsAcceptance(actor)
     ]);
 
     return {
@@ -409,8 +565,9 @@ export const communicationService = {
       storage,
       providers,
       channels: channels.map(toPublicChannelView),
+      evolutionTermsAcceptance,
       foundationNotice:
-        'Central de Comunicação ativa com núcleo compartilhado multiempresa, adaptador Evolution API v2 (não oficial) e adaptador WhatsApp Cloud API oficial da Meta (configuração administrativa, templates aprovados e webhook assinado).'
+        'Central de Comunicação ativa para atendimento e envio de mensagens pelo WhatsApp.'
     };
   },
 
@@ -866,6 +1023,25 @@ export const communicationService = {
         ? hashWebhookSecret(String(input.webhook_secret).trim())
         : null;
 
+    let inheritedAckAt: string | null = null;
+    let inheritedAckUserId: string | null = null;
+    let inheritedAckVersion: string | null = null;
+    if (input.provider === 'evolution') {
+      try {
+        const storedTerms = await commRepository.getShopConfigKey<StoredEvolutionTermsAcceptance>(
+          actor.organizationId,
+          EVOLUTION_TERMS_CONFIG_KEY
+        );
+        if (storedTerms?.accepted && storedTerms.acceptedAt) {
+          inheritedAckAt = storedTerms.acceptedAt;
+          inheritedAckUserId = storedTerms.acceptedByUserId || actor.userId;
+          inheritedAckVersion = EVOLUTION_RISK_ACK_VERSION;
+        }
+      } catch {
+        // Keep null if shop_settings is unavailable
+      }
+    }
+
     const timestamp = nowIso();
     const record: CommChannelRecord = {
       id: channelId,
@@ -883,9 +1059,9 @@ export const communicationService = {
       coexistence_eligible: null,
       credentials_encrypted: encryptedCredentials,
       webhook_secret_hash: webhookSecretHash,
-      risk_ack_accepted_at: null,
-      risk_ack_user_id: null,
-      risk_ack_version: null,
+      risk_ack_accepted_at: inheritedAckAt,
+      risk_ack_user_id: inheritedAckUserId,
+      risk_ack_version: inheritedAckVersion,
       created_at: timestamp,
       updated_at: timestamp
     };

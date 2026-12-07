@@ -27,6 +27,7 @@ import {
 import { toast } from 'sonner';
 import { getSegment } from '../../lib/segments';
 import AffiliateEvolutionPanel from '../../components/AffiliateEvolutionPanel';
+import AffiliateNetworkPanel from '../../components/AffiliateNetworkPanel';
 import {
   getRememberedEmail,
   saveRememberedEmail,
@@ -50,6 +51,9 @@ interface AffiliateProfile {
   niche: string;
   active: boolean;
   createdAt: string;
+  canManageSubAffiliates?: boolean;
+  maxSubAffiliateCommission?: number;
+  subAffiliatesCount?: number;
 }
 
 interface AffiliateMetrics {
@@ -131,7 +135,13 @@ export default function AffiliatePortal() {
   const canUseCredentialPicker = supportsPasswordCredentialApi();
 
   // Dashboard tabs & PIX profile edit
-  const [activeListTab, setActiveListTab] = useState<'referrals' | 'commissions' | 'whatsapp'>('referrals');
+  const [activeListTab, setActiveListTab] = useState<'referrals' | 'commissions' | 'whatsapp' | 'network'>('referrals');
+  const [networkRefreshSignal, setNetworkRefreshSignal] = useState(0);
+  const [externalWhatsAppChat, setExternalWhatsAppChat] = useState<{
+    phone: string;
+    name: string;
+    slot?: 'prospecting' | 'coaching';
+  } | null>(null);
   const [pixKeyInput, setPixKeyInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
@@ -797,12 +807,28 @@ export default function AffiliatePortal() {
                 }`}
               >
                 <MessageCircle className="w-3.5 h-3.5" />
-                WhatsApp · Evolution API
+                2 WhatsApps · Luna IA
               </button>
+              {affiliate.canManageSubAffiliates && (
+                <button
+                  type="button"
+                  onClick={() => setActiveListTab('network')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                    activeListTab === 'network'
+                      ? 'bg-[#D4AF37] text-black'
+                      : 'text-[#D4AF37] hover:text-white hover:bg-[#D4AF37]/20'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  Minha Rede ({affiliate.subAffiliatesCount || 0})
+                </button>
+              )}
             </div>
             <span className="text-xs text-zinc-400">
               {activeListTab === 'whatsapp'
-                ? 'Conecte sua instância Evolution API e envie abordagens direto para lash designers'
+                ? 'WhatsApp 1 (prospecção microinfluenciadoras) e WhatsApp 2 (relatórios & treinamento da Luna)'
+                : activeListTab === 'network'
+                ? 'Controle geral e relatórios de todos os afiliados criados (até 40%)'
                 : 'Renovações recorrentes entram automaticamente aqui'}
             </span>
           </div>
@@ -813,6 +839,22 @@ export default function AffiliatePortal() {
               affiliateCode={affiliate.code}
               lashSalesUrl={lashSalesUrl}
               referralUrl={referralUrl}
+              canManageSubAffiliates={Boolean(affiliate.canManageSubAffiliates)}
+              onSubAffiliateCreated={() => {
+                setNetworkRefreshSignal((n) => n + 1);
+                fetchDashboard(token);
+              }}
+              externalChatRequest={externalWhatsAppChat}
+              onClearExternalChatRequest={() => setExternalWhatsAppChat(null)}
+            />
+          ) : activeListTab === 'network' && token && affiliate.canManageSubAffiliates ? (
+            <AffiliateNetworkPanel
+              token={token}
+              refreshSignal={networkRefreshSignal}
+              onOpenWhatsAppChat={(phone, name) => {
+                setExternalWhatsAppChat({ phone, name, slot: 'prospecting' });
+                setActiveListTab('whatsapp');
+              }}
             />
           ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

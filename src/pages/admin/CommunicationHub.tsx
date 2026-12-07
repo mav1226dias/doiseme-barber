@@ -5,14 +5,13 @@ import {
   Building2,
   CheckCircle2,
   Clock,
-  Info,
   KeyRound,
   MessageSquare,
   MessagesSquare,
   RefreshCw,
   Settings2,
-  ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Users,
   XCircle
 } from 'lucide-react';
@@ -277,17 +276,82 @@ export default function CommunicationHub() {
     }
   };
 
-  const handleAcceptEvolutionRisk = async (channelId: string) => {
+  const handleAcceptEvolutionTerms = async (): Promise<boolean> => {
     setActionError(null);
-    setBusyActionKey(`accept-risk:${channelId}`);
+    setBusyActionKey('accept-terms:evolution');
     try {
-      const updated = await communicationApi.acceptEvolutionRisk(channelId);
-      replaceChannelInState(updated);
-      toast.success('Aceite do aviso de risco registrado no backend.');
+      const terms = await communicationApi.acceptEvolutionTerms();
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              evolutionTermsAcceptance: terms,
+              channels: (Array.isArray(prev.channels) ? prev.channels : []).map((ch) =>
+                ch.provider === 'evolution' && !ch.risk_ack_accepted_at
+                  ? { ...ch, risk_ack_accepted_at: terms.acceptedAt }
+                  : ch
+              )
+            }
+          : prev
+      );
+      toast.success('Ferramenta liberada! Agora você já pode conectar seu WhatsApp.');
+      return true;
     } catch (err) {
-      const parsed = extractCommApiError(err, 'Não foi possível registrar o aceite de risco.');
+      const parsed = extractCommApiError(err, 'Não foi possível registrar o aceite dos termos de uso.');
       setActionError(parsed);
       toast.error(parsed.message);
+      return false;
+    } finally {
+      setBusyActionKey(null);
+    }
+  };
+
+  const handleQuickConnectNewChannel = async (
+    payload: CreateChannelPayload
+  ): Promise<boolean> => {
+    setActionError(null);
+    setBusyActionKey('quick-connect:evolution');
+    try {
+      const created = await communicationApi.createChannel(payload);
+      replaceChannelInState(created);
+
+      // Immediately initiate WhatsApp connection so QR Code / Pairing Code appear in 1 click
+      const { result, channel } = await communicationApi.initiateConnection(created.id);
+      replaceChannelInState(channel);
+
+      if (channel.status === 'connected') {
+        clearEphemeralConnect(created.id);
+        toast.success(result.userMessage || 'WhatsApp conectado com sucesso.');
+      } else if (result.ok) {
+        const qrDataUrl = extractSafeQrDataUrl(result);
+        const pairingCode = extractPairingCodeFromResult(result);
+        const webhookNotice = extractWebhookNoticeFromResult(result);
+        const webhookConfigured = Boolean(result.details?.webhookConfigured);
+        const qrTtlMs = extractQrTtlMsFromResult(result);
+        if (qrDataUrl || pairingCode || webhookNotice) {
+          setEphemeralConnectByChannel((prev) => ({
+            ...prev,
+            [created.id]: {
+              qrDataUrl,
+              pairingCode,
+              webhookConfigured,
+              webhookNotice,
+              receivedAt: new Date().toISOString(),
+              expiresAt: Date.now() + qrTtlMs
+            }
+          }));
+        }
+        toast.success('QR Code gerado! Escaneie ou digite o código no seu WhatsApp.');
+      } else {
+        setActionError({ status: 400, code: result.code, message: result.userMessage });
+        toast.error(result.userMessage);
+      }
+      return true;
+    } catch (err) {
+      const parsed = extractCommApiError(err, 'Não foi possível iniciar a conexão do WhatsApp.');
+      setActionError(parsed);
+      toast.error(parsed.message);
+      return false;
     } finally {
       setBusyActionKey(null);
     }
@@ -656,16 +720,14 @@ export default function CommunicationHub() {
           <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400">
             <span className="inline-flex items-center gap-1.5 font-medium text-gray-700 dark:text-zinc-300">
               <Building2 className="w-3.5 h-3.5 shrink-0" />
-              {organizationName || 'Organização autenticada'}
+              {organizationName || 'Sua empresa'}
             </span>
-            <span aria-hidden="true">·</span>
-            <span>Núcleo compartilhado (Agendamentos, Delivery e Loja Virtual)</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-gray-900 dark:text-white">
             Central de Comunicação
           </h1>
           <p className="text-sm text-gray-600 dark:text-zinc-400 max-w-2xl">
-            Gerencie as modalidades de conexão WhatsApp da empresa em adaptadores separados. Cada número conectado pode operar em apenas uma modalidade por vez.
+            Conecte seu WhatsApp e gerencie mensagens e atendimentos da sua empresa em um só lugar.
           </p>
         </div>
 
@@ -764,8 +826,8 @@ export default function CommunicationHub() {
             </div>
           )}
 
-          {/* Encryption Key Missing Warning (honest backend readiness feedback, zero secrets) */}
-          {!overview.encryptionKeyConfigured && (
+          {/* Encryption Key Missing Warning (only relevant for platform master) */}
+          {!overview.encryptionKeyConfigured && overview.permissions?.role === 'master' && (
             <div
               role="alert"
               className="rounded-2xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/20 p-4 flex items-start gap-3 text-xs text-amber-950 dark:text-amber-200"
@@ -889,48 +951,35 @@ export default function CommunicationHub() {
           {activeSection === 'channels' && (
             <>
 
-          {/* Connected & Registered Channels Overview Table (Company, Number, Modality, State, Last Checked) */}
-          <section className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-gray-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <MessageSquare className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37] shrink-0" />
-                <h2 className="text-sm font-bold text-gray-900 dark:text-white">
-                  Resumo dos canais da empresa
-                </h2>
+          {/* Connected & Registered Channels Overview Table (shown only when at least 1 channel exists) */}
+          {safeChannels.length > 0 && (
+            <section className="bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-gray-100 dark:border-zinc-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-[#B69121] dark:text-[#D4AF37] shrink-0" />
+                  <h2 className="text-sm font-bold text-gray-900 dark:text-white">
+                    Seus números cadastrados
+                  </h2>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400 tabular-nums">
+                  <span>
+                    {safeChannels.length} {safeChannels.length === 1 ? 'canal' : 'canais'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {safeChannels.filter((c) => c.status === 'connected').length} conectado(s)
+                  </span>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-zinc-400 tabular-nums">
-                <span>
-                  {safeChannels.length === 0
-                    ? 'Nenhum canal cadastrado'
-                    : `${safeChannels.length} ${safeChannels.length === 1 ? 'canal cadastrado' : 'canais cadastrados'}`}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {safeChannels.filter((c) => c.status === 'connected').length} conectado(s)
-                </span>
-              </div>
-            </div>
 
-            {safeChannels.length === 0 ? (
-              <div className="px-6 py-5 text-xs text-gray-600 dark:text-zinc-400 flex items-start gap-2.5">
-                <Info className="w-4 h-4 text-gray-400 dark:text-zinc-500 shrink-0 mt-0.5" />
-                <p>
-                  Nenhum canal foi cadastrado ainda para{' '}
-                  <strong className="font-semibold text-gray-800 dark:text-zinc-200">
-                    {organizationName || 'esta empresa'}
-                  </strong>
-                  . Escolha uma das modalidades abaixo para cadastrar um número — lembrando que um mesmo número não pode ser conectado simultaneamente nas duas modalidades.
-                </p>
-              </div>
-            ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead>
                     <tr className="border-b border-gray-100 dark:border-zinc-800 text-gray-500 dark:text-zinc-400 bg-gray-50/60 dark:bg-zinc-950/40">
-                      <th className="py-2.5 px-6 font-semibold">Empresa / Canal</th>
+                      <th className="py-2.5 px-6 font-semibold">Canal</th>
                       <th className="py-2.5 px-4 font-semibold">Número</th>
-                      <th className="py-2.5 px-4 font-semibold">Modalidade</th>
-                      <th className="py-2.5 px-4 font-semibold">Estado</th>
+                      <th className="py-2.5 px-4 font-semibold">Conexão</th>
+                      <th className="py-2.5 px-4 font-semibold">Status</th>
                       <th className="py-2.5 px-6 font-semibold text-right">Última verificação</th>
                     </tr>
                   </thead>
@@ -947,9 +996,6 @@ export default function CommunicationHub() {
                             <div className="font-semibold text-gray-900 dark:text-white">
                               {ch.display_name}
                             </div>
-                            <div className="text-[11px] text-gray-500 dark:text-zinc-400">
-                              {organizationName || 'Organização atual'}
-                            </div>
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums text-gray-700 dark:text-zinc-200 whitespace-nowrap">
                             {formatPhoneDisplay(ch.phone_e164)}
@@ -964,9 +1010,7 @@ export default function CommunicationHub() {
                                   ? 'text-emerald-700 dark:text-emerald-400'
                                   : display.state === 'error'
                                     ? 'text-red-700 dark:text-red-400'
-                                    : display.state === 'configuration_pending'
-                                      ? 'text-amber-700 dark:text-amber-400'
-                                      : 'text-gray-700 dark:text-zinc-300'
+                                    : 'text-gray-700 dark:text-zinc-300'
                               }`}
                             >
                               {display.state === 'connected' ? (
@@ -974,7 +1018,7 @@ export default function CommunicationHub() {
                               ) : display.state === 'error' ? (
                                 <XCircle className="w-3.5 h-3.5 shrink-0" />
                               ) : (
-                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                <Smartphone className="w-3.5 h-3.5 shrink-0" />
                               )}
                               <span>{display.label}</span>
                             </span>
@@ -991,10 +1035,10 @@ export default function CommunicationHub() {
                   </tbody>
                 </table>
               </div>
-            )}
-          </section>
+            </section>
+          )}
 
-          {/* Two Visually Distinct Connection Tabs */}
+          {/* Two Connection Tabs */}
           <div className="space-y-5">
             <div
               role="tablist"
@@ -1010,25 +1054,25 @@ export default function CommunicationHub() {
                 onClick={() => setActiveTab('evolution')}
                 className={`text-left p-4 rounded-2xl border transition-all flex items-start justify-between gap-3 ${
                   activeTab === 'evolution'
-                    ? 'bg-white dark:bg-zinc-900 border-amber-500 dark:border-amber-500 shadow-sm'
+                    ? 'bg-white dark:bg-zinc-900 border-black dark:border-[#D4AF37] shadow-sm'
                     : 'bg-white/70 dark:bg-zinc-900/50 border-gray-200 dark:border-zinc-800 hover:bg-white dark:hover:bg-zinc-900'
                 }`}
               >
                 <div className="space-y-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <ShieldAlert
+                    <Smartphone
                       className={`w-4 h-4 shrink-0 ${
                         activeTab === 'evolution'
-                          ? 'text-amber-600 dark:text-amber-400'
+                          ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-gray-400 dark:text-zinc-500'
                       }`}
                     />
                     <span className="text-sm font-bold text-gray-900 dark:text-white whitespace-nowrap">
-                      Evolution API
+                      WhatsApp (Evolution API)
                     </span>
                   </div>
                   <p className="text-xs text-gray-500 dark:text-zinc-400">
-                    Conexão não oficial · {evolutionSummary.label}
+                    Conexão rápida por QR Code ou código · {evolutionSummary.label}
                   </p>
                 </div>
                 <span className="text-xs font-mono tabular-nums text-gray-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
@@ -1080,13 +1124,15 @@ export default function CommunicationHub() {
                   channels={evolutionChannels}
                   permissions={overview.permissions}
                   storage={overview.storage}
+                  termsAcceptance={overview.evolutionTermsAcceptance ?? null}
                   busyActionKey={busyActionKey}
                   ephemeralConnectByChannel={ephemeralConnectByChannel}
                   diagnosticsByChannel={diagnosticsByChannel}
                   onClearEphemeralConnect={clearEphemeralConnect}
                   onClearDiagnostics={clearDiagnostics}
+                  onAcceptTerms={handleAcceptEvolutionTerms}
+                  onQuickConnectNewChannel={handleQuickConnectNewChannel}
                   onCreateChannel={handleCreateChannel}
-                  onAcceptRisk={handleAcceptEvolutionRisk}
                   onConnectChannel={handleConnectChannel}
                   onReconnectChannel={handleReconnectChannel}
                   onDiagnoseChannel={handleDiagnoseChannel}

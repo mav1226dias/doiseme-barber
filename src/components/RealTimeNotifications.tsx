@@ -10,12 +10,24 @@ export default function RealTimeNotifications() {
   const [lastNotification, setLastNotification] = useState<any>(null);
 
   useEffect(() => {
-    // Request notification permission on mount
-    if ("Notification" in window && Notification.permission === "default") {
-      Notification.requestPermission();
+    // Request notification permission on mount safely
+    try {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+        const req = Notification.requestPermission?.();
+        if (req && typeof req.catch === 'function') {
+          req.catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore permission errors in restricted iframes
     }
 
-    const token = localStorage.getItem('token');
+    let token: string | null = null;
+    try {
+      token = localStorage.getItem('token');
+    } catch {
+      token = null;
+    }
     if (!token) return;
 
     // Decode barbershopId from token

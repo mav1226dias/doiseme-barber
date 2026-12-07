@@ -97,6 +97,15 @@ export interface CommChannelPublicView {
   updated_at: string;
 }
 
+export interface EvolutionTermsAcceptanceStatus {
+  accepted: boolean;
+  acceptedAt: string | null;
+  acceptedByUserId: string | null;
+  acceptedByEmail: string | null;
+  acceptedByRole: string | null;
+  version: string;
+}
+
 export interface CommunicationOverview {
   organizationId: string;
   permissions: CommPermissions;
@@ -105,6 +114,7 @@ export interface CommunicationOverview {
   storage: StorageBackendStatus;
   providers: ProviderOverviewItem[];
   channels: CommChannelPublicView[];
+  evolutionTermsAcceptance?: EvolutionTermsAcceptanceStatus;
   foundationNotice: string;
 }
 
@@ -790,7 +800,7 @@ export function formatDateTimePtBr(iso: string | null | undefined): string {
 }
 
 export function getProviderShortLabel(provider: CommProvider): string {
-  return provider === 'evolution' ? 'Evolution API (Não oficial)' : 'WhatsApp Oficial (Meta)';
+  return provider === 'evolution' ? 'WhatsApp (Evolution API)' : 'WhatsApp Oficial (Meta)';
 }
 
 /**
@@ -811,6 +821,26 @@ export const communicationApi = {
   async createChannel(payload: CreateChannelPayload): Promise<CommChannelPublicView> {
     const { data } = await api.post<unknown>('/comm/channels', payload);
     return assertObjectField<CommChannelPublicView>(data, 'channel', 'cadastrar canal');
+  },
+
+  async getEvolutionTermsAcceptance(): Promise<EvolutionTermsAcceptanceStatus> {
+    const { data } = await api.get<unknown>('/comm/evolution/terms-acceptance');
+    return assertObjectField<EvolutionTermsAcceptanceStatus>(
+      data,
+      'terms',
+      'consultar aceite dos termos de uso'
+    );
+  },
+
+  async acceptEvolutionTerms(): Promise<EvolutionTermsAcceptanceStatus> {
+    const { data } = await api.post<unknown>('/comm/evolution/terms-acceptance', {
+      accepted: true
+    });
+    return assertObjectField<EvolutionTermsAcceptanceStatus>(
+      data,
+      'terms',
+      'registrar aceite dos termos de uso'
+    );
   },
 
   async acceptEvolutionRisk(channelId: string): Promise<CommChannelPublicView> {

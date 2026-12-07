@@ -436,6 +436,7 @@ export default function AdminLayout() {
           items: [
             { path: '/admin/agenda', icon: Calendar, label: 'Minha Agenda' },
             { path: '/admin/clients', icon: Users, label: `Meus ${currentPreset.terms.clientPlural}` },
+            { path: '/admin/comunicacao', icon: MessageSquare, label: 'Central de Comunicação' },
             { path: '/admin/comissoes', icon: Wallet, label: 'Minhas Comissões' }
           ]
         }

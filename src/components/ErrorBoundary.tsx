@@ -27,10 +27,31 @@ class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       return (
-        <div className="p-8 bg-red-100 text-red-900 min-h-screen">
-          <h1 className="text-2xl font-bold mb-4">A aplicação encontrou um erro:</h1>
-          <p className="font-mono bg-white p-4 rounded shadow">{this.state.errorMsg}</p>
-          <button className="mt-4 px-4 py-2 bg-red-600 text-white rounded" onClick={() => window.location.href = '/'}>Voltar ao Início</button>
+        <div className="p-6 sm:p-8 bg-zinc-950 text-zinc-100 min-h-screen flex flex-col items-center justify-center">
+          <div className="max-w-lg w-full bg-zinc-900 border border-red-500/30 rounded-2xl p-6 space-y-4">
+            <h1 className="text-xl font-bold text-red-400">A aplicação encontrou um erro inesperado</h1>
+            <p className="font-mono text-xs bg-black/60 border border-white/10 p-3.5 rounded-xl text-zinc-200 break-words">
+              {this.state.errorMsg || 'Erro de renderização'}
+            </p>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                className="px-4 py-2 bg-[#D4AF37] text-black text-sm font-bold rounded-xl hover:bg-[#e5c24f]"
+                onClick={() => window.location.reload()}
+              >
+                Recarregar Página
+              </button>
+              <button
+                type="button"
+                className="px-4 py-2 bg-white/10 text-white text-sm font-semibold rounded-xl hover:bg-white/15"
+                onClick={() => {
+                  window.location.href = '/';
+                }}
+              >
+                Voltar ao Início
+              </button>
+            </div>
+          </div>
         </div>
       );
     }

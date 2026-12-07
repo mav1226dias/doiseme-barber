@@ -7,7 +7,12 @@ export function BusinessConfigProvider({ children }: { children: React.ReactNode
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   const fetchCurrentConfig = useCallback(async () => {
-    const token = localStorage.getItem('token');
+    let token: string | null = null;
+    try {
+      token = localStorage.getItem('token');
+    } catch {
+      token = null;
+    }
     if (!token) {
       setIsLoading(false);
       return;
@@ -41,10 +46,14 @@ export function BusinessConfigProvider({ children }: { children: React.ReactNode
   const setBusinessTypeForShop = useCallback(async (shopId: string, type: string) => {
     const success = await updateShopBusinessType(shopId, type);
     if (success) {
-      // If updating current active shop, immediately apply in state
-      const user = JSON.parse(localStorage.getItem('user') || '{}');
-      if (user?.barbershopId === shopId) {
-        setBusinessType(type);
+      try {
+        // If updating current active shop, immediately apply in state
+        const user = JSON.parse(localStorage.getItem('user') || '{}');
+        if (user?.barbershopId === shopId) {
+          setBusinessType(type);
+        }
+      } catch {
+        // Ignore storage or parse errors in restricted contexts
       }
     }
     return success;

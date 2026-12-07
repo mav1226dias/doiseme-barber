@@ -15,6 +15,7 @@ import Booking from './pages/public/Booking';
 import Storefront from './pages/public/Storefront';
 import DigitalMenu from './pages/public/DigitalMenu';
 import Terms from './pages/public/Terms';
+import CommunicationTerms from './pages/public/CommunicationTerms';
 import Privacy from './pages/public/Privacy';
 import AffiliatePortal from './pages/public/AffiliatePortal';
 import AffiliateSalesPage from './pages/public/AffiliateSalesPage';
@@ -108,7 +109,7 @@ function AdminIndexRoute() {
   return <Dashboard />;
 }
 
-const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api', 'media-kit', 'lash']);
+const RESERVED_ROOT_PREFIXES = new Set(['admin', 'b', 'delivery', 'vendas', 'api', 'media-kit', 'lash', 'termos', 'termos-comunicacao', 'privacidade']);
 
 function LegacyShopSubpathRedirect({ subpath }: { subpath: 'loja' | 'cardapio' }) {
   const { slug } = useParams<{ slug: string }>();
@@ -121,9 +122,9 @@ function LegacyShopSubpathRedirect({ subpath }: { subpath: 'loja' | 'cardapio' }
 
 export default function App() {
   return (
-    <ThemeProvider attribute="class" defaultTheme="light">
-      <Toaster richColors position="top-right" />
-      <ErrorBoundary>
+    <ErrorBoundary>
+      <ThemeProvider attribute="class" defaultTheme="light">
+        <Toaster richColors position="top-right" />
         <BusinessConfigProvider>
           <BrowserRouter>
             <Routes>
@@ -132,6 +133,7 @@ export default function App() {
             <Route path="/delivery" element={<DeliveryLanding />} />
             <Route path="/delivery/vendas" element={<DeliveryLanding />} />
             <Route path="/termos" element={<Terms />} />
+            <Route path="/termos-comunicacao" element={<CommunicationTerms />} />
             <Route path="/privacidade" element={<Privacy />} />
             <Route path="/afiliado" element={<AffiliatePortal />} />
             <Route path="/parceiros" element={<AffiliatePortal />} />
@@ -172,7 +174,7 @@ export default function App() {
               <Route path="packages" element={<Navigate to="/admin/services" replace />} />
               <Route path="profile" element={<RequireOwnerOrMaster><Profile /></RequireOwnerOrMaster>} />
               <Route path="campaigns" element={<RequireOwnerOrMaster><Campaigns /></RequireOwnerOrMaster>} />
-              <Route path="comunicacao" element={<RequireOwnerOrMaster><CommunicationHub /></RequireOwnerOrMaster>} />
+              <Route path="comunicacao" element={<CommunicationHub />} />
               <Route path="notifications" element={<Navigate to="/admin/campaigns" replace />} />
               <Route path="booking-site" element={<Navigate to="/admin/profile" replace />} />
               <Route path="master" element={<RequireMaster><MasterAdmin /></RequireMaster>} />
@@ -196,10 +198,10 @@ export default function App() {
             <Route path="/:slug/loja" element={<LegacyShopSubpathRedirect subpath="loja" />} />
             <Route path="/:slug/cardapio" element={<LegacyShopSubpathRedirect subpath="cardapio" />} />
             <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </BrowserRouter>
-      </BusinessConfigProvider>
+            </Routes>
+          </BrowserRouter>
+        </BusinessConfigProvider>
+      </ThemeProvider>
     </ErrorBoundary>
-    </ThemeProvider>
   );
 }

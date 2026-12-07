@@ -81,6 +81,29 @@ import {
 } from './src/lib/digitalMenu.js';
 import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
 import {
+  DEFAULT_BEAUTY_NICHE,
+  DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT,
+  MAX_SUB_AFFILIATE_COMMISSION_PERCENT,
+  MIN_SUB_AFFILIATE_COMMISSION_PERCENT,
+  buildAffiliateSlotInstanceName,
+  buildMuseLiveReport,
+  clampSubAffiliateCommission,
+  generateLunaCoachingReply,
+  generateLunaInfluencerTurn,
+  generateSecureAffiliatePassword,
+  getAffiliateEvoConfigKey,
+  getAffiliateEvoLogsKey,
+  normalizeAffiliateWhatsAppSlot,
+  slugifyAffiliateCode,
+  validateSubAffiliateCommission,
+  type AffiliateCoachingConfig,
+  type AffiliateWhatsAppSlot,
+  type LunaTrainingNote,
+  type MuseReportSnapshot,
+  type ProposedSubAffiliateData,
+  type SubAffiliateLinkRecord
+} from './src/modules/affiliates/museAffiliateService.js';
+import {
   isValidShowcaseSegment,
   seedShowcaseCommunicationHub,
   seedShowcaseNicheOperationalData
@@ -558,7 +581,8 @@ async function startServer() {
             'https://*.google.com',
             'https://*.googleusercontent.com',
             'https://*.run.app'
-          ]
+          ],
+          upgradeInsecureRequests: IS_PRODUCTION ? [] : null
         }
       },
       strictTransportSecurity: {
@@ -10756,17 +10780,62 @@ async function startServer() {
     }
   });
 
+  // --- SUB-AFFILIATE NETWORK STORAGE HELPERS (ZERO-MIGRATION VIA PLATFORM_SETTINGS) ---
+  const getSubAffiliateLinks = async (parentAffiliateId: string): Promise<SubAffiliateLinkRecord[]> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_sub_links:${parentAffiliateId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const saveSubAffiliateLinks = async (
+    parentAffiliateId: string,
+    links: SubAffiliateLinkRecord[]
+  ): Promise<SubAffiliateLinkRecord[]> => {
+    const dedup = new Map<string, SubAffiliateLinkRecord>();
+    for (const item of links) {
+      if (item?.childAffiliateId) {
+        dedup.set(String(item.childAffiliateId), item);
+      }
+    }
+    const clean = Array.from(dedup.values()).slice(0, 500);
+    await cloudNicheDb.setPlatformSetting(`affiliate_sub_links:${parentAffiliateId}`, JSON.stringify(clean));
+    return clean;
+  };
+
+  const getSubAffiliateParentId = async (childAffiliateId: string): Promise<string | null> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_parent_map:${childAffiliateId}`);
+      return raw ? String(raw).trim() || null : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const canAffiliateManageSubAffiliates = async (affiliate: any): Promise<boolean> => {
+    if (!affiliate?.id) return false;
+    const parentId = await getSubAffiliateParentId(affiliate.id);
+    // Top-level partners (including Muse) manage their own recruited network; child sub-affiliates do not nest further.
+    return !parentId;
+  };
+
   // Affiliate Partner Portal: Dashboard overview, referrals & recurring commissions
   api.get('/affiliate/me', authenticateAffiliate, async (req: any, res) => {
     try {
       const affiliate = req.affiliate;
       await cloudNicheDb.promoteMaturedCommissions();
 
-      const [referrals, commissions, plansMap, clicksMap] = await Promise.all([
+      const [referrals, commissions, plansMap, clicksMap, canManageSubAffiliates, subLinks] = await Promise.all([
         cloudNicheDb.listReferralsByAffiliateId(affiliate.id),
         cloudNicheDb.listAffiliateCommissions(affiliate.id, 300),
         getShopPlansMap(),
-        cloudNicheDb.getAffiliateClicksMap()
+        cloudNicheDb.getAffiliateClicksMap(),
+        canAffiliateManageSubAffiliates(affiliate),
+        getSubAffiliateLinks(affiliate.id)
       ]);
 
       const shopIds = referrals.map((r) => r.shop_id);
@@ -10838,7 +10907,12 @@ async function startServer() {
         referralItems.length > 0 ? Number(((activePaidCount / referralItems.length) * 100).toFixed(1)) : 0;
 
       res.json({
-        affiliate: formatSafeAffiliate(affiliate),
+        affiliate: {
+          ...formatSafeAffiliate(affiliate),
+          canManageSubAffiliates,
+          maxSubAffiliateCommission: MAX_SUB_AFFILIATE_COMMISSION_PERCENT,
+          subAffiliatesCount: subLinks.length
+        },
         metrics: {
           clicksCount,
           uniqueClicks,
@@ -10948,22 +11022,22 @@ async function startServer() {
     createdAt: string;
   }
 
-  const buildDefaultAffiliateInstanceName = (affiliate: any): string => {
-    const safeCode = String(affiliate?.code || 'aff').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 14) || 'aff';
-    const shortId = String(affiliate?.id || '').replace(/[^a-z0-9]/gi, '').slice(-6) || '01';
-    return `doiseme_aff_${safeCode}_${shortId}`;
-  };
+  const resolveRequestSlot = (req: any): AffiliateWhatsAppSlot =>
+    normalizeAffiliateWhatsAppSlot(req?.query?.slot || req?.body?.slot || 'prospecting');
 
-  const getAffiliateEvoConfig = async (affiliate: any): Promise<AffiliateEvoStoredConfig> => {
+  const getAffiliateEvoConfig = async (
+    affiliate: any,
+    slot: AffiliateWhatsAppSlot = 'prospecting'
+  ): Promise<AffiliateEvoStoredConfig> => {
     const fallback: AffiliateEvoStoredConfig = {
       mode: 'platform',
       apiUrl: '',
       apiKey: '',
-      instanceName: buildDefaultAffiliateInstanceName(affiliate),
+      instanceName: buildAffiliateSlotInstanceName(affiliate, slot),
       updatedAt: ''
     };
     try {
-      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_config:${affiliate.id}`);
+      const raw = await cloudNicheDb.getPlatformSetting(getAffiliateEvoConfigKey(affiliate.id, slot));
       if (!raw) return fallback;
       const parsed = JSON.parse(raw);
       return {
@@ -10978,13 +11052,20 @@ async function startServer() {
     }
   };
 
-  const saveAffiliateEvoConfig = async (affiliateId: string, cfg: AffiliateEvoStoredConfig): Promise<void> => {
-    await cloudNicheDb.setPlatformSetting(`affiliate_evo_config:${affiliateId}`, JSON.stringify(cfg));
+  const saveAffiliateEvoConfig = async (
+    affiliateId: string,
+    cfg: AffiliateEvoStoredConfig,
+    slot: AffiliateWhatsAppSlot = 'prospecting'
+  ): Promise<void> => {
+    await cloudNicheDb.setPlatformSetting(getAffiliateEvoConfigKey(affiliateId, slot), JSON.stringify(cfg));
   };
 
-  const getAffiliateEvoLogs = async (affiliateId: string): Promise<AffiliateEvoDispatchLog[]> => {
+  const getAffiliateEvoLogs = async (
+    affiliateId: string,
+    slot: AffiliateWhatsAppSlot = 'prospecting'
+  ): Promise<AffiliateEvoDispatchLog[]> => {
     try {
-      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_logs:${affiliateId}`);
+      const raw = await cloudNicheDb.getPlatformSetting(getAffiliateEvoLogsKey(affiliateId, slot));
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.slice(0, 30) : [];
@@ -10993,20 +11074,28 @@ async function startServer() {
     }
   };
 
-  const appendAffiliateEvoLogs = async (affiliateId: string, entries: AffiliateEvoDispatchLog[]): Promise<AffiliateEvoDispatchLog[]> => {
-    const existing = await getAffiliateEvoLogs(affiliateId);
+  const appendAffiliateEvoLogs = async (
+    affiliateId: string,
+    entries: AffiliateEvoDispatchLog[],
+    slot: AffiliateWhatsAppSlot = 'prospecting'
+  ): Promise<AffiliateEvoDispatchLog[]> => {
+    const existing = await getAffiliateEvoLogs(affiliateId, slot);
     const merged = [...entries, ...existing].slice(0, 30);
-    await cloudNicheDb.setPlatformSetting(`affiliate_evo_logs:${affiliateId}`, JSON.stringify(merged));
+    await cloudNicheDb.setPlatformSetting(getAffiliateEvoLogsKey(affiliateId, slot), JSON.stringify(merged));
     return merged;
   };
 
-  const resolveAffiliateEvoRuntime = async (affiliate: any) => {
-    const stored = await getAffiliateEvoConfig(affiliate);
+  const resolveAffiliateEvoRuntime = async (
+    affiliate: any,
+    slot: AffiliateWhatsAppSlot = 'prospecting'
+  ) => {
+    const stored = await getAffiliateEvoConfig(affiliate, slot);
     const platformCfg = await resolveEvolutionConfig();
     const platformAvailable = Boolean(platformCfg.apiUrl && platformCfg.apiKey);
 
     if (stored.mode === 'custom') {
       return {
+        slot,
         stored,
         platformAvailable,
         runtimeConfig: {
@@ -11019,6 +11108,7 @@ async function startServer() {
     }
 
     return {
+      slot,
       stored,
       platformAvailable,
       runtimeConfig: platformCfg,
@@ -11032,13 +11122,378 @@ async function startServer() {
     return `${key.slice(0, 4)}${'•'.repeat(Math.min(12, key.length - 6))}${key.slice(-2)}`;
   };
 
+  const getAffiliateCoachingConfig = async (affiliateId: string): Promise<AffiliateCoachingConfig> => {
+    try {
+      const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_luna_coaching:${affiliateId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          museReportPhone: String(parsed?.museReportPhone || '').replace(/\D/g, '').slice(0, 20),
+          autoReplyCoaching: parsed?.autoReplyCoaching !== false,
+          autoCreateAffiliatesByLuna: Boolean(parsed?.autoCreateAffiliatesByLuna),
+          defaultSubAffiliateCommission: clampSubAffiliateCommission(
+            parsed?.defaultSubAffiliateCommission ?? DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT,
+            DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT
+          ),
+          trainingNotes: Array.isArray(parsed?.trainingNotes)
+            ? parsed.trainingNotes
+                .filter((n: any) => n && typeof n.instruction === 'string' && n.instruction.trim())
+                .slice(-30)
+            : [],
+          reportsHistory: Array.isArray(parsed?.reportsHistory) ? parsed.reportsHistory.slice(0, 20) : [],
+          processedCoachingMessageIds: Array.isArray(parsed?.processedCoachingMessageIds)
+            ? parsed.processedCoachingMessageIds.map(String).slice(-250)
+            : [],
+          updatedAt: String(parsed?.updatedAt || new Date().toISOString())
+        };
+      }
+    } catch {
+      // Fallback to default coaching config
+    }
+
+    return {
+      museReportPhone: '',
+      autoReplyCoaching: true,
+      autoCreateAffiliatesByLuna: false,
+      defaultSubAffiliateCommission: DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT,
+      trainingNotes: [],
+      reportsHistory: [],
+      processedCoachingMessageIds: [],
+      updatedAt: new Date().toISOString()
+    };
+  };
+
+  const saveAffiliateCoachingConfig = async (
+    affiliateId: string,
+    cfg: AffiliateCoachingConfig
+  ): Promise<AffiliateCoachingConfig> => {
+    const next: AffiliateCoachingConfig = {
+      ...cfg,
+      museReportPhone: String(cfg.museReportPhone || '').replace(/\D/g, '').slice(0, 20),
+      defaultSubAffiliateCommission: clampSubAffiliateCommission(
+        cfg.defaultSubAffiliateCommission,
+        DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT
+      ),
+      trainingNotes: (cfg.trainingNotes || []).slice(-30),
+      reportsHistory: (cfg.reportsHistory || []).slice(0, 20),
+      processedCoachingMessageIds: Array.from(
+        new Set((cfg.processedCoachingMessageIds || []).filter(Boolean))
+      ).slice(-250),
+      updatedAt: new Date().toISOString()
+    };
+    await cloudNicheDb.setPlatformSetting(`affiliate_evo_luna_coaching:${affiliateId}`, JSON.stringify(next));
+    return next;
+  };
+
+  const createSubAffiliateForParent = async (
+    parentAffiliate: any,
+    input: {
+      name: string;
+      email: string;
+      password?: string;
+      phoneWhatsapp?: string;
+      pixKey?: string;
+      code?: string;
+      commissionPercent?: number;
+      niche?: string;
+      notes?: string;
+      sourcePhone?: string | null;
+    },
+    createdBy: 'muse' | 'luna' | 'evolution',
+    originHint?: string
+  ): Promise<{
+    ok: boolean;
+    statusCode?: number;
+    error?: string;
+    affiliate?: any;
+    createdBy?: 'muse' | 'luna' | 'evolution';
+    temporaryPassword?: string;
+    urls?: { referralUrl: string; lashSalesUrl: string; portalUrl: string };
+  }> => {
+    const allowed = await canAffiliateManageSubAffiliates(parentAffiliate);
+    if (!allowed) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'Apenas parceiros gestores podem criar e gerenciar novos afiliados.'
+      };
+    }
+
+    const cleanName = sanitizePlainText(String(input.name || ''), 120);
+    const cleanEmail = String(input.email || '').trim().toLowerCase();
+    if (!cleanName || cleanName.length < 2) {
+      return { ok: false, statusCode: 400, error: 'Informe o nome completo do novo afiliado.' };
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, statusCode: 400, error: 'Informe um e-mail válido para o novo afiliado.' };
+    }
+
+    const commCheck = validateSubAffiliateCommission(
+      input.commissionPercent ?? DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT
+    );
+    if (!commCheck.valid) {
+      return { ok: false, statusCode: 400, error: commCheck.error };
+    }
+
+    const existingEmail = await cloudNicheDb.getAffiliateByEmail(cleanEmail);
+    if (existingEmail) {
+      return { ok: false, statusCode: 400, error: 'Já existe um afiliado cadastrado com este e-mail.' };
+    }
+
+    // Generate clean unique slug code
+    let candidateCode = slugifyAffiliateCode(input.code || cleanName, 'beleza');
+    if (RESERVED_SLUGS.has(candidateCode)) {
+      candidateCode = `${candidateCode}-pro`;
+    }
+    let attempt = 0;
+    while (attempt < 8) {
+      const existingCode = await cloudNicheDb.getAffiliateByCode(candidateCode);
+      if (!existingCode && !RESERVED_SLUGS.has(candidateCode)) break;
+      attempt += 1;
+      candidateCode = `${slugifyAffiliateCode(input.code || cleanName, 'beleza').slice(0, 18)}-${nodeCrypto.randomBytes(2).toString('hex')}`;
+    }
+
+    const rawPassword = String(input.password || '').trim() || generateSecureAffiliatePassword();
+    const pwdCheck = validatePasswordStrength(rawPassword);
+    if (!pwdCheck.valid) {
+      return { ok: false, statusCode: 400, error: pwdCheck.error };
+    }
+
+    const passwordHash = await bcrypt.hash(rawPassword, 12);
+    const cleanNiche = sanitizePlainText(String(input.niche || DEFAULT_BEAUTY_NICHE), 80) || DEFAULT_BEAUTY_NICHE;
+    const userNote = sanitizePlainText(String(input.notes || ''), 340, true);
+    const taggedNotes = `[Rede: ${parentAffiliate.code} · criado por ${createdBy}]${userNote ? ` ${userNote}` : ''}`;
+
+    const created = await cloudNicheDb.createAffiliate({
+      id: `aff_${nodeCrypto.randomUUID()}`,
+      name: cleanName,
+      email: cleanEmail,
+      password_hash: passwordHash,
+      phone_whatsapp: input.phoneWhatsapp ? sanitizePlainText(input.phoneWhatsapp, 30) : null,
+      pix_key: input.pixKey ? sanitizePlainText(input.pixKey, 150) : null,
+      code: candidateCode,
+      commission_rate: Number((commCheck.commissionPercent / 100).toFixed(4)),
+      niche: cleanNiche,
+      notes: taggedNotes,
+      active: 1
+    });
+
+    const existingLinks = await getSubAffiliateLinks(parentAffiliate.id);
+    await saveSubAffiliateLinks(parentAffiliate.id, [
+      {
+        childAffiliateId: created.id,
+        createdBy,
+        createdAt: new Date().toISOString(),
+        sourcePhone: input.sourcePhone ? normalizeWhatsAppNumber(input.sourcePhone) : null,
+        notes: userNote || null
+      },
+      ...existingLinks
+    ]);
+    await cloudNicheDb.setPlatformSetting(`affiliate_parent_map:${created.id}`, String(parentAffiliate.id));
+
+    const cleanOrigin =
+      originHint && /^https?:\/\//i.test(originHint)
+        ? originHint.replace(/\/+$/, '')
+        : 'https://doisemepro.vercel.app';
+
+    return {
+      ok: true,
+      affiliate: formatSafeAffiliate(created),
+      createdBy,
+      temporaryPassword: rawPassword,
+      urls: {
+        referralUrl: `${cleanOrigin}/r/${created.code}`,
+        lashSalesUrl: `${cleanOrigin}/lash/${created.code}`,
+        portalUrl: `${cleanOrigin}/afiliado`
+      }
+    };
+  };
+
+  const buildSubAffiliateNetworkReport = async (parentAffiliate: any) => {
+    await cloudNicheDb.promoteMaturedCommissions();
+    const [subLinks, allAffiliates, allReferrals, allCommissions, clicksMap, plansMap] = await Promise.all([
+      getSubAffiliateLinks(parentAffiliate.id),
+      cloudNicheDb.listAffiliates(),
+      cloudNicheDb.listAllReferrals(),
+      cloudNicheDb.listAffiliateCommissions(undefined, 2000),
+      cloudNicheDb.getAffiliateClicksMap(),
+      getShopPlansMap()
+    ]);
+
+    const linkByChildId = new Map<string, SubAffiliateLinkRecord>();
+    for (const link of subLinks) {
+      linkByChildId.set(link.childAffiliateId, link);
+    }
+
+    const childAffiliates = allAffiliates.filter((a) => linkByChildId.has(a.id));
+    const childIdSet = new Set(childAffiliates.map((a) => a.id));
+
+    const childReferrals = allReferrals.filter((r) => childIdSet.has(r.affiliate_id));
+    const childCommissions = allCommissions.filter((c) => childIdSet.has(c.affiliate_id));
+
+    const shopIds = Array.from(
+      new Set([
+        ...childReferrals.map((r) => r.shop_id),
+        ...childCommissions.map((c) => c.shop_id)
+      ].filter(Boolean))
+    );
+
+    let shopsList: any[] = [];
+    if (shopIds.length > 0) {
+      const { data: shopsData, error: shopsErr } = await supabase
+        .from('barbershops')
+        .select('id, name, segment, plan_id, is_blocked, expires_at, created_at')
+        .in('id', shopIds);
+      if (shopsErr) throw shopsErr;
+      shopsList = shopsData || [];
+    }
+    const shopMap = new Map<string, any>(shopsList.map((s) => [s.id, s]));
+    const childNameById = new Map<string, { name: string; code: string }>(
+      childAffiliates.map((a) => [a.id, { name: a.name, code: a.code }])
+    );
+
+    const affiliateReports = childAffiliates.map((child) => {
+      const meta = linkByChildId.get(child.id);
+      const refs = childReferrals.filter((r) => r.affiliate_id === child.id);
+      const comms = childCommissions.filter((c) => c.affiliate_id === child.id);
+      const clickEntry = clicksMap[child.id] || { totalClicks: 0, uniqueClicks: 0, lastClickedAt: null };
+
+      let trialCount = 0;
+      let activePaidCount = 0;
+      for (const r of refs) {
+        const shop = shopMap.get(r.shop_id);
+        const { status } = computeShopSubscriptionStatus(shop, plansMap);
+        if (status === 'trial') trialCount += 1;
+        else if (status === 'active') activePaidCount += 1;
+      }
+
+      const pendingAmount = comms
+        .filter((c) => c.status === 'pending')
+        .reduce((sum, c) => sum + (Number(c.commission_amount) || 0), 0);
+      const availableAmount = comms
+        .filter((c) => c.status === 'available')
+        .reduce((sum, c) => sum + (Number(c.commission_amount) || 0), 0);
+      const paidAmount = comms
+        .filter((c) => c.status === 'paid')
+        .reduce((sum, c) => sum + (Number(c.commission_amount) || 0), 0);
+      const grossSalesAmount = comms
+        .filter((c) => c.status !== 'reversed')
+        .reduce((sum, c) => sum + (Number(c.gross_amount) || 0), 0);
+
+      const safe = formatSafeAffiliate(child);
+      const conversionRate =
+        clickEntry.totalClicks > 0
+          ? Number(((activePaidCount / clickEntry.totalClicks) * 100).toFixed(1))
+          : 0;
+
+      return {
+        ...safe,
+        createdBy: meta?.createdBy || 'muse',
+        linkedAt: meta?.createdAt || safe.createdAt,
+        sourcePhone: meta?.sourcePhone || null,
+        metrics: {
+          clicksCount: clickEntry.totalClicks,
+          uniqueClicks: clickEntry.uniqueClicks,
+          lastClickedAt: clickEntry.lastClickedAt,
+          referralsCount: refs.length,
+          trialCount,
+          activePaidCount,
+          conversionRate,
+          pendingAmount: Number(pendingAmount.toFixed(2)),
+          availableAmount: Number(availableAmount.toFixed(2)),
+          paidAmount: Number(paidAmount.toFixed(2)),
+          totalEarned: Number((pendingAmount + availableAmount + paidAmount).toFixed(2)),
+          grossSalesAmount: Number(grossSalesAmount.toFixed(2))
+        }
+      };
+    });
+
+    affiliateReports.sort((a, b) => {
+      if (b.metrics.totalEarned !== a.metrics.totalEarned) {
+        return b.metrics.totalEarned - a.metrics.totalEarned;
+      }
+      return Date.parse(b.linkedAt || b.createdAt || '') - Date.parse(a.linkedAt || a.createdAt || '');
+    });
+
+    const summary = affiliateReports.reduce(
+      (acc, item) => {
+        acc.totalSubAffiliates += 1;
+        if (item.active) acc.activeSubAffiliates += 1;
+        if (item.createdBy === 'luna') acc.createdByLunaCount += 1;
+        else if (item.createdBy === 'evolution') acc.createdByEvolutionCount += 1;
+        else acc.createdByMuseCount += 1;
+        acc.totalClicks += item.metrics.clicksCount;
+        acc.uniqueClicks += item.metrics.uniqueClicks;
+        acc.totalReferrals += item.metrics.referralsCount;
+        acc.trialCount += item.metrics.trialCount;
+        acc.activePaidCount += item.metrics.activePaidCount;
+        acc.pendingAmount += item.metrics.pendingAmount;
+        acc.availableAmount += item.metrics.availableAmount;
+        acc.paidAmount += item.metrics.paidAmount;
+        acc.totalEarned += item.metrics.totalEarned;
+        acc.totalGrossSales += item.metrics.grossSalesAmount;
+        return acc;
+      },
+      {
+        totalSubAffiliates: 0,
+        activeSubAffiliates: 0,
+        createdByLunaCount: 0,
+        createdByMuseCount: 0,
+        createdByEvolutionCount: 0,
+        totalClicks: 0,
+        uniqueClicks: 0,
+        totalReferrals: 0,
+        trialCount: 0,
+        activePaidCount: 0,
+        pendingAmount: 0,
+        availableAmount: 0,
+        paidAmount: 0,
+        totalEarned: 0,
+        totalGrossSales: 0
+      }
+    );
+
+    summary.pendingAmount = Number(summary.pendingAmount.toFixed(2));
+    summary.availableAmount = Number(summary.availableAmount.toFixed(2));
+    summary.paidAmount = Number(summary.paidAmount.toFixed(2));
+    summary.totalEarned = Number(summary.totalEarned.toFixed(2));
+    summary.totalGrossSales = Number(summary.totalGrossSales.toFixed(2));
+
+    const recentCommissions = childCommissions.slice(0, 60).map((c) => {
+      const aff = childNameById.get(c.affiliate_id);
+      const shop = shopMap.get(c.shop_id);
+      return {
+        id: c.id,
+        affiliateId: c.affiliate_id,
+        affiliateName: aff?.name || 'Afiliado',
+        affiliateCode: aff?.code || '',
+        shopName: shop?.name || 'Estabelecimento',
+        planName: c.plan_name,
+        grossAmount: Number(c.gross_amount) || 0,
+        commissionPercent: Math.round((Number(c.commission_rate) || 0) * 100),
+        commissionAmount: Number(c.commission_amount) || 0,
+        status: c.status,
+        createdAt: c.created_at
+      };
+    });
+
+    return {
+      summary,
+      affiliates: affiliateReports,
+      recentCommissions
+    };
+  };
+
   api.get('/affiliate/me/evolution', authenticateAffiliate, async (req: any, res) => {
     try {
-      const [{ stored, platformAvailable, runtimeConfig, instanceName }, logs] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
-        getAffiliateEvoLogs(req.affiliate.id)
+      const slot = resolveRequestSlot(req);
+      const [primaryRuntime, secondaryRuntime, logs] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, slot),
+        resolveAffiliateEvoRuntime(req.affiliate, slot === 'prospecting' ? 'coaching' : 'prospecting'),
+        getAffiliateEvoLogs(req.affiliate.id, slot)
       ]);
 
+      const { stored, platformAvailable, runtimeConfig, instanceName } = primaryRuntime;
       const configured = Boolean(runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName);
       let connectionStatus: 'connected' | 'connecting' | 'disconnected' = 'disconnected';
       let connectedPhone: string | null = null;
@@ -11051,7 +11506,48 @@ async function startServer() {
         reachable = state.reachable;
       }
 
+      // Also check status of the other WhatsApp slot so switcher stays live
+      let otherStatus: 'connected' | 'connecting' | 'disconnected' = 'disconnected';
+      let otherPhone: string | null = null;
+      const otherConfigured = Boolean(
+        secondaryRuntime.runtimeConfig.apiUrl &&
+          secondaryRuntime.runtimeConfig.apiKey &&
+          secondaryRuntime.instanceName
+      );
+      if (otherConfigured) {
+        try {
+          const otherState = await getEvolutionConnectionState(
+            secondaryRuntime.runtimeConfig,
+            secondaryRuntime.instanceName
+          );
+          otherStatus = otherState.connectionStatus;
+          otherPhone = otherState.connectedPhone;
+        } catch {
+          // Non-critical
+        }
+      }
+
+      const slotsSummary = {
+        prospecting:
+          slot === 'prospecting'
+            ? { connectionStatus, connectedPhone, instanceName }
+            : {
+                connectionStatus: otherStatus,
+                connectedPhone: otherPhone,
+                instanceName: secondaryRuntime.instanceName
+              },
+        coaching:
+          slot === 'coaching'
+            ? { connectionStatus, connectedPhone, instanceName }
+            : {
+                connectionStatus: otherStatus,
+                connectedPhone: otherPhone,
+                instanceName: secondaryRuntime.instanceName
+              }
+      };
+
       res.json({
+        slot,
         mode: stored.mode,
         configured,
         platformAvailable,
@@ -11062,7 +11558,8 @@ async function startServer() {
         connectionStatus,
         connectedPhone,
         reachable,
-        logs
+        logs,
+        slotsSummary
       });
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_GET_ERR]', e);
@@ -11072,10 +11569,13 @@ async function startServer() {
 
   api.put('/affiliate/me/evolution/config', authenticateAffiliate, async (req: any, res) => {
     try {
-      const current = await getAffiliateEvoConfig(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const current = await getAffiliateEvoConfig(req.affiliate, slot);
       const nextMode: 'platform' | 'custom' = req.body?.mode === 'custom' ? 'custom' : 'platform';
       const rawInstance = String(req.body?.instanceName || current.instanceName || '').trim();
-      const safeInstance = rawInstance.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || buildDefaultAffiliateInstanceName(req.affiliate);
+      const safeInstance =
+        rawInstance.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) ||
+        buildAffiliateSlotInstanceName(req.affiliate, slot);
 
       let nextApiUrl = current.apiUrl;
       let nextApiKey = current.apiKey;
@@ -11102,10 +11602,11 @@ async function startServer() {
         instanceName: safeInstance,
         updatedAt: new Date().toISOString()
       };
-      await saveAffiliateEvoConfig(req.affiliate.id, saved);
+      await saveAffiliateEvoConfig(req.affiliate.id, saved, slot);
 
       res.json({
         success: true,
+        slot,
         mode: saved.mode,
         instanceName: saved.instanceName,
         apiUrl: saved.mode === 'custom' ? saved.apiUrl : '',
@@ -11119,7 +11620,8 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/test', authenticateAffiliate, async (req: any, res) => {
     try {
-      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, slot);
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey) {
         return res.status(400).json({ ok: false, message: 'Configure a URL e API Key da Evolution API primeiro.' });
       }
@@ -11130,9 +11632,11 @@ async function startServer() {
       const state = await getEvolutionConnectionState(runtimeConfig, instanceName);
       res.json({
         ok: true,
-        message: state.connectionStatus === 'connected'
-          ? 'Servidor Evolution API online e WhatsApp conectado!'
-          : 'Servidor Evolution API autenticado. Conecte o QR Code para iniciar os disparos.',
+        slot,
+        message:
+          state.connectionStatus === 'connected'
+            ? 'Servidor Evolution API online e WhatsApp conectado!'
+            : 'Servidor Evolution API autenticado. Conecte o WhatsApp por código ou QR Code.',
         connectionStatus: state.connectionStatus,
         connectedPhone: state.connectedPhone
       });
@@ -11143,14 +11647,25 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/connect', authenticateAffiliate, async (req: any, res) => {
     try {
-      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, slot);
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey) {
         return res.status(400).json({ error: 'Configure a Evolution API (servidor próprio ou da plataforma) antes de conectar.' });
       }
-      const mode: 'pairing' | 'qr' = req.body?.mode === 'qr' ? 'qr' : (req.body?.mode === 'pairing' ? 'pairing' : ((req.body?.pairingPhone || req.body?.phoneNumber) ? 'pairing' : 'qr'));
-      const rawPhone = typeof req.body?.pairingPhone === 'string'
-        ? req.body.pairingPhone.trim()
-        : (typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber.trim() : '');
+      const mode: 'pairing' | 'qr' =
+        req.body?.mode === 'qr'
+          ? 'qr'
+          : req.body?.mode === 'pairing'
+          ? 'pairing'
+          : req.body?.pairingPhone || req.body?.phoneNumber
+          ? 'pairing'
+          : 'qr';
+      const rawPhone =
+        typeof req.body?.pairingPhone === 'string'
+          ? req.body.pairingPhone.trim()
+          : typeof req.body?.phoneNumber === 'string'
+          ? req.body.phoneNumber.trim()
+          : '';
 
       if (mode === 'pairing' && rawPhone.replace(/\D/g, '').length < 10) {
         return res.status(400).json({ error: 'Informe o número do WhatsApp com DDD (ex: 11999998888) para gerar o código de 8 dígitos.' });
@@ -11168,6 +11683,7 @@ async function startServer() {
       }
       res.json({
         ...result,
+        slot,
         instanceName,
         mode,
         warning:
@@ -11183,11 +11699,12 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/disconnect', authenticateAffiliate, async (req: any, res) => {
     try {
-      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, slot);
       if (runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName) {
         await logoutEvolutionInstance(runtimeConfig, instanceName);
       }
-      res.json({ success: true, connectionStatus: 'disconnected' });
+      res.json({ success: true, slot, connectionStatus: 'disconnected' });
     } catch (e: any) {
       res.status(500).json(safeErrorResponse(e, 'Erro ao desconectar WhatsApp'));
     }
@@ -11195,7 +11712,8 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/send', authenticateAffiliate, async (req: any, res) => {
     try {
-      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, slot);
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
         return res.status(400).json({ error: 'Configure e conecte a Evolution API antes de enviar mensagens.' });
       }
@@ -11222,7 +11740,7 @@ async function startServer() {
         error: sendResult.error,
         createdAt: new Date().toISOString()
       };
-      const logs = await appendAffiliateEvoLogs(req.affiliate.id, [logEntry]);
+      const logs = await appendAffiliateEvoLogs(req.affiliate.id, [logEntry], slot);
 
       if (!sendResult.ok) {
         return res.status(502).json({
@@ -11233,6 +11751,7 @@ async function startServer() {
 
       res.json({
         success: true,
+        slot,
         messageId: sendResult.messageId,
         logs
       });
@@ -11244,7 +11763,8 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/send-batch', authenticateAffiliate, async (req: any, res) => {
     try {
-      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate);
+      const slot = resolveRequestSlot(req);
+      const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, slot);
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
         return res.status(400).json({ error: 'Configure e conecte a Evolution API antes de disparar.' });
       }
@@ -11252,12 +11772,13 @@ async function startServer() {
       const rawContacts = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
       const template = String(req.body?.template || '').trim();
       const baseOrigin = String(req.body?.origin || '').trim().replace(/\/+$/, '');
-      const lashUrl = baseOrigin && /^https?:\/\//i.test(baseOrigin)
-        ? `${baseOrigin}/lash/${req.affiliate.code}`
-        : `https://doisemepro.vercel.app/lash/${req.affiliate.code}`;
+      const lashUrl =
+        baseOrigin && /^https?:\/\//i.test(baseOrigin)
+          ? `${baseOrigin}/lash/${req.affiliate.code}`
+          : `https://doisemepro.vercel.app/lash/${req.affiliate.code}`;
 
       if (rawContacts.length === 0 || rawContacts.length > 25) {
-        return res.status(400).json({ error: 'Envie entre 1 e 25 contatos por lote para manter a conta segura.' });
+        return res.status(400).json({ error: 'Envie entre 1 e 25 contatos por lote.' });
       }
       if (!template || template.length > 4000) {
         return res.status(400).json({ error: 'Informe um texto válido (até 4.000 caracteres).' });
@@ -11309,9 +11830,10 @@ async function startServer() {
         }
       }
 
-      const logs = await appendAffiliateEvoLogs(req.affiliate.id, newLogs);
+      const logs = await appendAffiliateEvoLogs(req.affiliate.id, newLogs, slot);
       res.json({
         success: true,
+        slot,
         total: rawContacts.length,
         sent,
         failed,
@@ -11339,12 +11861,15 @@ async function startServer() {
     stage: string;
     summaryForOwner: string;
     handoffToOwner: boolean;
+    proposedAffiliate?: ProposedSubAffiliateData | null;
+    createdAffiliateCode?: string | null;
     updatedAt: string;
   }
 
   interface AffiliateEvoLunaConfig {
     enabled: boolean;
     autoReplyIncoming: boolean;
+    prospectingMode: 'micro_influencers_beauty' | 'lash_clients';
     offerUrl: string;
     businessType: string;
     customInstructions: string;
@@ -11391,6 +11916,8 @@ async function startServer() {
         return {
           enabled: Boolean(parsed?.enabled),
           autoReplyIncoming: parsed?.autoReplyIncoming !== false,
+          prospectingMode:
+            parsed?.prospectingMode === 'lash_clients' ? 'lash_clients' : 'micro_influencers_beauty',
           offerUrl: typeof parsed?.offerUrl === 'string' && parsed.offerUrl.trim() ? parsed.offerUrl.trim() : defaultOfferUrl,
           businessType: typeof parsed?.businessType === 'string' && parsed.businessType.trim() ? parsed.businessType.trim() : 'lash_design',
           customInstructions: typeof parsed?.customInstructions === 'string' ? parsed.customInstructions.slice(0, 1400) : '',
@@ -11407,6 +11934,7 @@ async function startServer() {
     return {
       enabled: false,
       autoReplyIncoming: true,
+      prospectingMode: 'micro_influencers_beauty',
       offerUrl: defaultOfferUrl,
       businessType: 'lash_design',
       customInstructions: '',
@@ -11431,24 +11959,95 @@ async function startServer() {
     return next;
   };
 
-  // List real WhatsApp conversations from connected Evolution API instance
+  const buildMuseReportSnapshotForAffiliate = async (
+    affiliate: any,
+    originHint?: string
+  ): Promise<MuseReportSnapshot> => {
+    const [prospectingRuntime, luna, coaching, contacts, prospectingLogs, networkReport] = await Promise.all([
+      resolveAffiliateEvoRuntime(affiliate, 'prospecting'),
+      getAffiliateEvoLunaConfig(affiliate, originHint),
+      getAffiliateCoachingConfig(affiliate.id),
+      getAffiliateEvoContacts(affiliate.id),
+      getAffiliateEvoLogs(affiliate.id, 'prospecting'),
+      buildSubAffiliateNetworkReport(affiliate)
+    ]);
+
+    let whatsappConnected = false;
+    let connectedPhone: string | null = null;
+    if (
+      prospectingRuntime.runtimeConfig.apiUrl &&
+      prospectingRuntime.runtimeConfig.apiKey &&
+      prospectingRuntime.instanceName
+    ) {
+      try {
+        const state = await getEvolutionConnectionState(
+          prospectingRuntime.runtimeConfig,
+          prospectingRuntime.instanceName
+        );
+        whatsappConnected = state.connectionStatus === 'connected';
+        connectedPhone = state.connectedPhone;
+      } catch {
+        // Ignore connectivity error in report builder
+      }
+    }
+
+    const insightsList = Object.values(luna.chatInsights || {});
+    const hotLeadsCount = insightsList.filter(
+      (i) => i.handoffToOwner || i.stage === 'sale_accepted' || i.stage === 'hot_handoff' || i.stage === 'negotiating'
+    ).length;
+
+    return {
+      affiliateName: affiliate.name || affiliate.code || 'Parceiro',
+      affiliateCode: affiliate.code || '',
+      prospecting: {
+        whatsappConnected,
+        connectedPhone,
+        totalContacts: contacts.length,
+        pendingContacts: contacts.filter((c) => c.status === 'pending').length,
+        sentContacts: contacts.filter((c) => c.status === 'sent').length,
+        repliedContacts: contacts.filter((c) => c.status === 'replied').length,
+        activeConversations: Math.max(insightsList.length, new Set(prospectingLogs.map((l) => l.phone)).size),
+        hotLeadsCount,
+        messagesSentRecent: prospectingLogs.filter((l) => l.status === 'sent').length,
+        lunaEnabled: luna.enabled,
+        trainingRulesCount: coaching.trainingNotes.length
+      },
+      network: {
+        ...networkReport.summary,
+        topPerformers: networkReport.affiliates.slice(0, 5).map((a) => ({
+          name: a.name,
+          code: a.code,
+          commissionPercent: a.commissionPercent,
+          clicksCount: a.metrics.clicksCount,
+          referralsCount: a.metrics.referralsCount,
+          activePaidCount: a.metrics.activePaidCount,
+          totalEarned: a.metrics.totalEarned
+        }))
+      }
+    };
+  };
+
+  // List real WhatsApp conversations from connected Evolution API instance (supports BOTH WhatsApp 1 & 2!)
   api.get('/affiliate/me/evolution/chats', authenticateAffiliate, async (req: any, res) => {
     try {
+      const slot = resolveRequestSlot(req);
       const [{ runtimeConfig, instanceName }, luna, contacts, logs] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
+        resolveAffiliateEvoRuntime(req.affiliate, slot),
         getAffiliateEvoLunaConfig(req.affiliate),
         getAffiliateEvoContacts(req.affiliate.id),
-        getAffiliateEvoLogs(req.affiliate.id)
+        getAffiliateEvoLogs(req.affiliate.id, slot)
       ]);
 
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
-        return res.json({ chats: [], luna, aiProviderConfigured: hasServerGeminiApiKey() });
+        return res.json({ slot, chats: [], luna, aiProviderConfigured: hasServerGeminiApiKey() });
       }
 
       const fetched = await fetchEvolutionChats(runtimeConfig, instanceName, 50);
       const contactByPhone = new Map<string, AffiliateEvoContact>();
-      for (const c of contacts) {
-        if (c.phone) contactByPhone.set(normalizeWhatsAppNumber(c.phone), c);
+      if (slot === 'prospecting') {
+        for (const c of contacts) {
+          if (c.phone) contactByPhone.set(normalizeWhatsAppNumber(c.phone), c);
+        }
       }
 
       const mergedMap = new Map<string, any>();
@@ -11459,8 +12058,8 @@ async function startServer() {
           ...chat,
           phone: normPhone,
           name: imported?.name && chat.name === chat.phone ? imported.name : chat.name,
-          lunaPaused: luna.pausedPhones.includes(normPhone),
-          lunaInsight: luna.chatInsights[normPhone] || null
+          lunaPaused: slot === 'prospecting' ? luna.pausedPhones.includes(normPhone) : false,
+          lunaInsight: slot === 'prospecting' ? luna.chatInsights[normPhone] || null : null
         });
       }
 
@@ -11477,16 +12076,17 @@ async function startServer() {
           lastMessageFromMe: true,
           lastTimestamp: Date.parse(log.createdAt) || Date.now(),
           unreadCount: 0,
-          lunaPaused: luna.pausedPhones.includes(normPhone),
-          lunaInsight: luna.chatInsights[normPhone] || null
+          lunaPaused: slot === 'prospecting' ? luna.pausedPhones.includes(normPhone) : false,
+          lunaInsight: slot === 'prospecting' ? luna.chatInsights[normPhone] || null : null
         });
       }
 
       const chats = Array.from(mergedMap.values()).sort((a, b) => (b.lastTimestamp || 0) - (a.lastTimestamp || 0));
 
       res.json({
+        slot,
         chats,
-        evolutionError: fetched.ok ? null : (fetched.error || null),
+        evolutionError: fetched.ok ? null : fetched.error || null,
         luna,
         aiProviderConfigured: hasServerGeminiApiKey()
       });
@@ -11496,16 +12096,17 @@ async function startServer() {
     }
   });
 
-  // Load real messages for a specific WhatsApp chat
+  // Load real messages for a specific WhatsApp chat (supports BOTH WhatsApp 1 & 2!)
   api.get('/affiliate/me/evolution/chats/:phone/messages', authenticateAffiliate, async (req: any, res) => {
     try {
+      const slot = resolveRequestSlot(req);
       const normPhone = normalizeWhatsAppNumber(String(req.params.phone || ''));
       if (!normPhone || normPhone.length < 10) {
         return res.status(400).json({ error: 'Número de contato inválido.' });
       }
 
       const [{ runtimeConfig, instanceName }, luna] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
+        resolveAffiliateEvoRuntime(req.affiliate, slot),
         getAffiliateEvoLunaConfig(req.affiliate)
       ]);
 
@@ -11515,11 +12116,12 @@ async function startServer() {
 
       const fetched = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 50);
       res.json({
+        slot,
         phone: normPhone,
         messages: fetched.messages,
-        evolutionError: fetched.ok ? null : (fetched.error || null),
-        lunaPaused: luna.pausedPhones.includes(normPhone),
-        lunaInsight: luna.chatInsights[normPhone] || null
+        evolutionError: fetched.ok ? null : fetched.error || null,
+        lunaPaused: slot === 'prospecting' ? luna.pausedPhones.includes(normPhone) : false,
+        lunaInsight: slot === 'prospecting' ? luna.chatInsights[normPhone] || null : null
       });
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_CHAT_MSGS_ERR]', e);
@@ -11626,9 +12228,13 @@ async function startServer() {
   api.get('/affiliate/me/evolution/luna', authenticateAffiliate, async (req: any, res) => {
     try {
       const origin = typeof req.query?.origin === 'string' ? req.query.origin : undefined;
-      const luna = await getAffiliateEvoLunaConfig(req.affiliate, origin);
+      const [luna, coaching] = await Promise.all([
+        getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateCoachingConfig(req.affiliate.id)
+      ]);
       res.json({
         luna,
+        coaching,
         aiProviderConfigured: hasServerGeminiApiKey()
       });
     } catch (e: any) {
@@ -11651,11 +12257,19 @@ async function startServer() {
             : pausedPhones.filter((x) => x !== p);
         }
       } else if (Array.isArray(req.body?.pausedPhones)) {
-        pausedPhones = req.body.pausedPhones.map((p: any) => normalizeWhatsAppNumber(String(p || ''))).filter(Boolean);
+        pausedPhones = req.body.pausedPhones
+          .map((p: any) => normalizeWhatsAppNumber(String(p || '')))
+          .filter(Boolean);
       }
 
       const rawOfferUrl = typeof req.body?.offerUrl === 'string' ? req.body.offerUrl.trim() : '';
       const safeOfferUrl = rawOfferUrl && /^https?:\/\//i.test(rawOfferUrl) ? rawOfferUrl.slice(0, 300) : current.offerUrl;
+      const nextMode =
+        req.body?.prospectingMode === 'lash_clients'
+          ? 'lash_clients'
+          : req.body?.prospectingMode === 'micro_influencers_beauty'
+          ? 'micro_influencers_beauty'
+          : current.prospectingMode;
 
       const saved = await saveAffiliateEvoLunaConfig(req.affiliate.id, {
         ...current,
@@ -11664,6 +12278,7 @@ async function startServer() {
           typeof req.body?.autoReplyIncoming === 'boolean'
             ? req.body.autoReplyIncoming
             : current.autoReplyIncoming,
+        prospectingMode: nextMode,
         offerUrl: safeOfferUrl,
         businessType:
           typeof req.body?.businessType === 'string' && req.body.businessType.trim()
@@ -11687,7 +12302,76 @@ async function startServer() {
     }
   });
 
-  // Generate (and optionally send) a Luna AI reply for a specific WhatsApp chat
+  // Helper to run a Luna prospecting turn on WhatsApp #1 (injects Muse's coaching trainingNotes!)
+  const runAffiliateProspectingTurn = async (params: {
+    affiliate: any;
+    luna: AffiliateEvoLunaConfig;
+    coaching: AffiliateCoachingConfig;
+    contactName: string;
+    normPhone: string;
+    city?: string | null;
+    notes?: string | null;
+    history: Array<{ role: 'assistant' | 'user'; text: string }>;
+    latestUserMessage: string;
+    origin?: string;
+  }) => {
+    const cleanOrigin =
+      params.origin && /^https?:\/\//i.test(params.origin)
+        ? params.origin.replace(/\/+$/, '')
+        : 'https://doisemepro.vercel.app';
+    const lashSalesUrl = `${cleanOrigin}/lash/${params.affiliate.code}`;
+    const generalSalesUrl = `${cleanOrigin}/r/${params.affiliate.code}`;
+
+    if (params.luna.prospectingMode === 'micro_influencers_beauty') {
+      return await generateLunaInfluencerTurn({
+        contactName: params.contactName,
+        contactPhone: params.normPhone,
+        city: params.city,
+        notes: params.notes,
+        affiliateName: params.affiliate.name || params.affiliate.code || 'Muse',
+        lashSalesUrl,
+        generalSalesUrl,
+        maxCommissionPercent: MAX_SUB_AFFILIATE_COMMISSION_PERCENT,
+        defaultCommissionPercent: params.coaching.defaultSubAffiliateCommission,
+        customInstructions: params.luna.customInstructions,
+        trainingNotes: params.coaching.trainingNotes,
+        history: params.history,
+        latestUserMessage: params.latestUserMessage
+      });
+    }
+
+    const trainedAddon =
+      params.coaching.trainingNotes.length > 0
+        ? `\nTreinamentos recentes:\n${params.coaching.trainingNotes
+            .slice(-10)
+            .map((t) => `- ${t.instruction}`)
+            .join('\n')}`
+        : '';
+
+    const decision = await generateProspectSalesTurn({
+      businessName: params.contactName,
+      businessType: (params.luna.businessType as any) || 'lash_design',
+      city: params.city || null,
+      notes: params.notes || null,
+      offerUrl: params.luna.offerUrl,
+      trialDays: 7,
+      maxDiscountPercent: 20,
+      salesPlaybookPrompt: `${
+        params.luna.customInstructions ||
+        `Você está prospectando profissionais de beleza feminina pelo WhatsApp conectado. Quando a pessoa aceitar testar grátis, envie: ${params.luna.offerUrl}.`
+      }${trainedAddon}`,
+      history: params.history,
+      latestUserMessage: params.latestUserMessage
+    });
+
+    return {
+      ...decision,
+      shouldPauseAutomation: Boolean(decision.shouldPauseAutomation),
+      proposedAffiliate: null as ProposedSubAffiliateData | null
+    };
+  };
+
+  // Generate (and optionally send) a Luna AI reply for a specific WhatsApp #1 chat
   api.post('/affiliate/me/evolution/luna/reply', authenticateAffiliate, async (req: any, res) => {
     try {
       const normPhone = normalizeWhatsAppNumber(String(req.body?.phone || ''));
@@ -11699,14 +12383,15 @@ async function startServer() {
         return res.status(400).json({ error: 'Selecione uma conversa válida.' });
       }
 
-      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
+      const [{ runtimeConfig, instanceName }, luna, coaching, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, 'prospecting'),
         getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateCoachingConfig(req.affiliate.id),
         getAffiliateEvoContacts(req.affiliate.id)
       ]);
 
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
-        return res.status(400).json({ error: 'Configure e conecte a Evolution API primeiro.' });
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API (WhatsApp 1) primeiro.' });
       }
 
       const fetched = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 20);
@@ -11725,40 +12410,76 @@ async function startServer() {
       const latestUserMessage =
         String(req.body?.overridePrompt || '').trim() ||
         lastInbound?.text ||
-        'Oi, tudo bem? Como funciona o sistema de agenda para lash designer?';
+        (luna.prospectingMode === 'micro_influencers_beauty'
+          ? 'Oi, tudo bem? Como funciona a parceria de afiliada para beleza feminina?'
+          : 'Oi, tudo bem? Como funciona o sistema de agenda para beleza feminina?');
 
-      const decision = await generateProspectSalesTurn({
-        businessName: contactRecord?.name || contactName,
-        businessType: (luna.businessType as any) || 'lash_design',
+      const decision = await runAffiliateProspectingTurn({
+        affiliate: req.affiliate,
+        luna,
+        coaching,
+        contactName: contactRecord?.name || contactName,
+        normPhone,
         city: contactRecord?.city || null,
         notes: contactRecord?.notes || null,
-        offerUrl: luna.offerUrl,
-        trialDays: 7,
-        maxDiscountPercent: 20,
-        salesPlaybookPrompt:
-          luna.customInstructions ||
-          `Você está prospectando lash designers e profissionais de beleza pelo WhatsApp conectado. Quando a pessoa aceitar ver a página/demo ou quiser testar grátis, envie o link oficial: ${luna.offerUrl}.`,
         history: historyBeforeLast,
-        latestUserMessage
+        latestUserMessage,
+        origin
       });
+
+      let finalReplyText = decision.reply;
+      let autoCreatedAffiliate: any = null;
+
+      // Auto-create sub-affiliate if Luna detected acceptance + email AND auto-creation is ON
+      if (
+        sendImmediately &&
+        decision.proposedAffiliate?.readyToCreate &&
+        coaching.autoCreateAffiliatesByLuna
+      ) {
+        const createdRes = await createSubAffiliateForParent(
+          req.affiliate,
+          {
+            name: decision.proposedAffiliate.name,
+            email: decision.proposedAffiliate.email,
+            phoneWhatsapp: decision.proposedAffiliate.phoneWhatsapp || normPhone,
+            commissionPercent: clampSubAffiliateCommission(
+              decision.proposedAffiliate.commissionPercent ?? coaching.defaultSubAffiliateCommission,
+              coaching.defaultSubAffiliateCommission
+            ),
+            code: decision.proposedAffiliate.code,
+            niche: decision.proposedAffiliate.niche || DEFAULT_BEAUTY_NICHE,
+            sourcePhone: normPhone
+          },
+          'luna',
+          origin
+        );
+        if (createdRes.ok && createdRes.affiliate && createdRes.urls) {
+          autoCreatedAffiliate = createdRes;
+          finalReplyText = `${decision.reply}\n\n✅ *Seu acesso de afiliada já foi liberado!*\n• Comissão recorrente: *${createdRes.affiliate.commissionPercent}%*\n• Painel: ${createdRes.urls.portalUrl}\n• E-mail: ${createdRes.affiliate.email}\n• Senha provisória: ${createdRes.temporaryPassword}\n• Link Beleza Feminina: ${createdRes.urls.referralUrl}\n• Link Lash Designers: ${createdRes.urls.lashSalesUrl}`;
+        }
+      }
 
       let sentResult: { ok: boolean; messageId?: string; error?: string } | null = null;
       let updatedLuna = luna;
 
       if (sendImmediately) {
-        sentResult = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, decision.reply);
-        await appendAffiliateEvoLogs(req.affiliate.id, [
-          {
-            id: nodeCrypto.randomUUID(),
-            phone: normPhone,
-            recipientName: `${contactName} (Luna IA)`,
-            preview: decision.reply.slice(0, 120),
-            status: sentResult.ok ? 'sent' : 'failed',
-            messageId: sentResult.messageId,
-            error: sentResult.error,
-            createdAt: new Date().toISOString()
-          }
-        ]);
+        sentResult = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, finalReplyText);
+        await appendAffiliateEvoLogs(
+          req.affiliate.id,
+          [
+            {
+              id: nodeCrypto.randomUUID(),
+              phone: normPhone,
+              recipientName: `${contactName} (Luna IA)`,
+              preview: finalReplyText.slice(0, 120),
+              status: sentResult.ok ? 'sent' : 'failed',
+              messageId: sentResult.messageId,
+              error: sentResult.error,
+              createdAt: new Date().toISOString()
+            }
+          ],
+          'prospecting'
+        );
 
         if (!sentResult.ok) {
           return res.status(502).json({
@@ -11784,6 +12505,8 @@ async function startServer() {
               stage: decision.stage,
               summaryForOwner: decision.summaryForOwner,
               handoffToOwner: decision.handoffToOwner,
+              proposedAffiliate: autoCreatedAffiliate ? null : decision.proposedAffiliate || null,
+              createdAffiliateCode: autoCreatedAffiliate?.affiliate?.code || null,
               updatedAt: new Date().toISOString()
             }
           }
@@ -11793,7 +12516,8 @@ async function startServer() {
       res.json({
         success: true,
         sent: Boolean(sentResult?.ok),
-        decision,
+        decision: { ...decision, reply: finalReplyText },
+        createdAffiliate: autoCreatedAffiliate?.affiliate || null,
         luna: updatedLuna
       });
     } catch (e: any) {
@@ -11802,13 +12526,14 @@ async function startServer() {
     }
   });
 
-  // Safe auto-reply sync tick: answers unanswered incoming chats while Luna is enabled
+  // Safe auto-reply sync tick for WhatsApp #1: answers unanswered incoming chats while Luna is enabled
   api.post('/affiliate/me/evolution/luna/sync', authenticateAffiliate, async (req: any, res) => {
     try {
       const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
-      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
+      const [{ runtimeConfig, instanceName }, luna, coaching, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, 'prospecting'),
         getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateCoachingConfig(req.affiliate.id),
         getAffiliateEvoContacts(req.affiliate.id)
       ]);
 
@@ -11845,7 +12570,7 @@ async function startServer() {
       const pausedSet = new Set(luna.pausedPhones);
       const nextInsights = { ...luna.chatInsights };
       const newLogs: AffiliateEvoDispatchLog[] = [];
-      const replies: Array<{ phone: string; name: string; reply: string; stage: string }> = [];
+      const replies: Array<{ phone: string; name: string; reply: string; stage: string; createdAffiliateCode?: string }> = [];
 
       let processed = 0;
       for (const chat of fetchedChats.chats) {
@@ -11872,27 +12597,52 @@ async function startServer() {
         }));
 
         try {
-          const decision = await generateProspectSalesTurn({
-            businessName: contactRecord?.name || chat.name || normPhone,
-            businessType: (luna.businessType as any) || 'lash_design',
+          const decision = await runAffiliateProspectingTurn({
+            affiliate: req.affiliate,
+            luna,
+            coaching,
+            contactName: contactRecord?.name || chat.name || normPhone,
+            normPhone,
             city: contactRecord?.city || null,
             notes: contactRecord?.notes || null,
-            offerUrl: luna.offerUrl,
-            trialDays: 7,
-            maxDiscountPercent: 20,
-            salesPlaybookPrompt:
-              luna.customInstructions ||
-              `Você está prospectando lash designers e profissionais de beleza pelo WhatsApp conectado. Quando a pessoa aceitar ver a página/demo ou quiser testar grátis, envie o link oficial: ${luna.offerUrl}.`,
             history,
-            latestUserMessage: latestMsg.text
+            latestUserMessage: latestMsg.text,
+            origin
           });
 
-          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, decision.reply);
+          let replyText = decision.reply;
+          let createdCode: string | undefined;
+
+          if (decision.proposedAffiliate?.readyToCreate && coaching.autoCreateAffiliatesByLuna) {
+            const createdRes = await createSubAffiliateForParent(
+              req.affiliate,
+              {
+                name: decision.proposedAffiliate.name,
+                email: decision.proposedAffiliate.email,
+                phoneWhatsapp: decision.proposedAffiliate.phoneWhatsapp || normPhone,
+                commissionPercent: clampSubAffiliateCommission(
+                  decision.proposedAffiliate.commissionPercent ?? coaching.defaultSubAffiliateCommission,
+                  coaching.defaultSubAffiliateCommission
+                ),
+                code: decision.proposedAffiliate.code,
+                niche: decision.proposedAffiliate.niche || DEFAULT_BEAUTY_NICHE,
+                sourcePhone: normPhone
+              },
+              'luna',
+              origin
+            );
+            if (createdRes.ok && createdRes.affiliate && createdRes.urls) {
+              createdCode = createdRes.affiliate.code;
+              replyText = `${decision.reply}\n\n✅ *Seu acesso de afiliada já foi liberado!*\n• Comissão recorrente: *${createdRes.affiliate.commissionPercent}%*\n• Painel: ${createdRes.urls.portalUrl}\n• E-mail: ${createdRes.affiliate.email}\n• Senha provisória: ${createdRes.temporaryPassword}\n• Link Beleza Feminina: ${createdRes.urls.referralUrl}\n• Link Lash Designers: ${createdRes.urls.lashSalesUrl}`;
+            }
+          }
+
+          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, replyText);
           newLogs.push({
             id: nodeCrypto.randomUUID(),
             phone: normPhone,
             recipientName: `${chat.name || normPhone} (Luna Auto)`,
-            preview: decision.reply.slice(0, 120),
+            preview: replyText.slice(0, 120),
             status: sendRes.ok ? 'sent' : 'failed',
             messageId: sendRes.messageId,
             error: sendRes.error,
@@ -11909,13 +12659,16 @@ async function startServer() {
               stage: decision.stage,
               summaryForOwner: decision.summaryForOwner,
               handoffToOwner: decision.handoffToOwner,
+              proposedAffiliate: createdCode ? null : decision.proposedAffiliate || null,
+              createdAffiliateCode: createdCode || null,
               updatedAt: new Date().toISOString()
             };
             replies.push({
               phone: normPhone,
               name: chat.name || normPhone,
-              reply: decision.reply,
-              stage: decision.stage
+              reply: replyText,
+              stage: decision.stage,
+              createdAffiliateCode: createdCode
             });
 
             if (contactRecord) {
@@ -11928,7 +12681,7 @@ async function startServer() {
       }
 
       if (newLogs.length > 0) {
-        await appendAffiliateEvoLogs(req.affiliate.id, newLogs);
+        await appendAffiliateEvoLogs(req.affiliate.id, newLogs, 'prospecting');
       }
       if (replies.length > 0) {
         await saveAffiliateEvoContacts(req.affiliate.id, contacts);
@@ -11954,16 +12707,17 @@ async function startServer() {
     }
   });
 
-  // Launch Luna first-contact outreach for selected uploaded contacts (only when Luna is ON)
+  // Launch Luna first-contact outreach for selected uploaded contacts on WhatsApp #1
   api.post('/affiliate/me/evolution/luna/outreach', authenticateAffiliate, async (req: any, res) => {
     try {
       const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
       const contactIds: string[] = Array.isArray(req.body?.contactIds) ? req.body.contactIds.map(String) : [];
       const customTemplate = typeof req.body?.template === 'string' ? req.body.template.trim() : '';
 
-      const [{ runtimeConfig, instanceName }, luna, contacts] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate),
+      const [{ runtimeConfig, instanceName }, luna, coaching, contacts] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, 'prospecting'),
         getAffiliateEvoLunaConfig(req.affiliate, origin),
+        getAffiliateCoachingConfig(req.affiliate.id),
         getAffiliateEvoContacts(req.affiliate.id)
       ]);
 
@@ -11971,7 +12725,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Ative a IA Luna antes de iniciar o disparo pela Luna.' });
       }
       if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
-        return res.status(400).json({ error: 'Configure e conecte a Evolution API primeiro.' });
+        return res.status(400).json({ error: 'Configure e conecte a Evolution API (WhatsApp 1) primeiro.' });
       }
 
       const selected = contacts
@@ -11983,7 +12737,9 @@ async function startServer() {
       }
 
       const defaultLunaOpener =
-        'Oi {nome}, tudo bem? Sou a Luna, assistente do Marcus 😊 Vi seu trabalho com cílios e fiquei curiosa: quando alguma cliente chama no WhatsApp à noite ou enquanto você está atendendo com as mãos ocupadas na pinça, quem consegue responder por aí?';
+        luna.prospectingMode === 'micro_influencers_beauty'
+          ? `Oi {nome}, tudo bem? Sou a Luna, da equipe do ${req.affiliate.name || 'Muse'} 😊 Acompanhei seu trabalho no nicho de beleza feminina e estamos selecionando microinfluenciadoras para uma parceria com até ${MAX_SUB_AFFILIATE_COMMISSION_PERCENT}% de comissão recorrente indicando o DoisemePRO (sistema de agenda 24h com WhatsApp automático para lash, nails, salão e estética). Você já trabalha com divulgação de ferramentas para profissionais da área?`
+          : 'Oi {nome}, tudo bem? Sou a Luna 😊 Vi seu trabalho no nicho de beleza feminina e fiquei curiosa: quando alguma cliente chama no WhatsApp fora do horário ou enquanto você está atendendo com as mãos ocupadas, quem consegue responder por aí?';
 
       const templateToUse = customTemplate || defaultLunaOpener;
       const newLogs: AffiliateEvoDispatchLog[] = [];
@@ -11997,6 +12753,7 @@ async function startServer() {
           .replace(/\{nome\}/gi, firstName)
           .replace(/\{nome_completo\}/gi, c.name)
           .replace(/\{cidade\}/gi, c.city || 'sua região')
+          .replace(/\{comissao\}/gi, `${coaching.defaultSubAffiliateCommission}%`)
           .replace(/\{link\}/gi, luna.offerUrl);
 
         const result = await sendEvolutionTextMessage(runtimeConfig, instanceName, c.phone, messageText);
@@ -12025,7 +12782,7 @@ async function startServer() {
       }
 
       const [logs, savedContacts] = await Promise.all([
-        appendAffiliateEvoLogs(req.affiliate.id, newLogs),
+        appendAffiliateEvoLogs(req.affiliate.id, newLogs, 'prospecting'),
         saveAffiliateEvoContacts(req.affiliate.id, contacts)
       ]);
 
@@ -12040,6 +12797,755 @@ async function startServer() {
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_LUNA_OUTREACH_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao disparar contatos pela Luna'));
+    }
+  });
+
+  // --- WHATSAPP #2: CENTRAL LUNA <-> MUSE (REPORTS, COACHING & COMMANDS) ---
+  api.get('/affiliate/me/evolution/coaching', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.query?.origin === 'string' ? req.query.origin : undefined;
+      const [coaching, reportSnapshot] = await Promise.all([
+        getAffiliateCoachingConfig(req.affiliate.id),
+        buildMuseReportSnapshotForAffiliate(req.affiliate, origin)
+      ]);
+      res.json({
+        coaching,
+        reportSnapshot,
+        reportText: buildMuseLiveReport(reportSnapshot)
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_COACHING_GET_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar central de relatórios e treinamento da Luna'));
+    }
+  });
+
+  api.put('/affiliate/me/evolution/coaching', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const current = await getAffiliateCoachingConfig(req.affiliate.id);
+      const nextComm =
+        req.body?.defaultSubAffiliateCommission !== undefined
+          ? clampSubAffiliateCommission(req.body.defaultSubAffiliateCommission, current.defaultSubAffiliateCommission)
+          : current.defaultSubAffiliateCommission;
+
+      const saved = await saveAffiliateCoachingConfig(req.affiliate.id, {
+        ...current,
+        museReportPhone:
+          typeof req.body?.museReportPhone === 'string'
+            ? normalizeWhatsAppNumber(req.body.museReportPhone)
+            : current.museReportPhone,
+        autoReplyCoaching:
+          typeof req.body?.autoReplyCoaching === 'boolean'
+            ? req.body.autoReplyCoaching
+            : current.autoReplyCoaching,
+        autoCreateAffiliatesByLuna:
+          typeof req.body?.autoCreateAffiliatesByLuna === 'boolean'
+            ? req.body.autoCreateAffiliatesByLuna
+            : current.autoCreateAffiliatesByLuna,
+        defaultSubAffiliateCommission: nextComm
+      });
+
+      res.json({ success: true, coaching: saved });
+    } catch (e: any) {
+      console.error('[AFFILIATE_COACHING_PUT_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao salvar configurações do canal Luna ↔ Muse'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/coaching/train', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const instruction = sanitizePlainText(String(req.body?.instruction || ''), 240);
+      if (!instruction || instruction.length < 4) {
+        return res.status(400).json({ error: 'Escreva uma orientação com pelo menos 4 caracteres para treinar a Luna.' });
+      }
+      const current = await getAffiliateCoachingConfig(req.affiliate.id);
+      const newNote: LunaTrainingNote = {
+        id: nodeCrypto.randomUUID(),
+        instruction,
+        source: req.body?.source === 'whatsapp' ? 'whatsapp' : 'panel',
+        createdAt: new Date().toISOString()
+      };
+      const saved = await saveAffiliateCoachingConfig(req.affiliate.id, {
+        ...current,
+        trainingNotes: [...current.trainingNotes, newNote]
+      });
+
+      res.json({ success: true, note: newNote, coaching: saved });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao adicionar treinamento da Luna'));
+    }
+  });
+
+  api.delete('/affiliate/me/evolution/coaching/training/:noteId', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const noteId = String(req.params.noteId || '');
+      const current = await getAffiliateCoachingConfig(req.affiliate.id);
+      const saved = await saveAffiliateCoachingConfig(req.affiliate.id, {
+        ...current,
+        trainingNotes: current.trainingNotes.filter((n) => n.id !== noteId)
+      });
+      res.json({ success: true, coaching: saved });
+    } catch (e: any) {
+      res.status(500).json(safeErrorResponse(e, 'Erro ao remover regra de treinamento'));
+    }
+  });
+
+  api.post('/affiliate/me/evolution/coaching/send-report', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const [coaching, reportSnapshot, coachingRuntime] = await Promise.all([
+        getAffiliateCoachingConfig(req.affiliate.id),
+        buildMuseReportSnapshotForAffiliate(req.affiliate, origin),
+        resolveAffiliateEvoRuntime(req.affiliate, 'coaching')
+      ]);
+
+      const reportText = buildMuseLiveReport(reportSnapshot);
+      const targetPhone = normalizeWhatsAppNumber(
+        String(req.body?.phone || coaching.museReportPhone || req.affiliate.phone_whatsapp || '')
+      );
+
+      let sentViaWhatsApp = false;
+      let sendError: string | null = null;
+
+      if (
+        targetPhone &&
+        targetPhone.length >= 10 &&
+        coachingRuntime.runtimeConfig.apiUrl &&
+        coachingRuntime.runtimeConfig.apiKey &&
+        coachingRuntime.instanceName
+      ) {
+        const sendRes = await sendEvolutionTextMessage(
+          coachingRuntime.runtimeConfig,
+          coachingRuntime.instanceName,
+          targetPhone,
+          reportText
+        );
+        sentViaWhatsApp = sendRes.ok;
+        sendError = sendRes.ok ? null : sendRes.error || 'Não foi possível enviar no WhatsApp 2.';
+        await appendAffiliateEvoLogs(
+          req.affiliate.id,
+          [
+            {
+              id: nodeCrypto.randomUUID(),
+              phone: targetPhone,
+              recipientName: 'Relatório Luna → Muse',
+              preview: reportText.slice(0, 120),
+              status: sendRes.ok ? 'sent' : 'failed',
+              messageId: sendRes.messageId,
+              error: sendRes.error,
+              createdAt: new Date().toISOString()
+            }
+          ],
+          'coaching'
+        );
+      } else if (req.body?.requireWhatsApp) {
+        return res.status(400).json({
+          error: 'Conecte o WhatsApp 2 e informe o número de destino para enviar o relatório pelo WhatsApp.'
+        });
+      }
+
+      const savedCoaching = await saveAffiliateCoachingConfig(req.affiliate.id, {
+        ...coaching,
+        museReportPhone: targetPhone || coaching.museReportPhone,
+        reportsHistory: [
+          {
+            id: nodeCrypto.randomUUID(),
+            text: reportText,
+            sentToPhone: targetPhone || null,
+            sentViaWhatsApp,
+            createdAt: new Date().toISOString()
+          },
+          ...coaching.reportsHistory
+        ]
+      });
+
+      res.json({
+        success: true,
+        sentViaWhatsApp,
+        sendError,
+        reportText,
+        reportSnapshot,
+        coaching: savedCoaching
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_COACHING_REPORT_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao gerar/enviar relatório da Luna'));
+    }
+  });
+
+  // Helper to process a Muse message on WhatsApp #2 (Coaching / Report / Create Affiliate)
+  const processMuseCoachingMessage = async (params: {
+    affiliate: any;
+    coaching: AffiliateCoachingConfig;
+    museMessage: string;
+    history: Array<{ role: 'assistant' | 'user'; text: string }>;
+    origin?: string;
+    sourcePhone?: string;
+  }) => {
+    const reportSnapshot = await buildMuseReportSnapshotForAffiliate(params.affiliate, params.origin);
+    const decision = await generateLunaCoachingReply({
+      museMessage: params.museMessage,
+      affiliateName: params.affiliate.name || params.affiliate.code || 'Muse',
+      trainingNotes: params.coaching.trainingNotes,
+      reportSnapshot,
+      defaultCommissionPercent: params.coaching.defaultSubAffiliateCommission,
+      history: params.history
+    });
+
+    let nextCoaching = { ...params.coaching };
+    let finalReply = decision.reply;
+    let createdAffiliateResult: any = null;
+    let addedNote: LunaTrainingNote | null = null;
+
+    if (decision.intent === 'train_approach' && decision.newTrainingRule) {
+      addedNote = {
+        id: nodeCrypto.randomUUID(),
+        instruction: decision.newTrainingRule,
+        source: 'whatsapp',
+        createdAt: new Date().toISOString()
+      };
+      nextCoaching = {
+        ...nextCoaching,
+        trainingNotes: [...nextCoaching.trainingNotes, addedNote]
+      };
+    }
+
+    if (decision.intent === 'create_affiliate' && decision.affiliateToCreate?.readyToCreate) {
+      const createdRes = await createSubAffiliateForParent(
+        params.affiliate,
+        {
+          name: decision.affiliateToCreate.name,
+          email: decision.affiliateToCreate.email,
+          phoneWhatsapp: decision.affiliateToCreate.phoneWhatsapp,
+          commissionPercent: clampSubAffiliateCommission(
+            decision.affiliateToCreate.commissionPercent ?? nextCoaching.defaultSubAffiliateCommission,
+            nextCoaching.defaultSubAffiliateCommission
+          ),
+          code: decision.affiliateToCreate.code,
+          niche: decision.affiliateToCreate.niche || DEFAULT_BEAUTY_NICHE,
+          pixKey: decision.affiliateToCreate.pixKey,
+          sourcePhone: params.sourcePhone || null
+        },
+        'luna',
+        params.origin
+      );
+      if (createdRes.ok && createdRes.affiliate && createdRes.urls) {
+        createdAffiliateResult = createdRes;
+        finalReply = `✅ *Novo afiliado criado com sucesso!*\n\n• Nome: *${createdRes.affiliate.name}*\n• E-mail: ${createdRes.affiliate.email}\n• Senha provisória: ${createdRes.temporaryPassword}\n• Comissão recorrente: *${createdRes.affiliate.commissionPercent}%*\n• Nicho: ${createdRes.affiliate.niche || DEFAULT_BEAUTY_NICHE}\n• Link Beleza Feminina: ${createdRes.urls.referralUrl}\n• Link Lash Designers: ${createdRes.urls.lashSalesUrl}\n• Painel: ${createdRes.urls.portalUrl}\n\nEle já aparece na aba *Minha Rede (Afiliados)* com relatório completo!`;
+      } else {
+        finalReply = `⚠️ Não consegui concluir o cadastro do afiliado: ${createdRes.error || 'verifique os dados e tente novamente.'}`;
+      }
+    }
+
+    if (decision.shouldSendReport) {
+      nextCoaching = {
+        ...nextCoaching,
+        reportsHistory: [
+          {
+            id: nodeCrypto.randomUUID(),
+            text: finalReply,
+            sentToPhone: params.sourcePhone || nextCoaching.museReportPhone || null,
+            sentViaWhatsApp: Boolean(params.sourcePhone),
+            createdAt: new Date().toISOString()
+          },
+          ...nextCoaching.reportsHistory
+        ]
+      };
+    }
+
+    const savedCoaching = await saveAffiliateCoachingConfig(params.affiliate.id, nextCoaching);
+
+    return {
+      decision: { ...decision, reply: finalReply },
+      addedNote,
+      createdAffiliate: createdAffiliateResult?.affiliate || null,
+      temporaryPassword: createdAffiliateResult?.temporaryPassword || null,
+      coaching: savedCoaching
+    };
+  };
+
+  api.post('/affiliate/me/evolution/coaching/reply', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const normPhone = normalizeWhatsAppNumber(String(req.body?.phone || ''));
+      const sendImmediately = Boolean(req.body?.sendImmediately);
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+
+      if (!normPhone || normPhone.length < 10) {
+        return res.status(400).json({ error: 'Selecione uma conversa válida no WhatsApp 2.' });
+      }
+
+      const [{ runtimeConfig, instanceName }, coaching] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, 'coaching'),
+        getAffiliateCoachingConfig(req.affiliate.id)
+      ]);
+
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.status(400).json({ error: 'Configure e conecte o WhatsApp 2 primeiro.' });
+      }
+
+      const fetched = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 20);
+      const msgs = fetched.messages || [];
+      const lastInbound = [...msgs].reverse().find((m) => !m.fromMe);
+      const history = msgs
+        .filter((m) => m.id !== lastInbound?.id)
+        .slice(-12)
+        .map((m) => ({
+          role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
+          text: m.text
+        }));
+
+      const museMessage =
+        String(req.body?.overridePrompt || '').trim() ||
+        lastInbound?.text ||
+        'Me manda um relatório atualizado da prospecção e da rede de afiliados.';
+
+      const result = await processMuseCoachingMessage({
+        affiliate: req.affiliate,
+        coaching,
+        museMessage,
+        history,
+        origin,
+        sourcePhone: normPhone
+      });
+
+      let sent = false;
+      if (sendImmediately) {
+        const sendRes = await sendEvolutionTextMessage(
+          runtimeConfig,
+          instanceName,
+          normPhone,
+          result.decision.reply
+        );
+        await appendAffiliateEvoLogs(
+          req.affiliate.id,
+          [
+            {
+              id: nodeCrypto.randomUUID(),
+              phone: normPhone,
+              recipientName: 'Luna → Muse (WhatsApp 2)',
+              preview: result.decision.reply.slice(0, 120),
+              status: sendRes.ok ? 'sent' : 'failed',
+              messageId: sendRes.messageId,
+              error: sendRes.error,
+              createdAt: new Date().toISOString()
+            }
+          ],
+          'coaching'
+        );
+        if (!sendRes.ok) {
+          return res.status(502).json({
+            error: sendRes.error || 'A Luna gerou a resposta, mas falhou ao enviar no WhatsApp 2.',
+            ...result
+          });
+        }
+        sent = true;
+
+        if (lastInbound?.id) {
+          await saveAffiliateCoachingConfig(req.affiliate.id, {
+            ...result.coaching,
+            museReportPhone: result.coaching.museReportPhone || normPhone,
+            processedCoachingMessageIds: [...result.coaching.processedCoachingMessageIds, lastInbound.id]
+          });
+        }
+      }
+
+      res.json({
+        success: true,
+        sent,
+        ...result
+      });
+    } catch (e: any) {
+      const mapped = mapGeminiSdkError(e);
+      res.status(mapped.statusCode).json({ error: mapped.userMessage, code: mapped.code });
+    }
+  });
+
+  // Auto-sync incoming messages from Muse on WhatsApp #2 (learns training rules, sends reports, creates affiliates)
+  api.post('/affiliate/me/evolution/coaching/sync', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const [{ runtimeConfig, instanceName }, coaching] = await Promise.all([
+        resolveAffiliateEvoRuntime(req.affiliate, 'coaching'),
+        getAffiliateCoachingConfig(req.affiliate.id)
+      ]);
+
+      if (!coaching.autoReplyCoaching) {
+        return res.json({ enabled: false, processed: 0, repliedCount: 0, events: [], coaching });
+      }
+      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+        return res.json({ enabled: true, processed: 0, repliedCount: 0, events: [], coaching });
+      }
+
+      const fetchedChats = await fetchEvolutionChats(runtimeConfig, instanceName, 12);
+      if (!fetchedChats.ok) {
+        return res.json({
+          enabled: true,
+          processed: 0,
+          repliedCount: 0,
+          events: [],
+          evolutionError: fetchedChats.error,
+          coaching
+        });
+      }
+
+      const nowMs = Date.now();
+      const maxAgeMs = 12 * 60 * 60 * 1000;
+      const processedIds = new Set(coaching.processedCoachingMessageIds);
+      let currentCoaching = { ...coaching };
+      const events: Array<{ phone: string; intent: string; reply: string; createdAffiliateCode?: string }> = [];
+      const newLogs: AffiliateEvoDispatchLog[] = [];
+      let processed = 0;
+
+      for (const chat of fetchedChats.chats) {
+        if (events.length >= 2) break;
+        const normPhone = normalizeWhatsAppNumber(chat.phone);
+        if (!normPhone || chat.lastMessageFromMe) continue;
+        if (!chat.lastMessageId || processedIds.has(chat.lastMessageId)) continue;
+        if (chat.lastTimestamp && nowMs - chat.lastTimestamp > maxAgeMs) continue;
+
+        processed += 1;
+        const msgRes = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 14);
+        const msgs = msgRes.messages || [];
+        const latestMsg = msgs[msgs.length - 1];
+        if (!latestMsg || latestMsg.fromMe || processedIds.has(latestMsg.id)) {
+          processedIds.add(chat.lastMessageId);
+          continue;
+        }
+
+        const history = msgs.slice(0, -1).slice(-10).map((m) => ({
+          role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
+          text: m.text
+        }));
+
+        try {
+          const result = await processMuseCoachingMessage({
+            affiliate: req.affiliate,
+            coaching: currentCoaching,
+            museMessage: latestMsg.text,
+            history,
+            origin,
+            sourcePhone: normPhone
+          });
+
+          const sendRes = await sendEvolutionTextMessage(
+            runtimeConfig,
+            instanceName,
+            normPhone,
+            result.decision.reply
+          );
+
+          newLogs.push({
+            id: nodeCrypto.randomUUID(),
+            phone: normPhone,
+            recipientName: 'Luna → Muse (Auto WhatsApp 2)',
+            preview: result.decision.reply.slice(0, 120),
+            status: sendRes.ok ? 'sent' : 'failed',
+            messageId: sendRes.messageId,
+            error: sendRes.error,
+            createdAt: new Date().toISOString()
+          });
+
+          if (sendRes.ok) {
+            processedIds.add(chat.lastMessageId);
+            processedIds.add(latestMsg.id);
+            currentCoaching = {
+              ...result.coaching,
+              museReportPhone: result.coaching.museReportPhone || normPhone,
+              processedCoachingMessageIds: Array.from(processedIds)
+            };
+            events.push({
+              phone: normPhone,
+              intent: result.decision.intent,
+              reply: result.decision.reply,
+              createdAffiliateCode: result.createdAffiliate?.code
+            });
+          }
+        } catch (err: any) {
+          console.warn('[AFFILIATE_COACHING_SYNC_WARN]', err?.message || err);
+        }
+      }
+
+      if (newLogs.length > 0) {
+        await appendAffiliateEvoLogs(req.affiliate.id, newLogs, 'coaching');
+      }
+
+      const savedCoaching = await saveAffiliateCoachingConfig(req.affiliate.id, {
+        ...currentCoaching,
+        processedCoachingMessageIds: Array.from(processedIds)
+      });
+
+      res.json({
+        enabled: true,
+        processed,
+        repliedCount: events.length,
+        events,
+        coaching: savedCoaching
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_COACHING_SYNC_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro na sincronização do WhatsApp 2'));
+    }
+  });
+
+  // --- SUB-AFFILIATE NETWORK MANAGEMENT & CONSOLIDATED REPORTS (UP TO 40% COMMISSION) ---
+  api.get('/affiliate/me/sub-affiliates', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const allowed = await canAffiliateManageSubAffiliates(req.affiliate);
+      if (!allowed) {
+        return res.status(403).json({
+          error: 'Esta conta não possui permissão de gestão de rede de afiliados.'
+        });
+      }
+      const report = await buildSubAffiliateNetworkReport(req.affiliate);
+      res.json({
+        maxCommissionPercent: MAX_SUB_AFFILIATE_COMMISSION_PERCENT,
+        minCommissionPercent: MIN_SUB_AFFILIATE_COMMISSION_PERCENT,
+        ...report
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_SUB_LIST_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao carregar relatório da rede de afiliados'));
+    }
+  });
+
+  api.post('/affiliate/me/sub-affiliates', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const createdBy: 'muse' | 'luna' | 'evolution' =
+        req.body?.createdBy === 'luna'
+          ? 'luna'
+          : req.body?.createdBy === 'evolution'
+          ? 'evolution'
+          : 'muse';
+
+      const result = await createSubAffiliateForParent(
+        req.affiliate,
+        {
+          name: req.body?.name,
+          email: req.body?.email,
+          password: req.body?.password,
+          phoneWhatsapp: req.body?.phoneWhatsapp,
+          pixKey: req.body?.pixKey,
+          code: req.body?.code,
+          commissionPercent: req.body?.commissionPercent,
+          niche: req.body?.niche,
+          notes: req.body?.notes,
+          sourcePhone: req.body?.sourcePhone || req.body?.phoneWhatsapp || null
+        },
+        createdBy,
+        origin
+      );
+
+      if (!result.ok) {
+        return res.status(result.statusCode || 400).json({ error: result.error });
+      }
+
+      // Optional: Send welcome credentials + affiliate links on WhatsApp #1 right away
+      let welcomeSent = false;
+      let welcomeError: string | null = null;
+      if (req.body?.sendWhatsAppWelcome && result.affiliate?.phoneWhatsapp && result.urls) {
+        const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, 'prospecting');
+        if (runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName) {
+          const welcomeMsg = `Oi ${result.affiliate.name}! 🎉 Sua conta de parceira(o) DoisemePRO no nicho de *${result.affiliate.niche || DEFAULT_BEAUTY_NICHE}* já está ativa!\n\n💰 Comissão recorrente: *${result.affiliate.commissionPercent}%*\n🔗 Página Beleza Feminina: ${result.urls.referralUrl}\n🔗 Página Lash Designers: ${result.urls.lashSalesUrl}\n🔐 Painel do Afiliado: ${result.urls.portalUrl}\n• E-mail: ${result.affiliate.email}\n• Senha: ${result.temporaryPassword}\n\nQualquer dúvida, pode me chamar por aqui!`;
+          const sendRes = await sendEvolutionTextMessage(
+            runtimeConfig,
+            instanceName,
+            result.affiliate.phoneWhatsapp,
+            welcomeMsg
+          );
+          welcomeSent = sendRes.ok;
+          welcomeError = sendRes.ok ? null : sendRes.error || 'Falha ao enviar boas-vindas no WhatsApp 1.';
+          await appendAffiliateEvoLogs(
+            req.affiliate.id,
+            [
+              {
+                id: nodeCrypto.randomUUID(),
+                phone: normalizeWhatsAppNumber(result.affiliate.phoneWhatsapp),
+                recipientName: `${result.affiliate.name} (Boas-vindas Afiliado)`,
+                preview: welcomeMsg.slice(0, 120),
+                status: sendRes.ok ? 'sent' : 'failed',
+                messageId: sendRes.messageId,
+                error: sendRes.error,
+                createdAt: new Date().toISOString()
+              }
+            ],
+            'prospecting'
+          );
+        } else {
+          welcomeError = 'WhatsApp 1 não está conectado para envio automático.';
+        }
+      }
+
+      res.status(201).json({
+        success: true,
+        affiliate: result.affiliate,
+        createdBy: result.createdBy,
+        temporaryPassword: result.temporaryPassword,
+        urls: result.urls,
+        welcomeSent,
+        welcomeError
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_SUB_CREATE_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao criar novo afiliado'));
+    }
+  });
+
+  api.patch('/affiliate/me/sub-affiliates/:id', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const allowed = await canAffiliateManageSubAffiliates(req.affiliate);
+      if (!allowed) {
+        return res.status(403).json({ error: 'Sem permissão para editar sub-afiliados.' });
+      }
+
+      const childId = String(req.params.id || '');
+      const subLinks = await getSubAffiliateLinks(req.affiliate.id);
+      const owned = subLinks.some((l) => l.childAffiliateId === childId);
+      if (!owned) {
+        return res.status(404).json({ error: 'Afiliado não encontrado na sua rede.' });
+      }
+
+      const existing = await cloudNicheDb.getAffiliateById(childId);
+      if (!existing) {
+        return res.status(404).json({ error: 'Afiliado não encontrado.' });
+      }
+
+      const updates: Record<string, any> = {};
+      if (typeof req.body?.name === 'string' && req.body.name.trim().length >= 2) {
+        updates.name = sanitizePlainText(req.body.name, 120);
+      }
+      if (req.body?.phoneWhatsapp !== undefined) {
+        updates.phone_whatsapp = req.body.phoneWhatsapp
+          ? sanitizePlainText(String(req.body.phoneWhatsapp), 30)
+          : null;
+      }
+      if (req.body?.pixKey !== undefined) {
+        updates.pix_key = req.body.pixKey ? sanitizePlainText(String(req.body.pixKey), 150) : null;
+      }
+      if (req.body?.niche !== undefined) {
+        updates.niche = req.body.niche
+          ? sanitizePlainText(String(req.body.niche), 80)
+          : DEFAULT_BEAUTY_NICHE;
+      }
+      if (req.body?.notes !== undefined) {
+        updates.notes = req.body.notes ? sanitizePlainText(String(req.body.notes), 500, true) : null;
+      }
+      if (typeof req.body?.active === 'boolean') {
+        updates.active = req.body.active ? 1 : 0;
+      }
+      if (req.body?.commissionPercent !== undefined) {
+        const commCheck = validateSubAffiliateCommission(req.body.commissionPercent);
+        if (!commCheck.valid) {
+          return res.status(400).json({ error: commCheck.error });
+        }
+        updates.commission_rate = Number((commCheck.commissionPercent / 100).toFixed(4));
+      }
+      if (typeof req.body?.newPassword === 'string' && req.body.newPassword.trim().length > 0) {
+        const pwdCheck = validatePasswordStrength(req.body.newPassword.trim());
+        if (!pwdCheck.valid) {
+          return res.status(400).json({ error: pwdCheck.error });
+        }
+        updates.password_hash = await bcrypt.hash(req.body.newPassword.trim(), 12);
+      }
+
+      const updated = await cloudNicheDb.updateAffiliate(childId, updates);
+      res.json({
+        success: true,
+        affiliate: formatSafeAffiliate(updated || existing)
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_SUB_UPDATE_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao atualizar afiliado da rede'));
+    }
+  });
+
+  // Quick 1-click sub-affiliate creation directly from an Evolution API / WhatsApp conversation
+  api.post('/affiliate/me/sub-affiliates/from-evolution', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const phone = normalizeWhatsAppNumber(String(req.body?.phone || req.body?.phoneWhatsapp || ''));
+      const result = await createSubAffiliateForParent(
+        req.affiliate,
+        {
+          name: req.body?.name,
+          email: req.body?.email,
+          password: req.body?.password,
+          phoneWhatsapp: phone || undefined,
+          pixKey: req.body?.pixKey,
+          code: req.body?.code,
+          commissionPercent: req.body?.commissionPercent,
+          niche: req.body?.niche || DEFAULT_BEAUTY_NICHE,
+          notes: req.body?.notes || 'Convertida via WhatsApp Evolution API',
+          sourcePhone: phone || null
+        },
+        'evolution',
+        origin
+      );
+
+      if (!result.ok) {
+        return res.status(result.statusCode || 400).json({ error: result.error });
+      }
+
+      // Mark chat insight as created so Muse sees badge right inside the conversation
+      if (phone) {
+        const luna = await getAffiliateEvoLunaConfig(req.affiliate, origin);
+        const existingInsight = luna.chatInsights[phone];
+        await saveAffiliateEvoLunaConfig(req.affiliate.id, {
+          ...luna,
+          chatInsights: {
+            ...luna.chatInsights,
+            [phone]: {
+              stage: 'sale_accepted',
+              summaryForOwner: `Afiliado criado: /${result.affiliate.code} (${result.affiliate.commissionPercent}%)`,
+              handoffToOwner: false,
+              proposedAffiliate: null,
+              createdAffiliateCode: result.affiliate.code,
+              updatedAt: new Date().toISOString(),
+              ...(existingInsight ? { handoffToOwner: false } : {})
+            }
+          }
+        });
+      }
+
+      let welcomeSent = false;
+      let welcomeError: string | null = null;
+      if (req.body?.sendWhatsAppWelcome !== false && phone && result.urls) {
+        const { runtimeConfig, instanceName } = await resolveAffiliateEvoRuntime(req.affiliate, 'prospecting');
+        if (runtimeConfig.apiUrl && runtimeConfig.apiKey && instanceName) {
+          const welcomeMsg = `Oi ${result.affiliate.name}! 🎉 Seu cadastro como parceira(o) DoisemePRO no nicho de *${result.affiliate.niche || DEFAULT_BEAUTY_NICHE}* foi ativado!\n\n💰 Comissão recorrente: *${result.affiliate.commissionPercent}%*\n🔗 Página Beleza Feminina: ${result.urls.referralUrl}\n🔗 Página Lash Designers: ${result.urls.lashSalesUrl}\n🔐 Painel do Afiliado: ${result.urls.portalUrl}\n• E-mail: ${result.affiliate.email}\n• Senha: ${result.temporaryPassword}\n\nQualquer dúvida, estou por aqui!`;
+          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, phone, welcomeMsg);
+          welcomeSent = sendRes.ok;
+          welcomeError = sendRes.ok ? null : sendRes.error || 'Falha ao enviar boas-vindas no WhatsApp 1.';
+          await appendAffiliateEvoLogs(
+            req.affiliate.id,
+            [
+              {
+                id: nodeCrypto.randomUUID(),
+                phone,
+                recipientName: `${result.affiliate.name} (Afiliado Evolution)`,
+                preview: welcomeMsg.slice(0, 120),
+                status: sendRes.ok ? 'sent' : 'failed',
+                messageId: sendRes.messageId,
+                error: sendRes.error,
+                createdAt: new Date().toISOString()
+              }
+            ],
+            'prospecting'
+          );
+        }
+      }
+
+      res.status(201).json({
+        success: true,
+        affiliate: result.affiliate,
+        createdBy: 'evolution',
+        temporaryPassword: result.temporaryPassword,
+        urls: result.urls,
+        welcomeSent,
+        welcomeError
+      });
+    } catch (e: any) {
+      console.error('[AFFILIATE_SUB_EVO_CREATE_ERR]', e);
+      res.status(500).json(safeErrorResponse(e, 'Erro ao criar afiliado pela conversa WhatsApp'));
     }
   });
 
@@ -12881,8 +14387,14 @@ async function startServer() {
     if (process.env.NODE_ENV !== 'production') {
       const vitePkg = ['vi', 'te'].join('');
       const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
+      const disableHmr =
+        process.env.DISABLE_HMR === 'true' ||
+        /ais-dev|\.run\.app/i.test(process.env.APP_URL || '');
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          ...(disableHmr ? { hmr: false } : {})
+        },
         appType: 'spa',
       });
       app.use(vite.middlewares);

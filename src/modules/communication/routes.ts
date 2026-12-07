@@ -635,6 +635,31 @@ export function createCommunicationRouter(deps: CommunicationRouterDeps): expres
     }
   });
 
+  router.get('/comm/evolution/terms-acceptance', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const terms = await communicationService.getEvolutionTermsAcceptance(actor);
+      res.json({ terms });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
+  router.post('/comm/evolution/terms-acceptance', async (req, res) => {
+    try {
+      const actor = getActorOrThrow(req, deps);
+      const parsed = acceptRiskSchema.parse(req.body || {});
+      const terms = await communicationService.acceptEvolutionTerms(
+        actor,
+        parsed.accepted,
+        getClientIp(req)
+      );
+      res.json({ terms });
+    } catch (err) {
+      sendCommError(res, err);
+    }
+  });
+
   router.post('/comm/channels/:id/accept-risk', async (req, res) => {
     try {
       const actor = getActorOrThrow(req, deps);
