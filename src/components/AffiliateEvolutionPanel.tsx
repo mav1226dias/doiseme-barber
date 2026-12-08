@@ -864,9 +864,9 @@ export default function AffiliateEvolutionPanel({
   const lunaAutoReply = Boolean(luna?.autoReplyIncoming);
   const coachingAutoReply = coaching?.autoReplyCoaching !== false;
 
-  // Background auto-sync for WhatsApp #1 (Luna prospecting + single-number /treinamento commands)
+  // Background auto-sync for WhatsApp #1 (only when Luna auto-reply is explicitly active, safe 45s cadence)
   useEffect(() => {
-    if (!prospectingSlotConnected) return;
+    if (!prospectingSlotConnected || !lunaEnabled || !lunaAutoReply) return;
     const runSync = async () => {
       if (autoSyncInFlightRef.current) return;
       autoSyncInFlightRef.current = true;
@@ -900,9 +900,9 @@ export default function AffiliateEvolutionPanel({
         autoSyncInFlightRef.current = false;
       }
     };
-    const interval = setInterval(runSync, 15000);
+    const interval = setInterval(runSync, 45000);
     return () => clearInterval(interval);
-  }, [prospectingSlotConnected, authHeaders, onSubAffiliateCreated]);
+  }, [prospectingSlotConnected, lunaEnabled, lunaAutoReply, authHeaders, onSubAffiliateCreated]);
 
   // Background auto-sync for WhatsApp #2 (Luna <-> Muse coaching, reports & commands)
   useEffect(() => {
@@ -931,7 +931,7 @@ export default function AffiliateEvolutionPanel({
         coachingSyncInFlightRef.current = false;
       }
     };
-    const interval = setInterval(runCoachingSync, 14000);
+    const interval = setInterval(runCoachingSync, 45000);
     return () => clearInterval(interval);
   }, [coachingSlotConnected, coachingAutoReply, authHeaders, onSubAffiliateCreated]);
 

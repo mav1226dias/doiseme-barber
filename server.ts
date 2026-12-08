@@ -12554,27 +12554,16 @@ async function startServer() {
     }
   });
 
-  const isAffiliateTrainerChat = async (
+  const isAffiliateTrainerChat = (
     affiliate: any,
     coaching: AffiliateCoachingConfig,
     chatPhone: string,
-    runtimeConfig: any,
-    instanceName: string,
-    checkConnectedFallback = false
-  ): Promise<boolean> => {
+    knownConnectedPhone?: string | null
+  ): boolean => {
     if (phonesMatchBr(chatPhone, DEFAULT_MUSE_TRAINING_PHONE)) return true;
     if (coaching.museReportPhone && phonesMatchBr(chatPhone, coaching.museReportPhone)) return true;
     if (affiliate?.phone_whatsapp && phonesMatchBr(chatPhone, affiliate.phone_whatsapp)) return true;
-    if (checkConnectedFallback && runtimeConfig?.apiUrl && runtimeConfig?.apiKey && instanceName) {
-      try {
-        const state = await getEvolutionConnectionState(runtimeConfig, instanceName);
-        if (state?.connectedPhone && phonesMatchBr(chatPhone, state.connectedPhone)) {
-          return true;
-        }
-      } catch {
-        // non-critical
-      }
-    }
+    if (knownConnectedPhone && phonesMatchBr(chatPhone, knownConnectedPhone)) return true;
     return false;
   };
 
@@ -12610,6 +12599,7 @@ async function startServer() {
       };
     }
 
+    const knownConnectedPhone: string | null = null;
     const fetchedChats = await fetchEvolutionChats(runtimeConfig, instanceName, 20);
     if (!fetchedChats.ok) {
       return {
@@ -12649,13 +12639,11 @@ async function startServer() {
       if (chat.lastMessageId && processedCoachingIds.has(chat.lastMessageId)) continue;
 
       const quickCmd = parseAffiliateSlashCommand(chat.lastMessage || '');
-      const knownTrainer = await isAffiliateTrainerChat(
+      const knownTrainer = isAffiliateTrainerChat(
         affiliate,
         currentCoaching,
         normPhone,
-        runtimeConfig,
-        instanceName,
-        Boolean(quickCmd)
+        knownConnectedPhone
       );
 
       // Only fetch messages if it's an authorized trainer phone OR a slash command on self/connected chat
@@ -12782,13 +12770,11 @@ async function startServer() {
         if (!chat.lastMessageId || repliedSet.has(chat.lastMessageId)) continue;
         if (chat.lastTimestamp && nowMs - chat.lastTimestamp > maxAgeMs) continue;
 
-        const isTrainer = await isAffiliateTrainerChat(
+        const isTrainer = isAffiliateTrainerChat(
           affiliate,
           currentCoaching,
           normPhone,
-          runtimeConfig,
-          instanceName,
-          true
+          knownConnectedPhone
         );
         if (isTrainer) continue;
 
@@ -14710,7 +14696,7 @@ async function startServer() {
           } finally {
             inactiveTickBusy = false;
           }
-        }, 20_000);
+        }, 60_000);
         timer.unref?.();
 
         const keepaliveTimer = setInterval(async () => {
@@ -14736,36 +14722,13 @@ async function startServer() {
         };
         const initialProspectingTimer = setTimeout(() => {
           void runProspectingWorkerTick();
-        }, 4_000);
+        }, 15_000);
         initialProspectingTimer.unref?.();
 
         const prospectingTimer = setInterval(() => {
           void runProspectingWorkerTick();
-        }, 10_000);
+        }, 45_000);
         prospectingTimer.unref?.();
-
-        let affiliateLunaSyncBusy = false;
-        const runAffiliateSingleNumberWorkerTick = async () => {
-          if (affiliateLunaSyncBusy) return;
-          affiliateLunaSyncBusy = true;
-          try {
-            const affiliates = await cloudNicheDb.listAffiliates();
-            for (const aff of affiliates) {
-              if (!aff?.active) continue;
-              const rawCfg = await cloudNicheDb.getPlatformSetting(getAffiliateEvoConfigKey(aff.id, 'prospecting'));
-              if (!rawCfg) continue;
-              await runAffiliateProspectingSync(aff);
-            }
-          } catch (err) {
-            console.error('[AFFILIATE_LUNA_WORKER_ERR]', err);
-          } finally {
-            affiliateLunaSyncBusy = false;
-          }
-        };
-        const affiliateSyncTimer = setInterval(() => {
-          void runAffiliateSingleNumberWorkerTick();
-        }, 12_000);
-        affiliateSyncTimer.unref?.();
       }
     });
   }
