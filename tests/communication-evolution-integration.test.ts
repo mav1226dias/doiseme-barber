@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { communicationService } from '../src/modules/communication/core/communicationService.js';
 import {
   setEvolutionAdapterFetchForTests,
+  setRuntimePlatformEvolutionConfig,
+  resolvePublicWebhookBaseUrl,
+  inspectEvolutionWebhook,
   validateEvolutionBaseUrl,
   buildHubInstanceName,
   isLegacyInstanceName,
@@ -88,10 +91,12 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
     delete process.env.COMM_ENCRYPTION_KEY;
     commSqliteDevStore.resetForTests(':memory:');
     setEvolutionAdapterFetchForTests(null);
+    setRuntimePlatformEvolutionConfig(null);
   });
 
   afterEach(() => {
     setEvolutionAdapterFetchForTests(null);
+    setRuntimePlatformEvolutionConfig(null);
     for (const key of envKeys) {
       if (savedEnv[key] === undefined) {
         delete process.env[key];
@@ -1278,5 +1283,103 @@ describe('Communication Hub — Stage 3 Real Evolution API v2 Integration', () =
     assert.equal(healthyDiag.diagnostics.liveState, 'open');
     assert.equal(healthyDiag.diagnostics.webhookReady, true);
     assert.ok(healthyDiag.diagnostics.checks.every((c) => c.status === 'ok'));
+  });
+
+  it('14. ignores AI Studio preview APP_URL, heals preview/origin/event-desynced webhooks, and honors Master platform_settings Evolution credentials', async () => {
+    // 1) Ephemeral AI Studio preview hosts (cookie-gated) MUST NOT be used as webhook targets
+    process.env.APP_URL = 'https://ais-dev-abc123456.us-west1.run.app';
+    delete process.env.COMM_WEBHOOK_PUBLIC_URL;
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    delete process.env.VERCEL_URL;
+    assert.equal(resolvePublicWebhookBaseUrl(), null);
+
+    process.env.APP_URL = 'https://ais-pre-xyz987654.us-west1.run.app';
+    process.env.VERCEL_URL = 'doisemepro.vercel.app';
+    assert.equal(resolvePublicWebhookBaseUrl(), 'https://doisemepro.vercel.app');
+
+    // 2) Master platform_settings credentials work even when process.env.EVOLUTION_API_* are unset
+    delete process.env.EVOLUTION_API_URL;
+    delete process.env.EVOLUTION_API_KEY;
+    setRuntimePlatformEvolutionConfig({
+      apiUrl: 'https://evo-master-db.example.com/',
+      apiKey: 'master-db-secret-key-554433'
+    });
+
+    process.env.COMM_WEBHOOK_PUBLIC_URL = 'https://doisemepro.vercel.app';
+
+    const ch = await communicationService.createChannel(alphaAdmin, {
+      provider: 'evolution',
+      display_name: 'Canal Agendamento AutoHeal',
+      external_instance_id: 'comm_autoheal_01',
+      webhook_secret: 'whsec_initial_1234567890abcdef'
+    });
+    await communicationService.acceptEvolutionRisk(alphaAdmin, ch.id, true);
+
+    const rawChannel = commSqliteDevStore.getChannelById(alphaAdmin.organizationId, ch.id);
+    assert.ok(rawChannel);
+
+    // 3) inspectEvolutionWebhook detects preview host, origin mismatch, AND missing MESSAGES_UPSERT event
+    setEvolutionAdapterFetchForTests(async (input) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, 'https://evo-master-db.example.com');
+      if (url.pathname === '/webhook/find/comm_autoheal_01') {
+        return makeJsonResponse({
+          enabled: true,
+          url: `https://ais-dev-abc123456.us-west1.run.app/api/comm/webhooks/evolution/${ch.id}`,
+          events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT']
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    const previewInspection = await inspectEvolutionWebhook(rawChannel);
+    assert.equal(previewInspection.needsSync, true);
+    assert.equal(previewInspection.reason, 'EVOLUTION_WEBHOOK_PREVIEW_HOST');
+
+    // Missing MESSAGES_UPSERT event must also trigger needsSync
+    setEvolutionAdapterFetchForTests(async () =>
+      makeJsonResponse({
+        enabled: true,
+        url: `https://doisemepro.vercel.app/api/comm/webhooks/evolution/${ch.id}`,
+        events: ['CONNECTION_UPDATE']
+      })
+    );
+    const missingEventInspection = await inspectEvolutionWebhook(rawChannel);
+    assert.equal(missingEventInspection.needsSync, true);
+    assert.equal(missingEventInspection.reason, 'EVOLUTION_WEBHOOK_MISSING_MESSAGES_EVENT');
+
+    // 4) checkChannelStatus automatically re-syncs webhook from poisoned preview URL back to production HTTPS
+    let syncedWebhookUrl = '';
+    setEvolutionAdapterFetchForTests(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/instance/connectionState/comm_autoheal_01') {
+        return makeJsonResponse({ instance: { state: 'open' } });
+      }
+      if (url.pathname === '/instance/fetchInstances') {
+        return makeJsonResponse([{ name: 'comm_autoheal_01', ownerJid: '5511999887766@s.whatsapp.net' }]);
+      }
+      if (url.pathname === '/webhook/find/comm_autoheal_01') {
+        return makeJsonResponse({
+          enabled: true,
+          url: `https://ais-dev-abc123456.us-west1.run.app/api/comm/webhooks/evolution/${ch.id}`,
+          events: ['CONNECTION_UPDATE', 'MESSAGES_UPSERT']
+        });
+      }
+      if (url.pathname === '/webhook/set/comm_autoheal_01') {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        syncedWebhookUrl = String(parsed?.webhook?.url || '');
+        return makeJsonResponse({ webhook: { enabled: true } });
+      }
+      return makeJsonResponse({});
+    });
+
+    const healedStatus = await communicationService.checkChannelStatus(alphaAdmin, ch.id);
+    assert.equal(healedStatus.result.ok, true);
+    assert.equal(healedStatus.channel.status, 'connected');
+    assert.equal(healedStatus.result.details?.webhookConfigured, true);
+    assert.equal(
+      syncedWebhookUrl,
+      `https://doisemepro.vercel.app/api/comm/webhooks/evolution/${ch.id}`
+    );
   });
 });

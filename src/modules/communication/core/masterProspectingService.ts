@@ -2007,8 +2007,34 @@ export const masterProspectingService = {
       }
 
       const lead = leads[targetIdx];
-      const suppression = await commRepository.getSuppression(cfg.organizationId, lead.phoneE164);
+
+      // Prevent duplicate 1st outreach if another lead record with the same phone was already contacted/handled
+      const duplicateHandledLead = leads.find(
+        (other) =>
+          other.id !== lead.id &&
+          other.status !== 'queued' &&
+          phonesMatchBrazilianFlexible(other.phoneE164, lead.phoneE164)
+      );
       const nowIso = nowDate().toISOString();
+      if (duplicateHandledLead) {
+        leads[targetIdx] = {
+          ...lead,
+          status: 'closed',
+          aiBlocked: true,
+          aiBlockReason: `Telefone já abordado anteriormente no registro "${duplicateHandledLead.businessName}".`,
+          updatedAt: nowIso
+        };
+        await writeLeadsUnsafe(leads);
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'DUPLICATE_PHONE_ALREADY_CONTACTED',
+            message: `Contato ${lead.businessName} já possui abordagem registrada em outro lead.`
+          }
+        };
+      }
+
+      const suppression = await commRepository.getSuppression(cfg.organizationId, lead.phoneE164);
 
       if (suppression) {
         leads[targetIdx] = {
@@ -2121,6 +2147,99 @@ export const masterProspectingService = {
         updated_at: nowIso
       });
 
+      // Check existing conversation messages for an already-sent B2B outreach to prevent cross-lead duplicates
+      const priorConvMsgs = await commRepository.listMessages(
+        cfg.organizationId,
+        conversation.id,
+        30
+      );
+      const alreadyOutreachedInConv = priorConvMsgs.find(
+        (m) =>
+          m.direction === 'outbound' &&
+          m.status === 'sent' &&
+          m.metadata_json &&
+          (m.metadata_json as Record<string, unknown>).b2b_prospecting === true
+      );
+      if (alreadyOutreachedInConv) {
+        leads[targetIdx] = {
+          ...lead,
+          status: 'contacted',
+          firstMessageSent: lead.firstMessageSent || alreadyOutreachedInConv.body,
+          lastContactedAt: lead.lastContactedAt || alreadyOutreachedInConv.created_at,
+          conversationId: conversation.id,
+          updatedAt: nowIso
+        };
+        await writeLeadsUnsafe(leads);
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'CONVERSATION_ALREADY_PROSPECTED',
+            message: `Conversa já recebeu abordagem comercial anterior para ${lead.businessName}.`
+          }
+        };
+      }
+
+      // Reserve DB idempotency BEFORE calling external provider so multi-instance/retry races cannot duplicate
+      const idempotencyKey = `b2b:first:${lead.id}`;
+      const isMetaTemplate = channel.provider === 'meta_cloud';
+      const { created: reserved, message: reservedMsg } = await commRepository.insertMessageIdempotent({
+        id: crypto.randomUUID(),
+        organization_id: cfg.organizationId,
+        conversation_id: conversation.id,
+        channel_id: channel.id,
+        contact_id: contact.id,
+        provider: channel.provider,
+        external_message_id: null,
+        direction: 'outbound',
+        message_type: isMetaTemplate ? 'template' : 'text',
+        body,
+        template_name: isMetaTemplate ? cfg.metaTemplateName : null,
+        template_category: isMetaTemplate ? cfg.metaTemplateCategory : null,
+        status: 'queued',
+        error_code: null,
+        error_message: null,
+        actor_type: 'automation',
+        actor_user_id: null,
+        idempotency_key: idempotencyKey,
+        metadata_json: {
+          b2b_prospecting: true,
+          b2b_stage: 'first_approach',
+          dispatch_state: 'in_flight',
+          provider: channel.provider,
+          approach_index: approachIndex,
+          approach_key: approachKey,
+          lead_id: lead.id,
+          ...(isMetaTemplate
+            ? {
+                meta_template_name: cfg.metaTemplateName,
+                meta_template_language: cfg.metaTemplateLanguage,
+                meta_template_params: metaRenderedParams || []
+              }
+            : {})
+        },
+        created_at: nowIso,
+        updated_at: nowIso
+      });
+
+      if (!reserved) {
+        leads[targetIdx] = {
+          ...lead,
+          status: reservedMsg.status === 'sent' ? 'contacted' : 'closed',
+          firstMessageSent: lead.firstMessageSent || reservedMsg.body || body,
+          lastContactedAt: lead.lastContactedAt || reservedMsg.created_at || nowIso,
+          conversationId: conversation.id,
+          updatedAt: nowIso
+        };
+        await writeLeadsUnsafe(leads);
+        return {
+          blocked: {
+            dispatched: false,
+            reasonCode: 'IDEMPOTENT_DUPLICATE_PREVENTED',
+            message: `Envio já registrado para ${lead.businessName}. Reenvio bloqueado para evitar duplicidade.`
+          }
+        };
+      }
+
       const plannedAt =
         scheduler.nextAllowedAt &&
         Date.parse(scheduler.nextAllowedAt) <= nowMs() &&
@@ -2140,6 +2259,8 @@ export const masterProspectingService = {
         leadIdx: targetIdx,
         contact,
         conversation,
+        reservedMessageId: reservedMsg.id,
+        idempotencyKey,
         body,
         metaTemplateComponents,
         metaRenderedParams,
@@ -2158,6 +2279,8 @@ export const masterProspectingService = {
       lead,
       contact,
       conversation,
+      reservedMessageId,
+      idempotencyKey,
       body,
       metaTemplateComponents,
       metaRenderedParams,
@@ -2170,6 +2293,8 @@ export const masterProspectingService = {
       leadIdx: number;
       contact: CommContact;
       conversation: CommConversation;
+      reservedMessageId: string;
+      idempotencyKey: string;
       body: string;
       metaTemplateComponents?: unknown[];
       metaRenderedParams?: string[];
@@ -2179,8 +2304,7 @@ export const masterProspectingService = {
       nextRotationCursor: number;
     };
 
-    // Phase B: Send 1st approach message outside mutation lock while inFlight=true prevents concurrency
-    const idempotencyKey = `b2b:first:${lead.id}`;
+    // Phase B: Send 1st approach message outside mutation lock while inFlight=true and DB idempotency row prevent concurrency
     const adapter = getProviderAdapter(channel.provider);
     let sendRes: Awaited<ReturnType<typeof adapter.sendText>>;
     try {
@@ -2210,7 +2334,7 @@ export const masterProspectingService = {
       };
     }
 
-    // Phase C: Persist execution log, random interval schedule, and release lock
+    // Phase C: Persist execution result, random interval schedule, and transition lead out of queued (NEVER loop on failed/timeout)
     return enqueueLeadsMutation(async () => {
       const sentAt = nowDate().toISOString();
       const scheduler = await readSchedulerUnsafe();
@@ -2221,31 +2345,18 @@ export const masterProspectingService = {
       }
 
       const isMetaTemplate = channel.provider === 'meta_cloud';
-      await commRepository.insertMessageIdempotent({
-        id: crypto.randomUUID(),
-        organization_id: cfg.organizationId,
-        conversation_id: conversation.id,
-        channel_id: channel.id,
-        contact_id: contact.id,
-        provider: channel.provider,
+      await commRepository.updateMessage(cfg.organizationId, reservedMessageId, {
         external_message_id:
           typeof sendRes.details?.externalMessageId === 'string'
             ? sendRes.details.externalMessageId
             : null,
-        direction: 'outbound',
-        message_type: isMetaTemplate ? 'template' : 'text',
-        body,
-        template_name: isMetaTemplate ? cfg.metaTemplateName : null,
-        template_category: isMetaTemplate ? cfg.metaTemplateCategory : null,
         status: sendRes.ok ? 'sent' : 'failed',
         error_code: sendRes.ok ? null : sendRes.code,
         error_message: sendRes.ok ? null : sendRes.userMessage,
-        actor_type: 'automation',
-        actor_user_id: null,
-        idempotency_key: idempotencyKey,
         metadata_json: {
           b2b_prospecting: true,
           b2b_stage: 'first_approach',
+          dispatch_state: sendRes.ok ? 'sent' : 'failed',
           provider: channel.provider,
           approach_index: approachIndex,
           approach_key: approachKey,
@@ -2258,11 +2369,22 @@ export const masterProspectingService = {
               }
             : {})
         },
-        created_at: sentAt,
         updated_at: sentAt
       });
 
+      const intervalMs = pickRandomIntervalMs(
+        cfg.randomIntervalMinSeconds,
+        cfg.randomIntervalMaxSeconds
+      );
+      const nextAllowedAt = new Date(Date.parse(sentAt) + intervalMs).toISOString();
+
       if (!sendRes.ok) {
+        // Always advance cadence cooldown on failure so workers NEVER spin every 10s
+        scheduler.lastStartedAt = plannedAt;
+        scheduler.lastCompletedAt = sentAt;
+        scheduler.nextAllowedAt = nextAllowedAt;
+        scheduler.plannedAt = nextAllowedAt;
+        scheduler.lastIntervalMs = intervalMs;
         scheduler.dispatchLogs.unshift({
           id: crypto.randomUUID(),
           leadId: lead.id,
@@ -2270,13 +2392,44 @@ export const masterProspectingService = {
           approachIndex,
           plannedAt,
           actualSentAt: null,
-          intervalMs: null,
-          nextAllowedAt: scheduler.nextAllowedAt,
+          intervalMs,
+          nextAllowedAt,
           result: 'failed',
           reasonCode: sendRes.code || 'SEND_FAILED',
           detail: sendRes.userMessage || 'Falha no envio da 1ª abordagem.'
         });
         await writeSchedulerUnsafe(scheduler);
+
+        const isUncertainDelivery =
+          sendRes.code === 'EVOLUTION_TIMEOUT' ||
+          sendRes.code === 'META_TIMEOUT' ||
+          sendRes.code === 'EVOLUTION_NETWORK_ERROR' ||
+          sendRes.code === 'EVOLUTION_INVALID_RESPONSE' ||
+          sendRes.code === 'DISPATCH_EXCEPTION' ||
+          /\b(502|504|timeout|bad gateway)\b/i.test(String(sendRes.userMessage || ''));
+
+        // NEVER leave a lead in 'queued' after an attempt — avoids duplicate WhatsApp loops!
+        const leads = await readLeadsUnsafe();
+        const idx = leads.findIndex((l) => l.id === lead.id);
+        if (idx >= 0) {
+          leads[idx] = {
+            ...leads[idx],
+            status: isUncertainDelivery ? 'contacted' : 'closed',
+            firstMessageSent: isUncertainDelivery ? body : leads[idx].firstMessageSent,
+            lastContactedAt: isUncertainDelivery ? sentAt : leads[idx].lastContactedAt,
+            conversationId: conversation.id,
+            aiBlocked: !isUncertainDelivery,
+            aiBlockReason: isUncertainDelivery
+              ? null
+              : sendRes.userMessage || 'Falha ao enviar 1ª abordagem.',
+            summary: isUncertainDelivery
+              ? '1ª abordagem enviada com confirmação incerta da API (timeout/502). Reenvio automático bloqueado para evitar mensagens repetidas.'
+              : leads[idx].summary,
+            updatedAt: sentAt
+          };
+          await writeLeadsUnsafe(leads);
+        }
+
         return {
           dispatched: false,
           reasonCode: sendRes.code,
@@ -2285,15 +2438,11 @@ export const masterProspectingService = {
             (isMetaTemplate
               ? 'Falha ao enviar template pela API Oficial da Meta.'
               : 'Falha ao enviar abordagem pela Evolution API.'),
-          plannedAt
+          plannedAt,
+          nextAllowedAt,
+          intervalMs
         };
       }
-
-      const intervalMs = pickRandomIntervalMs(
-        cfg.randomIntervalMinSeconds,
-        cfg.randomIntervalMaxSeconds
-      );
-      const nextAllowedAt = new Date(Date.parse(sentAt) + intervalMs).toISOString();
 
       scheduler.lastStartedAt = plannedAt;
       scheduler.lastCompletedAt = sentAt;
@@ -2621,36 +2770,23 @@ export const masterProspectingService = {
           ? String((params.inboundMessage.metadata_json as Record<string, unknown>).remote_jid)
           : null;
 
-      const adapter = getProviderAdapter(params.channel.provider);
-      markBotOutboundSent(params.channel.id, decision.reply);
-      const sendRes = await adapter.sendText({
-        channel: params.channel,
-        toPhoneE164: params.contact.phone_e164,
-        remoteJid: rawRemoteJid,
-        body: decision.reply,
-        idempotencyKey
-      });
-
-      const finishedAt = nowDate().toISOString();
-      await commRepository.insertMessageIdempotent({
+      const reservedAt = nowDate().toISOString();
+      const { created: aiReserved, message: reservedAiMsg } = await commRepository.insertMessageIdempotent({
         id: crypto.randomUUID(),
         organization_id: params.channel.organization_id,
         conversation_id: params.conversation.id,
         channel_id: params.channel.id,
         contact_id: params.contact.id,
         provider: params.channel.provider,
-        external_message_id:
-          typeof sendRes.details?.externalMessageId === 'string'
-            ? sendRes.details.externalMessageId
-            : null,
+        external_message_id: null,
         direction: 'outbound',
         message_type: 'text',
         body: decision.reply,
         template_name: null,
         template_category: null,
-        status: sendRes.ok ? 'sent' : 'failed',
-        error_code: sendRes.ok ? null : sendRes.code,
-        error_message: sendRes.ok ? null : sendRes.userMessage,
+        status: 'queued',
+        error_code: null,
+        error_message: null,
         actor_type: 'automation',
         actor_user_id: null,
         idempotency_key: idempotencyKey,
@@ -2658,11 +2794,56 @@ export const masterProspectingService = {
           b2b_prospecting: true,
           b2b_stage: decision.stage,
           lead_id: lead.id,
+          dispatch_state: 'in_flight',
           handoff: decision.handoffToOwner,
           chosen_plan_id: validatedOffer && validatedOffer.valid ? validatedOffer.planId : null,
           discount_percent: validatedOffer && validatedOffer.valid ? validatedOffer.discountPercent : null
         },
-        created_at: finishedAt,
+        created_at: reservedAt,
+        updated_at: reservedAt
+      });
+
+      if (!aiReserved) {
+        return { handled: true, replied: false, reason: 'IDEMPOTENT_AI_REPLY_ALREADY_RESERVED' };
+      }
+
+      const adapter = getProviderAdapter(params.channel.provider);
+      markBotOutboundSent(params.channel.id, decision.reply);
+      let sendRes: Awaited<ReturnType<typeof adapter.sendText>>;
+      try {
+        sendRes = await adapter.sendText({
+          channel: params.channel,
+          toPhoneE164: params.contact.phone_e164,
+          remoteJid: rawRemoteJid,
+          body: decision.reply,
+          idempotencyKey
+        });
+      } catch (err: any) {
+        sendRes = {
+          ok: false,
+          code: 'AI_SEND_EXCEPTION',
+          userMessage: String(err?.message || 'Erro ao enviar resposta da Luna.')
+        };
+      }
+
+      const finishedAt = nowDate().toISOString();
+      await commRepository.updateMessage(params.channel.organization_id, reservedAiMsg.id, {
+        external_message_id:
+          typeof sendRes.details?.externalMessageId === 'string'
+            ? sendRes.details.externalMessageId
+            : null,
+        status: sendRes.ok ? 'sent' : 'failed',
+        error_code: sendRes.ok ? null : sendRes.code,
+        error_message: sendRes.ok ? null : sendRes.userMessage,
+        metadata_json: {
+          b2b_prospecting: true,
+          b2b_stage: decision.stage,
+          lead_id: lead.id,
+          dispatch_state: sendRes.ok ? 'sent' : 'failed',
+          handoff: decision.handoffToOwner,
+          chosen_plan_id: validatedOffer && validatedOffer.valid ? validatedOffer.planId : null,
+          discount_percent: validatedOffer && validatedOffer.valid ? validatedOffer.discountPercent : null
+        },
         updated_at: finishedAt
       });
 

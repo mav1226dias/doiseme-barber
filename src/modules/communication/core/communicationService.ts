@@ -1572,6 +1572,28 @@ export const communicationService = {
     }
 
     const diagnostics = await diagnoseEvolutionChannel(channel);
+    const dedicatedToProspecting =
+      await masterProspectingService.isOrganizationDedicatedToProspecting(actor.organizationId);
+    if (dedicatedToProspecting) {
+      diagnostics.checks.push({
+        key: 'bot_routing',
+        label: 'Roteamento do Bot de Agendamento',
+        status: 'warning',
+        code: 'ORG_DEDICATED_TO_B2B_PROSPECTING',
+        message:
+          'Esta organização está selecionada na Prospecção B2B (Luna) do Painel Master. Enquanto esse vínculo existir, o bot de agendamento fica suspenso neste canal.'
+      });
+      if (diagnostics.overallStatus === 'healthy') {
+        diagnostics.overallStatus = 'degraded';
+      }
+      if (
+        !diagnostics.recommendedAction ||
+        diagnostics.recommendedAction.startsWith('Canal pronto')
+      ) {
+        diagnostics.recommendedAction =
+          'Remova esta organização da Prospecção B2B (Painel Master) para voltar a responder o bot de agendamento neste chip.';
+      }
+    }
 
     await writeAudit({
       organizationId: actor.organizationId,
@@ -1584,7 +1606,8 @@ export const communicationService = {
         provider: channel.provider,
         overallStatus: diagnostics.overallStatus,
         liveState: diagnostics.liveState,
-        webhookReady: diagnostics.webhookReady
+        webhookReady: diagnostics.webhookReady,
+        ...(dedicatedToProspecting ? { dedicatedToProspecting: true } : {})
       },
       ip
     });

@@ -3,59 +3,102 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { Toaster } from 'sonner';
-import PublicLayout from './layouts/PublicLayout';
-import AdminLayout from './layouts/AdminLayout';
-import Landing from './pages/public/Landing';
-import DeliveryLanding from './pages/public/DeliveryLanding';
-import Booking from './pages/public/Booking';
-import Storefront from './pages/public/Storefront';
-import DigitalMenu from './pages/public/DigitalMenu';
-import Terms from './pages/public/Terms';
-import CommunicationTerms from './pages/public/CommunicationTerms';
-import Privacy from './pages/public/Privacy';
-import AffiliatePortal from './pages/public/AffiliatePortal';
-import AffiliateSalesPage from './pages/public/AffiliateSalesPage';
-import LashAffiliateSalesPage from './pages/public/LashAffiliateSalesPage';
-import KiwifySalesPage from './pages/public/KiwifySalesPage';
-import MediaKitShowcase from './pages/public/MediaKitShowcase';
-import Login from './pages/admin/Login';
-import DeliveryLogin from './pages/admin/DeliveryLogin';
-import Register from './pages/admin/Register';
-import ForgotPassword from './pages/admin/ForgotPassword';
-import ResetPassword from './pages/admin/ResetPassword';
-import Dashboard from './pages/admin/Dashboard';
-import Barbers from './pages/admin/Barbers';
-import MyCommissions from './pages/admin/MyCommissions';
-import Services from './pages/admin/Services';
-import Agenda from './pages/admin/Agenda';
-import Notifications from './pages/admin/Notifications';
-import Clients from './pages/admin/Clients';
-import Campaigns from './pages/admin/Campaigns';
-import Settings from './pages/admin/Settings';
-import Finances from './pages/admin/Finances';
-import Packages from './pages/admin/Packages';
-import Profile from './pages/admin/Profile';
-import BookingSite from './pages/admin/BookingSite';
-import MasterAdmin from './pages/admin/MasterAdmin';
-import Subscription from './pages/admin/Subscription';
-import Onboarding from './pages/admin/Onboarding';
-import StoreDashboard from './pages/admin/StoreDashboard';
-import StoreLayoutConfig from './pages/admin/StoreLayoutConfig';
-import StoreCategories from './pages/admin/StoreCategories';
-import StoreProducts from './pages/admin/StoreProducts';
-import MenuDashboard from './pages/admin/MenuDashboard';
-import MenuLayoutConfig from './pages/admin/MenuLayoutConfig';
-import MenuCategories from './pages/admin/MenuCategories';
-import MenuItems from './pages/admin/MenuItems';
-import CommunicationHub from './pages/admin/CommunicationHub';
 import ErrorBoundary from './components/ErrorBoundary';
 import { BusinessConfigProvider } from './context/BusinessConfigContext';
 import { getSessionAuth, getHomePathForRole, readStoredUserSegment, readStoredUserShowcaseMode } from './lib/auth';
 import { isDeliverySegment } from './lib/segments';
+
+const CHUNK_RETRY_KEY = 'doiseme_chunk_retry';
+const CHUNK_RETRY_WINDOW_MS = 15_000;
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+) {
+  return lazy(async () => {
+    try {
+      const mod = await importer();
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.removeItem(CHUNK_RETRY_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return mod;
+    } catch (error) {
+      if (typeof window !== 'undefined') {
+        try {
+          const raw = sessionStorage.getItem(CHUNK_RETRY_KEY);
+          const lastTs = raw ? Number(raw) : 0;
+          if (!lastTs || Date.now() - lastTs > CHUNK_RETRY_WINDOW_MS) {
+            sessionStorage.setItem(CHUNK_RETRY_KEY, String(Date.now()));
+            window.location.reload();
+            return new Promise<{ default: T }>(() => {});
+          }
+        } catch {
+          // ignore storage errors
+        }
+      }
+      throw error;
+    }
+  });
+}
+
+const PublicLayout = lazyWithRetry(() => import('./layouts/PublicLayout'));
+const AdminLayout = lazyWithRetry(() => import('./layouts/AdminLayout'));
+const Landing = lazyWithRetry(() => import('./pages/public/Landing'));
+const DeliveryLanding = lazyWithRetry(() => import('./pages/public/DeliveryLanding'));
+const Booking = lazyWithRetry(() => import('./pages/public/Booking'));
+const Storefront = lazyWithRetry(() => import('./pages/public/Storefront'));
+const DigitalMenu = lazyWithRetry(() => import('./pages/public/DigitalMenu'));
+const Terms = lazyWithRetry(() => import('./pages/public/Terms'));
+const CommunicationTerms = lazyWithRetry(() => import('./pages/public/CommunicationTerms'));
+const Privacy = lazyWithRetry(() => import('./pages/public/Privacy'));
+const AffiliatePortal = lazyWithRetry(() => import('./pages/public/AffiliatePortal'));
+const AffiliateSalesPage = lazyWithRetry(() => import('./pages/public/AffiliateSalesPage'));
+const LashAffiliateSalesPage = lazyWithRetry(() => import('./pages/public/LashAffiliateSalesPage'));
+const KiwifySalesPage = lazyWithRetry(() => import('./pages/public/KiwifySalesPage'));
+const MediaKitShowcase = lazyWithRetry(() => import('./pages/public/MediaKitShowcase'));
+const Login = lazyWithRetry(() => import('./pages/admin/Login'));
+const DeliveryLogin = lazyWithRetry(() => import('./pages/admin/DeliveryLogin'));
+const Register = lazyWithRetry(() => import('./pages/admin/Register'));
+const ForgotPassword = lazyWithRetry(() => import('./pages/admin/ForgotPassword'));
+const ResetPassword = lazyWithRetry(() => import('./pages/admin/ResetPassword'));
+const Dashboard = lazyWithRetry(() => import('./pages/admin/Dashboard'));
+const Barbers = lazyWithRetry(() => import('./pages/admin/Barbers'));
+const MyCommissions = lazyWithRetry(() => import('./pages/admin/MyCommissions'));
+const Services = lazyWithRetry(() => import('./pages/admin/Services'));
+const Agenda = lazyWithRetry(() => import('./pages/admin/Agenda'));
+const Clients = lazyWithRetry(() => import('./pages/admin/Clients'));
+const Campaigns = lazyWithRetry(() => import('./pages/admin/Campaigns'));
+const Settings = lazyWithRetry(() => import('./pages/admin/Settings'));
+const Finances = lazyWithRetry(() => import('./pages/admin/Finances'));
+const Profile = lazyWithRetry(() => import('./pages/admin/Profile'));
+const MasterAdmin = lazyWithRetry(() => import('./pages/admin/MasterAdmin'));
+const Subscription = lazyWithRetry(() => import('./pages/admin/Subscription'));
+const Onboarding = lazyWithRetry(() => import('./pages/admin/Onboarding'));
+const StoreDashboard = lazyWithRetry(() => import('./pages/admin/StoreDashboard'));
+const StoreLayoutConfig = lazyWithRetry(() => import('./pages/admin/StoreLayoutConfig'));
+const StoreCategories = lazyWithRetry(() => import('./pages/admin/StoreCategories'));
+const StoreProducts = lazyWithRetry(() => import('./pages/admin/StoreProducts'));
+const MenuDashboard = lazyWithRetry(() => import('./pages/admin/MenuDashboard'));
+const MenuLayoutConfig = lazyWithRetry(() => import('./pages/admin/MenuLayoutConfig'));
+const MenuCategories = lazyWithRetry(() => import('./pages/admin/MenuCategories'));
+const MenuItems = lazyWithRetry(() => import('./pages/admin/MenuItems'));
+const CommunicationHub = lazyWithRetry(() => import('./pages/admin/CommunicationHub'));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-screen bg-[#0A0A0A] text-white flex flex-col items-center justify-center gap-3 p-6">
+      <div className="w-8 h-8 rounded-full border-2 border-[#D4AF37]/25 border-t-[#D4AF37] animate-spin" />
+      <p className="text-xs font-medium tracking-wide text-zinc-400">Carregando...</p>
+    </div>
+  );
+}
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const session = getSessionAuth();
@@ -127,7 +170,8 @@ export default function App() {
         <Toaster richColors position="top-right" />
         <BusinessConfigProvider>
           <BrowserRouter>
-            <Routes>
+            <Suspense fallback={<RouteLoadingFallback />}>
+              <Routes>
             {/* Public Routes */}
             <Route path="/" element={<Landing />} />
             <Route path="/delivery" element={<DeliveryLanding />} />
@@ -198,7 +242,8 @@ export default function App() {
             <Route path="/:slug/loja" element={<LegacyShopSubpathRedirect subpath="loja" />} />
             <Route path="/:slug/cardapio" element={<LegacyShopSubpathRedirect subpath="cardapio" />} />
             <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+              </Routes>
+            </Suspense>
           </BrowserRouter>
         </BusinessConfigProvider>
       </ThemeProvider>

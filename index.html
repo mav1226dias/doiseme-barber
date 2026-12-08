@@ -15,7 +15,20 @@
     <title>DoisemePRO - Sistema de Agendamento e Gestão</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="doiseme-boot-splash"
+        style="min-height:100vh;background:#0a0a0a;color:#fafafa;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;font-family:system-ui,-apple-system,sans-serif;"
+      >
+        <div
+          style="width:36px;height:36px;border-radius:9999px;border:3px solid rgba(212,175,55,0.22);border-top-color:#D4AF37;animation:doisemeSpin 0.8s linear infinite;"
+        ></div>
+        <div style="font-size:13px;font-weight:600;letter-spacing:0.04em;color:#e4e4e7;">
+          Carregando DoisemePRO...
+        </div>
+        <style>@keyframes doisemeSpin{to{transform:rotate(360deg)}}</style>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

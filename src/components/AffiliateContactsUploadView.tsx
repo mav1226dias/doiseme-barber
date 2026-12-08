@@ -147,10 +147,10 @@ export default function AffiliateContactsUploadView({
   // Dispatch mode (Luna AI vs Manual template)
   const [dispatchMode, setDispatchMode] = useState<'luna' | 'manual'>('luna');
   const [lunaTemplate, setLunaTemplate] = useState(
-    'Oi {nome}, tudo bem? Sou a Luna, assistente do Marcus 😊 Vi seu trabalho com cílios e fiquei curiosa: quando alguma cliente chama no WhatsApp à noite ou enquanto você está atendendo com as mãos ocupadas na pinça, quem consegue responder por aí?'
+    'Oi {nome}, tudo bem? Acompanhei seu trabalho na área da beleza e achei incrível o capricho no seu conteúdo ✨ Posso te fazer uma pergunta rápida?'
   );
   const [manualTemplate, setManualTemplate] = useState(
-    `Oi {nome}! Tudo bem? Vi seu trabalho como lash designer e queria te mostrar o DoisemePRO: agenda online 24h sem app e sem senha, confirmação automática no WhatsApp e alerta quando a cliente passa 20 dias sem voltar pra manutenção.\n\nDá para testar 7 dias grátis aqui:\n{link}`
+    'Oi {nome}, tudo bem? Adorei acompanhar seu trabalho na área da beleza feminina ✨ Posso te fazer uma pergunta rápida sobre parcerias no seu nicho?'
   );
   const [dispatching, setDispatching] = useState(false);
 
@@ -522,8 +522,8 @@ export default function AffiliateContactsUploadView({
             <div className="flex items-center justify-between text-xs text-zinc-400 mb-1.5">
               <label>
                 {dispatchMode === 'luna'
-                  ? 'Mensagem inicial da Luna (ela continua a conversa automaticamente quando responderem):'
-                  : 'Mensagem em lote (use {nome} e {link}):'}
+                  ? '1ª mensagem da Luna (elogio + pergunta de abertura, sem link):'
+                  : 'Mensagem em lote (dica: na 1ª abordagem evite enviar {link} de cara):'}
               </label>
               <span className="text-[11px] font-mono text-[#D4AF37]">/lash/{affiliateCode}</span>
             </div>

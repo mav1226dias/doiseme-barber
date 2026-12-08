@@ -82,6 +82,7 @@ import {
 import { buildDemoDigitalMenuConfig, DIGITAL_MENU_DEMO_VERSION } from './src/lib/digitalMenuDemo.js';
 import {
   DEFAULT_BEAUTY_NICHE,
+  DEFAULT_MUSE_TRAINING_PHONE,
   DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT,
   MAX_SUB_AFFILIATE_COMMISSION_PERCENT,
   MIN_SUB_AFFILIATE_COMMISSION_PERCENT,
@@ -94,6 +95,9 @@ import {
   getAffiliateEvoConfigKey,
   getAffiliateEvoLogsKey,
   normalizeAffiliateWhatsAppSlot,
+  parseAffiliateSlashCommand,
+  phonesMatchBr,
+  resolvePublicAffiliateOrigin,
   slugifyAffiliateCode,
   validateSubAffiliateCommission,
   type AffiliateCoachingConfig,
@@ -122,7 +126,10 @@ import {
   EVOLUTION_KEEPALIVE_INTERVAL_MS,
   createEvolutionKeepaliveRunner
 } from './src/services/evolutionKeepaliveService.js';
-import { resolvePublicWebhookBaseUrl } from './src/modules/communication/adapters/evolutionAdapter.js';
+import {
+  resolvePublicWebhookBaseUrl,
+  setRuntimePlatformEvolutionConfig
+} from './src/modules/communication/adapters/evolutionAdapter.js';
 import {
   AffiliateCodeSchema,
   AffiliateLoginSchema,
@@ -352,6 +359,19 @@ export async function ensureStartupSync() {
       } catch (linkSeedErr) {
         console.warn('[STARTUP_MP_LINK_SEED_WARN]', linkSeedErr);
       }
+
+      // Sync Master-panel Evolution API credentials (Supabase platform_settings) into the Communication Hub adapter
+      // so the WhatsApp booking bot always uses the same active VPS configured in the Master panel.
+      try {
+        const resolvedEvo = await resolveEvolutionConfig();
+        setRuntimePlatformEvolutionConfig(
+          resolvedEvo.source === 'database'
+            ? { apiUrl: resolvedEvo.apiUrl, apiKey: resolvedEvo.apiKey }
+            : null
+        );
+      } catch (evoSyncErr) {
+        console.warn('[STARTUP_EVO_CRED_SYNC_WARN]', evoSyncErr);
+      }
     } catch (e: any) {
       if (e?.message?.includes('fetch failed') || e?.message?.includes('ENOTFOUND')) {
         console.error('\n[CRITICAL ERROR] 🚨 SUPABASE PROJECT PAUSED OR UNREACHABLE 🚨');
@@ -557,39 +577,45 @@ async function startServer() {
   });
 
   // 3. Comprehensive Security Headers (Helmet + strict CSP + HSTS + Referrer + Permissions-Policy)
+  // Em desenvolvimento (!IS_PRODUCTION), Nginx do Preview gerencia frame-ancestors sem conflito de CSP/COOP/HSTS duplo.
   app.use(
     helmet({
-      contentSecurityPolicy: {
-        directives: {
-          defaultSrc: ["'self'"],
-          scriptSrc: ["'self'", "'unsafe-inline'"],
-          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-          fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
-          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-          connectSrc: [
-            "'self'",
-            'https://*.supabase.co',
-            'wss://*.supabase.co',
-            'https://api.mercadopago.com'
-          ],
-          objectSrc: ["'none'"],
-          baseUri: ["'self'"],
-          formAction: ["'self'"],
-          frameAncestors: [
-            "'self'",
-            'https://aistudio.google.com',
-            'https://*.google.com',
-            'https://*.googleusercontent.com',
-            'https://*.run.app'
-          ],
-          upgradeInsecureRequests: IS_PRODUCTION ? [] : null
-        }
-      },
-      strictTransportSecurity: {
-        maxAge: 31536000,
-        includeSubDomains: true,
-        preload: true
-      },
+      contentSecurityPolicy: IS_PRODUCTION
+        ? {
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: ["'self'", "'unsafe-inline'"],
+              styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+              fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+              imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+              connectSrc: [
+                "'self'",
+                'https://*.supabase.co',
+                'wss://*.supabase.co',
+                'https://api.mercadopago.com'
+              ],
+              objectSrc: ["'none'"],
+              baseUri: ["'self'"],
+              formAction: ["'self'"],
+              frameAncestors: [
+                "'self'",
+                'https://aistudio.google.com',
+                'https://*.google.com',
+                'https://*.googleusercontent.com',
+                'https://*.run.app'
+              ],
+              upgradeInsecureRequests: []
+            }
+          }
+        : false,
+      strictTransportSecurity: IS_PRODUCTION
+        ? {
+            maxAge: 31536000,
+            includeSubDomains: true,
+            preload: true
+          }
+        : false,
+      crossOriginOpenerPolicy: IS_PRODUCTION ? { policy: 'same-origin' } : false,
       referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
       crossOriginEmbedderPolicy: false,
       crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -11291,10 +11317,7 @@ async function startServer() {
     ]);
     await cloudNicheDb.setPlatformSetting(`affiliate_parent_map:${created.id}`, String(parentAffiliate.id));
 
-    const cleanOrigin =
-      originHint && /^https?:\/\//i.test(originHint)
-        ? originHint.replace(/\/+$/, '')
-        : 'https://doisemepro.vercel.app';
+    const cleanOrigin = resolvePublicAffiliateOrigin(originHint);
 
     return {
       ok: true,
@@ -11679,7 +11702,10 @@ async function startServer() {
         { forceReset }
       );
       if (!result.ok) {
-        return res.status(502).json({ error: result.error || 'Não foi possível iniciar a conexão do WhatsApp na Evolution API.' });
+        const isTimeout = /tempo esgotado|timeout/i.test(String(result.error || ''));
+        return res
+          .status(isTimeout ? 504 : 502)
+          .json({ error: result.error || 'Não foi possível iniciar a conexão do WhatsApp na Evolution API.' });
       }
       res.json({
         ...result,
@@ -11692,6 +11718,11 @@ async function startServer() {
             : null
       });
     } catch (e: any) {
+      if (e?.name === 'AbortError' || /aborted/i.test(String(e?.message || ''))) {
+        return res
+          .status(504)
+          .json({ error: 'Tempo esgotado ao conectar com a Evolution API. Aguarde alguns segundos e tente novamente.' });
+      }
       console.error('[AFFILIATE_EVO_CONNECT_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao gerar conexão na Evolution API'));
     }
@@ -11771,11 +11802,8 @@ async function startServer() {
 
       const rawContacts = Array.isArray(req.body?.contacts) ? req.body.contacts : [];
       const template = String(req.body?.template || '').trim();
-      const baseOrigin = String(req.body?.origin || '').trim().replace(/\/+$/, '');
-      const lashUrl =
-        baseOrigin && /^https?:\/\//i.test(baseOrigin)
-          ? `${baseOrigin}/lash/${req.affiliate.code}`
-          : `https://doisemepro.vercel.app/lash/${req.affiliate.code}`;
+      const baseOrigin = resolvePublicAffiliateOrigin(String(req.body?.origin || '').trim());
+      const lashUrl = `${baseOrigin}/lash/${req.affiliate.code}`;
 
       if (rawContacts.length === 0 || rawContacts.length > 25) {
         return res.status(400).json({ error: 'Envie entre 1 e 25 contatos por lote.' });
@@ -11903,22 +11931,25 @@ async function startServer() {
     affiliate: any,
     originHint?: string
   ): Promise<AffiliateEvoLunaConfig> => {
-    const cleanOrigin =
-      originHint && /^https?:\/\//i.test(originHint)
-        ? originHint.replace(/\/+$/, '')
-        : 'https://doisemepro.vercel.app';
+    const cleanOrigin = resolvePublicAffiliateOrigin(originHint);
     const defaultOfferUrl = `${cleanOrigin}/lash/${affiliate.code}`;
 
     try {
       const raw = await cloudNicheDb.getPlatformSetting(`affiliate_evo_luna:${affiliate.id}`);
       if (raw) {
         const parsed = JSON.parse(raw);
+        const storedOfferUrl =
+          typeof parsed?.offerUrl === 'string' && parsed.offerUrl.trim() ? parsed.offerUrl.trim() : '';
+        const sanitizedOfferUrl =
+          storedOfferUrl && !/localhost|127\.0\.0\.1|ais-dev-|ais-pre-|\.run\.app/i.test(storedOfferUrl)
+            ? storedOfferUrl
+            : defaultOfferUrl;
         return {
           enabled: Boolean(parsed?.enabled),
           autoReplyIncoming: parsed?.autoReplyIncoming !== false,
           prospectingMode:
             parsed?.prospectingMode === 'lash_clients' ? 'lash_clients' : 'micro_influencers_beauty',
-          offerUrl: typeof parsed?.offerUrl === 'string' && parsed.offerUrl.trim() ? parsed.offerUrl.trim() : defaultOfferUrl,
+          offerUrl: sanitizedOfferUrl,
           businessType: typeof parsed?.businessType === 'string' && parsed.businessType.trim() ? parsed.businessType.trim() : 'lash_design',
           customInstructions: typeof parsed?.customInstructions === 'string' ? parsed.customInstructions.slice(0, 1400) : '',
           pausedPhones: Array.isArray(parsed?.pausedPhones) ? parsed.pausedPhones.map(String).slice(0, 300) : [],
@@ -12315,10 +12346,7 @@ async function startServer() {
     latestUserMessage: string;
     origin?: string;
   }) => {
-    const cleanOrigin =
-      params.origin && /^https?:\/\//i.test(params.origin)
-        ? params.origin.replace(/\/+$/, '')
-        : 'https://doisemepro.vercel.app';
+    const cleanOrigin = resolvePublicAffiliateOrigin(params.origin);
     const lashSalesUrl = `${cleanOrigin}/lash/${params.affiliate.code}`;
     const generalSalesUrl = `${cleanOrigin}/r/${params.affiliate.code}`;
 
@@ -12526,53 +12554,226 @@ async function startServer() {
     }
   });
 
-  // Safe auto-reply sync tick for WhatsApp #1: answers unanswered incoming chats while Luna is enabled
-  api.post('/affiliate/me/evolution/luna/sync', authenticateAffiliate, async (req: any, res) => {
-    try {
-      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
-      const [{ runtimeConfig, instanceName }, luna, coaching, contacts] = await Promise.all([
-        resolveAffiliateEvoRuntime(req.affiliate, 'prospecting'),
-        getAffiliateEvoLunaConfig(req.affiliate, origin),
-        getAffiliateCoachingConfig(req.affiliate.id),
-        getAffiliateEvoContacts(req.affiliate.id)
-      ]);
+  const isAffiliateTrainerChat = async (
+    affiliate: any,
+    coaching: AffiliateCoachingConfig,
+    chatPhone: string,
+    runtimeConfig: any,
+    instanceName: string,
+    checkConnectedFallback = false
+  ): Promise<boolean> => {
+    if (phonesMatchBr(chatPhone, DEFAULT_MUSE_TRAINING_PHONE)) return true;
+    if (coaching.museReportPhone && phonesMatchBr(chatPhone, coaching.museReportPhone)) return true;
+    if (affiliate?.phone_whatsapp && phonesMatchBr(chatPhone, affiliate.phone_whatsapp)) return true;
+    if (checkConnectedFallback && runtimeConfig?.apiUrl && runtimeConfig?.apiKey && instanceName) {
+      try {
+        const state = await getEvolutionConnectionState(runtimeConfig, instanceName);
+        if (state?.connectedPhone && phonesMatchBr(chatPhone, state.connectedPhone)) {
+          return true;
+        }
+      } catch {
+        // non-critical
+      }
+    }
+    return false;
+  };
 
-      if (!luna.enabled || !luna.autoReplyIncoming) {
-        return res.json({
-          enabled: luna.enabled,
-          autoReplyIncoming: luna.autoReplyIncoming,
-          processed: 0,
-          repliedCount: 0,
-          replies: [],
-          luna
+  const affiliateSyncInFlight = new Map<string, Promise<any>>();
+  const affiliateOutreachInFlight = new Set<string>();
+
+  const runAffiliateProspectingSync = (affiliate: any, originHint?: string) => {
+    const affiliateId = String(affiliate?.id || '');
+    const existingSync = affiliateId ? affiliateSyncInFlight.get(affiliateId) : undefined;
+    if (existingSync) {
+      return existingSync;
+    }
+
+    const syncJob = (async () => {
+    const [{ runtimeConfig, instanceName }, luna, coaching, contacts] = await Promise.all([
+      resolveAffiliateEvoRuntime(affiliate, 'prospecting'),
+      getAffiliateEvoLunaConfig(affiliate, originHint),
+      getAffiliateCoachingConfig(affiliate.id),
+      getAffiliateEvoContacts(affiliate.id)
+    ]);
+
+    if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
+      return {
+        enabled: luna.enabled,
+        autoReplyIncoming: luna.autoReplyIncoming,
+        processed: 0,
+        repliedCount: 0,
+        coachingRepliedCount: 0,
+        replies: [] as Array<{ phone: string; name: string; reply: string; stage: string; createdAffiliateCode?: string }>,
+        coachingEvents: [] as Array<{ phone: string; intent: string; reply: string; createdAffiliateCode?: string }>,
+        luna,
+        coaching
+      };
+    }
+
+    const fetchedChats = await fetchEvolutionChats(runtimeConfig, instanceName, 20);
+    if (!fetchedChats.ok) {
+      return {
+        enabled: luna.enabled,
+        autoReplyIncoming: luna.autoReplyIncoming,
+        processed: 0,
+        repliedCount: 0,
+        coachingRepliedCount: 0,
+        replies: [] as Array<{ phone: string; name: string; reply: string; stage: string; createdAffiliateCode?: string }>,
+        coachingEvents: [] as Array<{ phone: string; intent: string; reply: string; createdAffiliateCode?: string }>,
+        evolutionError: fetchedChats.error,
+        luna,
+        coaching
+      };
+    }
+
+    const nowMs = Date.now();
+    const maxAgeMs = 12 * 60 * 60 * 1000;
+    const processedCoachingIds = new Set(coaching.processedCoachingMessageIds);
+    const repliedSet = new Set(luna.repliedMessageIds);
+    const pausedSet = new Set(luna.pausedPhones);
+    const nextInsights = { ...luna.chatInsights };
+
+    let currentCoaching: AffiliateCoachingConfig = { ...coaching };
+    const newLogs: AffiliateEvoDispatchLog[] = [];
+    const coachingEvents: Array<{ phone: string; intent: string; reply: string; createdAffiliateCode?: string }> = [];
+    const replies: Array<{ phone: string; name: string; reply: string; stage: string; createdAffiliateCode?: string }> = [];
+    let processed = 0;
+
+    // STEP 1: Single-number training & commands (/treinamento, /relatorio, /limpar-treinamento, /criar-afiliado, /ajuda)
+    // Runs even if Luna auto-reply is paused, and supports Note-to-Self ("Mensagens para mim") on +5553981536614.
+    for (const chat of fetchedChats.chats) {
+      if (coachingEvents.length >= 2) break;
+      const normPhone = normalizeWhatsAppNumber(chat.phone);
+      if (!normPhone) continue;
+      if (chat.lastTimestamp && nowMs - chat.lastTimestamp > maxAgeMs) continue;
+      if (chat.lastMessageId && processedCoachingIds.has(chat.lastMessageId)) continue;
+
+      const quickCmd = parseAffiliateSlashCommand(chat.lastMessage || '');
+      const knownTrainer = await isAffiliateTrainerChat(
+        affiliate,
+        currentCoaching,
+        normPhone,
+        runtimeConfig,
+        instanceName,
+        Boolean(quickCmd)
+      );
+
+      // Only fetch messages if it's an authorized trainer phone OR a slash command on self/connected chat
+      if (!knownTrainer) continue;
+      if (chat.lastMessageFromMe && chat.lastMessage && !quickCmd) continue;
+
+      processed += 1;
+      const msgRes = await fetchEvolutionChatMessages(runtimeConfig, instanceName, chat.remoteJid || normPhone, 16);
+      const msgs = msgRes.messages || [];
+      const latestMsg = msgs[msgs.length - 1];
+      if (!latestMsg || processedCoachingIds.has(latestMsg.id)) {
+        if (chat.lastMessageId) processedCoachingIds.add(chat.lastMessageId);
+        continue;
+      }
+
+      const cmd = parseAffiliateSlashCommand(latestMsg.text);
+      // In Note-to-Self (fromMe === true), only act on explicit slash commands so normal personal notes aren't intercepted
+      if (latestMsg.fromMe && !cmd) {
+        if (chat.lastMessageId) processedCoachingIds.add(chat.lastMessageId);
+        processedCoachingIds.add(latestMsg.id);
+        continue;
+      }
+
+      try {
+        let replyText = '';
+        let intentLabel = 'general_chat';
+        let createdAffiliateCode: string | undefined;
+
+        if (cmd?.type === 'train') {
+          const newNote: LunaTrainingNote = {
+            id: nodeCrypto.randomUUID(),
+            instruction: cmd.instruction,
+            source: 'whatsapp',
+            createdAt: new Date().toISOString()
+          };
+          const updatedNotes = [...currentCoaching.trainingNotes, newNote].slice(-30);
+          currentCoaching = {
+            ...currentCoaching,
+            trainingNotes: updatedNotes
+          };
+          intentLabel = 'train_approach';
+          replyText = `🧠 *Treinamento salvo na hora!*\n\n*Nova instrução ativa na Luna:*\n"${cmd.instruction}"\n\nTotal de regras ativas: *${updatedNotes.length}*.\nJá vou seguir esse direcionamento nas próximas abordagens no WhatsApp!`;
+        } else if (cmd?.type === 'train_clear') {
+          currentCoaching = {
+            ...currentCoaching,
+            trainingNotes: []
+          };
+          intentLabel = 'train_approach';
+          replyText =
+            '♻️ *Regras de treinamento limpas!*\nA Luna voltou ao roteiro base: primeira mensagem sempre leve, com elogio ao trabalho na beleza e pergunta de abertura (sem link e sem falar de comissão logo de cara).';
+        } else if (cmd?.type === 'train_help' || cmd?.type === 'help') {
+          replyText = [
+            '💡 *Comandos da Luna direto neste número:*',
+            '',
+            '• */treinamento* _seu prompt de correção_ — ajusta na hora como a Luna aborda e responde.',
+            '• */limpar-treinamento* — apaga as regras extras de treinamento.',
+            '• */relatorio* — envia números ao vivo da prospecção e da sua rede.',
+            '• */criar-afiliado Nome | email@exemplo.com | 30% | 11999998888* — cadastra novo afiliado (até 40%).'
+          ].join('\n');
+        } else {
+          const history = msgs
+            .slice(0, -1)
+            .slice(-10)
+            .map((m) => ({
+              role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
+              text: m.text
+            }));
+          const result = await processMuseCoachingMessage({
+            affiliate,
+            coaching: currentCoaching,
+            museMessage: latestMsg.text,
+            history,
+            origin: originHint,
+            sourcePhone: normPhone
+          });
+          currentCoaching = result.coaching;
+          replyText = result.decision.reply;
+          intentLabel = result.decision.intent;
+          createdAffiliateCode = result.createdAffiliate?.code;
+        }
+
+        const targetPhone = normalizeWhatsAppNumber(chat.phone) || normPhone;
+        const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, targetPhone, replyText);
+
+        newLogs.push({
+          id: nodeCrypto.randomUUID(),
+          phone: targetPhone,
+          recipientName: 'Muse · Treinamento Luna (WPP 1)',
+          preview: replyText.slice(0, 120),
+          status: sendRes.ok ? 'sent' : 'failed',
+          messageId: sendRes.messageId,
+          error: sendRes.error,
+          createdAt: new Date().toISOString()
         });
+
+        if (sendRes.ok) {
+          if (chat.lastMessageId) processedCoachingIds.add(chat.lastMessageId);
+          processedCoachingIds.add(latestMsg.id);
+          if (sendRes.messageId) processedCoachingIds.add(sendRes.messageId);
+          currentCoaching = {
+            ...currentCoaching,
+            museReportPhone: currentCoaching.museReportPhone || normPhone,
+            processedCoachingMessageIds: Array.from(processedCoachingIds)
+          };
+          coachingEvents.push({
+            phone: targetPhone,
+            intent: intentLabel,
+            reply: replyText,
+            createdAffiliateCode
+          });
+        }
+      } catch (coachErr: any) {
+        console.warn('[AFFILIATE_SINGLE_NUM_COACH_WARN]', coachErr?.message || coachErr);
       }
+    }
 
-      if (!runtimeConfig.apiUrl || !runtimeConfig.apiKey || !instanceName) {
-        return res.json({ enabled: true, processed: 0, repliedCount: 0, replies: [], luna });
-      }
-
-      const fetchedChats = await fetchEvolutionChats(runtimeConfig, instanceName, 20);
-      if (!fetchedChats.ok) {
-        return res.json({
-          enabled: true,
-          processed: 0,
-          repliedCount: 0,
-          replies: [],
-          evolutionError: fetchedChats.error,
-          luna
-        });
-      }
-
-      const nowMs = Date.now();
-      const maxAgeMs = 12 * 60 * 60 * 1000;
-      const repliedSet = new Set(luna.repliedMessageIds);
-      const pausedSet = new Set(luna.pausedPhones);
-      const nextInsights = { ...luna.chatInsights };
-      const newLogs: AffiliateEvoDispatchLog[] = [];
-      const replies: Array<{ phone: string; name: string; reply: string; stage: string; createdAffiliateCode?: string }> = [];
-
-      let processed = 0;
+    // STEP 2: Prospecting auto-reply for leads when Luna is enabled
+    if (luna.enabled && luna.autoReplyIncoming) {
       for (const chat of fetchedChats.chats) {
         if (replies.length >= 3) break;
         const normPhone = normalizeWhatsAppNumber(chat.phone);
@@ -12581,16 +12782,31 @@ async function startServer() {
         if (!chat.lastMessageId || repliedSet.has(chat.lastMessageId)) continue;
         if (chat.lastTimestamp && nowMs - chat.lastTimestamp > maxAgeMs) continue;
 
+        const isTrainer = await isAffiliateTrainerChat(
+          affiliate,
+          currentCoaching,
+          normPhone,
+          runtimeConfig,
+          instanceName,
+          true
+        );
+        if (isTrainer) continue;
+
         processed += 1;
-        const msgRes = await fetchEvolutionChatMessages(runtimeConfig, instanceName, normPhone, 16);
+        const msgRes = await fetchEvolutionChatMessages(runtimeConfig, instanceName, chat.remoteJid || normPhone, 16);
         const msgs = msgRes.messages || [];
         const latestMsg = msgs[msgs.length - 1];
         if (!latestMsg || latestMsg.fromMe || repliedSet.has(latestMsg.id)) {
           repliedSet.add(chat.lastMessageId);
           continue;
         }
+        if (parseAffiliateSlashCommand(latestMsg.text)) {
+          repliedSet.add(chat.lastMessageId);
+          repliedSet.add(latestMsg.id);
+          continue;
+        }
 
-        const contactRecord = contacts.find((c) => normalizeWhatsAppNumber(c.phone) === normPhone);
+        const contactRecord = contacts.find((c) => phonesMatchBr(c.phone, normPhone));
         const history = msgs.slice(0, -1).slice(-12).map((m) => ({
           role: (m.fromMe ? 'assistant' : 'user') as 'assistant' | 'user',
           text: m.text
@@ -12598,38 +12814,38 @@ async function startServer() {
 
         try {
           const decision = await runAffiliateProspectingTurn({
-            affiliate: req.affiliate,
+            affiliate,
             luna,
-            coaching,
+            coaching: currentCoaching,
             contactName: contactRecord?.name || chat.name || normPhone,
             normPhone,
             city: contactRecord?.city || null,
             notes: contactRecord?.notes || null,
             history,
             latestUserMessage: latestMsg.text,
-            origin
+            origin: originHint
           });
 
           let replyText = decision.reply;
           let createdCode: string | undefined;
 
-          if (decision.proposedAffiliate?.readyToCreate && coaching.autoCreateAffiliatesByLuna) {
+          if (decision.proposedAffiliate?.readyToCreate && currentCoaching.autoCreateAffiliatesByLuna) {
             const createdRes = await createSubAffiliateForParent(
-              req.affiliate,
+              affiliate,
               {
                 name: decision.proposedAffiliate.name,
                 email: decision.proposedAffiliate.email,
                 phoneWhatsapp: decision.proposedAffiliate.phoneWhatsapp || normPhone,
                 commissionPercent: clampSubAffiliateCommission(
-                  decision.proposedAffiliate.commissionPercent ?? coaching.defaultSubAffiliateCommission,
-                  coaching.defaultSubAffiliateCommission
+                  decision.proposedAffiliate.commissionPercent ?? currentCoaching.defaultSubAffiliateCommission,
+                  currentCoaching.defaultSubAffiliateCommission
                 ),
                 code: decision.proposedAffiliate.code,
                 niche: decision.proposedAffiliate.niche || DEFAULT_BEAUTY_NICHE,
                 sourcePhone: normPhone
               },
               'luna',
-              origin
+              originHint
             );
             if (createdRes.ok && createdRes.affiliate && createdRes.urls) {
               createdCode = createdRes.affiliate.code;
@@ -12637,11 +12853,15 @@ async function startServer() {
             }
           }
 
-          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, normPhone, replyText);
+          // Mark message IDs as handled BEFORE sending so Evolution timeouts/502s never resend the same reply in a loop
+          if (chat.lastMessageId) repliedSet.add(chat.lastMessageId);
+          if (latestMsg.id) repliedSet.add(latestMsg.id);
+          const targetPhone = normalizeWhatsAppNumber(chat.phone) || normPhone;
+          const sendRes = await sendEvolutionTextMessage(runtimeConfig, instanceName, targetPhone, replyText);
           newLogs.push({
             id: nodeCrypto.randomUUID(),
-            phone: normPhone,
-            recipientName: `${chat.name || normPhone} (Luna Auto)`,
+            phone: targetPhone,
+            recipientName: `${chat.name || targetPhone} (Luna Auto)`,
             preview: replyText.slice(0, 120),
             status: sendRes.ok ? 'sent' : 'failed',
             messageId: sendRes.messageId,
@@ -12650,8 +12870,6 @@ async function startServer() {
           });
 
           if (sendRes.ok) {
-            repliedSet.add(chat.lastMessageId);
-            repliedSet.add(latestMsg.id);
             if (decision.shouldPauseAutomation) {
               pausedSet.add(normPhone);
             }
@@ -12679,28 +12897,66 @@ async function startServer() {
           console.warn('[AFFILIATE_LUNA_SYNC_CHAT_WARN]', aiErr?.message || aiErr);
         }
       }
+    }
 
-      if (newLogs.length > 0) {
-        await appendAffiliateEvoLogs(req.affiliate.id, newLogs, 'prospecting');
+    if (newLogs.length > 0) {
+      await appendAffiliateEvoLogs(affiliate.id, newLogs, 'prospecting');
+    }
+    if (replies.length > 0) {
+      await saveAffiliateEvoContacts(affiliate.id, contacts);
+    }
+
+    const coachingChanged =
+      coachingEvents.length > 0 ||
+      currentCoaching.trainingNotes.length !== coaching.trainingNotes.length ||
+      processedCoachingIds.size !== coaching.processedCoachingMessageIds.length;
+
+    const savedCoaching = coachingChanged
+      ? await saveAffiliateCoachingConfig(affiliate.id, {
+          ...currentCoaching,
+          processedCoachingMessageIds: Array.from(processedCoachingIds)
+        })
+      : coaching;
+
+    const savedLuna =
+      replies.length > 0 || repliedSet.size !== luna.repliedMessageIds.length
+        ? await saveAffiliateEvoLunaConfig(affiliate.id, {
+            ...luna,
+            repliedMessageIds: Array.from(repliedSet),
+            pausedPhones: Array.from(pausedSet),
+            chatInsights: nextInsights
+          })
+        : luna;
+
+    return {
+      enabled: savedLuna.enabled,
+      autoReplyIncoming: savedLuna.autoReplyIncoming,
+      processed,
+      repliedCount: replies.length,
+      coachingRepliedCount: coachingEvents.length,
+      replies,
+      coachingEvents,
+      luna: savedLuna,
+      coaching: savedCoaching
+    };
+    })().finally(() => {
+      if (affiliateId) {
+        affiliateSyncInFlight.delete(affiliateId);
       }
-      if (replies.length > 0) {
-        await saveAffiliateEvoContacts(req.affiliate.id, contacts);
-      }
+    });
 
-      const savedLuna = await saveAffiliateEvoLunaConfig(req.affiliate.id, {
-        ...luna,
-        repliedMessageIds: Array.from(repliedSet),
-        pausedPhones: Array.from(pausedSet),
-        chatInsights: nextInsights
-      });
+    if (affiliateId) {
+      affiliateSyncInFlight.set(affiliateId, syncJob);
+    }
+    return syncJob;
+  };
 
-      res.json({
-        enabled: savedLuna.enabled,
-        processed,
-        repliedCount: replies.length,
-        replies,
-        luna: savedLuna
-      });
+  // Safe auto-reply sync tick for WhatsApp #1: answers unanswered incoming chats AND processes /treinamento commands
+  api.post('/affiliate/me/evolution/luna/sync', authenticateAffiliate, async (req: any, res) => {
+    try {
+      const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
+      const syncResult = await runAffiliateProspectingSync(req.affiliate, origin);
+      res.json(syncResult);
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_LUNA_SYNC_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro na sincronização automática da Luna'));
@@ -12709,6 +12965,13 @@ async function startServer() {
 
   // Launch Luna first-contact outreach for selected uploaded contacts on WhatsApp #1
   api.post('/affiliate/me/evolution/luna/outreach', authenticateAffiliate, async (req: any, res) => {
+    const affId = String(req.affiliate?.id || '');
+    if (affId && affiliateOutreachInFlight.has(affId)) {
+      return res.status(409).json({
+        error: 'Já existe um disparo da Luna em andamento para este número. Aguarde a conclusão para evitar duplicidade.'
+      });
+    }
+    if (affId) affiliateOutreachInFlight.add(affId);
     try {
       const origin = typeof req.body?.origin === 'string' ? req.body.origin : undefined;
       const contactIds: string[] = Array.isArray(req.body?.contactIds) ? req.body.contactIds.map(String) : [];
@@ -12738,8 +13001,8 @@ async function startServer() {
 
       const defaultLunaOpener =
         luna.prospectingMode === 'micro_influencers_beauty'
-          ? `Oi {nome}, tudo bem? Sou a Luna, da equipe do ${req.affiliate.name || 'Muse'} 😊 Acompanhei seu trabalho no nicho de beleza feminina e estamos selecionando microinfluenciadoras para uma parceria com até ${MAX_SUB_AFFILIATE_COMMISSION_PERCENT}% de comissão recorrente indicando o DoisemePRO (sistema de agenda 24h com WhatsApp automático para lash, nails, salão e estética). Você já trabalha com divulgação de ferramentas para profissionais da área?`
-          : 'Oi {nome}, tudo bem? Sou a Luna 😊 Vi seu trabalho no nicho de beleza feminina e fiquei curiosa: quando alguma cliente chama no WhatsApp fora do horário ou enquanto você está atendendo com as mãos ocupadas, quem consegue responder por aí?';
+          ? 'Oi {nome}, tudo bem? Acompanhei seu trabalho na área da beleza e achei incrível o capricho no seu conteúdo ✨ Posso te fazer uma pergunta rápida?'
+          : 'Oi {nome}, tudo bem? Vi seu trabalho como lash designer e achei lindo demais ✨ Posso te fazer uma pergunta rápida sobre a rotina do seu estúdio?';
 
       const templateToUse = customTemplate || defaultLunaOpener;
       const newLogs: AffiliateEvoDispatchLog[] = [];
@@ -12797,6 +13060,8 @@ async function startServer() {
     } catch (e: any) {
       console.error('[AFFILIATE_EVO_LUNA_OUTREACH_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao disparar contatos pela Luna'));
+    } finally {
+      if (affId) affiliateOutreachInFlight.delete(affId);
     }
   });
 
@@ -12853,7 +13118,7 @@ async function startServer() {
 
   api.post('/affiliate/me/evolution/coaching/train', authenticateAffiliate, async (req: any, res) => {
     try {
-      const instruction = sanitizePlainText(String(req.body?.instruction || ''), 240);
+      const instruction = sanitizePlainText(String(req.body?.instruction || ''), 800);
       if (!instruction || instruction.length < 4) {
         return res.status(400).json({ error: 'Escreva uma orientação com pelo menos 4 caracteres para treinar a Luna.' });
       }
@@ -13598,6 +13863,11 @@ async function startServer() {
       }
 
       const resolved = await resolveEvolutionConfig();
+      setRuntimePlatformEvolutionConfig(
+        resolved.source === 'database'
+          ? { apiUrl: resolved.apiUrl, apiKey: resolved.apiKey }
+          : null
+      );
       res.json({
         success: true,
         configured: Boolean(resolved.apiUrl && resolved.apiKey),
@@ -13781,7 +14051,10 @@ async function startServer() {
 
       const result = await connectEvolutionInstance(evoConfig, instanceName, pairingPhone || undefined);
       if (!result.ok) {
-        return res.status(502).json({ error: result.error || 'Não foi possível gerar conexão na Evolution API.' });
+        const isTimeout = /tempo esgotado|timeout/i.test(String(result.error || ''));
+        return res
+          .status(isTimeout ? 504 : 502)
+          .json({ error: result.error || 'Não foi possível gerar conexão na Evolution API.' });
       }
 
       await cloudNicheDb.updateWhatsAppConnection(
@@ -13799,6 +14072,11 @@ async function startServer() {
         pairingCode: result.pairingCode
       });
     } catch (e: any) {
+      if (e?.name === 'AbortError' || /aborted/i.test(String(e?.message || ''))) {
+        return res
+          .status(504)
+          .json({ error: 'Tempo esgotado ao iniciar conexão do WhatsApp na Evolution API.' });
+      }
       console.error('[WHATSAPP_CONNECT_ERR]', e);
       res.status(500).json(safeErrorResponse(e, 'Erro ao iniciar conexão do WhatsApp'));
     }
@@ -14384,6 +14662,7 @@ async function startServer() {
 
   // Static assets & Vite dev middleware (only outside Vercel serverless)
   if (!isVercel) {
+    let viteDevServer: any = null;
     if (process.env.NODE_ENV !== 'production') {
       const vitePkg = ['vi', 'te'].join('');
       const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
@@ -14393,10 +14672,11 @@ async function startServer() {
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
-          ...(disableHmr ? { hmr: false } : {})
+          ...(disableHmr ? { hmr: false, ws: false } : {})
         },
         appType: 'spa',
       });
+      viteDevServer = vite;
       app.use(vite.middlewares);
     } else {
       const distPath = path.join(process.cwd(), 'dist');
@@ -14408,6 +14688,10 @@ async function startServer() {
 
     app.listen(PORT, '0.0.0.0', async () => {
       console.log(`Server running on http://localhost:${PORT}`);
+      if (viteDevServer && process.env.NODE_ENV !== 'test') {
+        void viteDevServer.transformRequest('/src/main.tsx').catch(() => {});
+        void viteDevServer.transformRequest('/src/App.tsx').catch(() => {});
+      }
       await ensureStartupSync();
 
       if (process.env.NODE_ENV !== 'test') {
@@ -14459,6 +14743,29 @@ async function startServer() {
           void runProspectingWorkerTick();
         }, 10_000);
         prospectingTimer.unref?.();
+
+        let affiliateLunaSyncBusy = false;
+        const runAffiliateSingleNumberWorkerTick = async () => {
+          if (affiliateLunaSyncBusy) return;
+          affiliateLunaSyncBusy = true;
+          try {
+            const affiliates = await cloudNicheDb.listAffiliates();
+            for (const aff of affiliates) {
+              if (!aff?.active) continue;
+              const rawCfg = await cloudNicheDb.getPlatformSetting(getAffiliateEvoConfigKey(aff.id, 'prospecting'));
+              if (!rawCfg) continue;
+              await runAffiliateProspectingSync(aff);
+            }
+          } catch (err) {
+            console.error('[AFFILIATE_LUNA_WORKER_ERR]', err);
+          } finally {
+            affiliateLunaSyncBusy = false;
+          }
+        };
+        const affiliateSyncTimer = setInterval(() => {
+          void runAffiliateSingleNumberWorkerTick();
+        }, 12_000);
+        affiliateSyncTimer.unref?.();
       }
     });
   }

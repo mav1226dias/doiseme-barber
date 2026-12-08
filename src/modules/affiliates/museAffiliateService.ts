@@ -12,6 +12,57 @@ export const MIN_SUB_AFFILIATE_COMMISSION_PERCENT = 5;
 export const MAX_SUB_AFFILIATE_COMMISSION_PERCENT = 40;
 export const DEFAULT_SUB_AFFILIATE_COMMISSION_PERCENT = 30;
 export const DEFAULT_BEAUTY_NICHE = 'Beleza Feminina (Microinfluenciadora)';
+export const DEFAULT_MUSE_TRAINING_PHONE = '5553981536614';
+
+export function resolvePublicAffiliateOrigin(originHint?: string): string {
+  const configuredPublic = String(process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
+  if (configuredPublic && /^https?:\/\//i.test(configuredPublic)) {
+    return configuredPublic;
+  }
+  const clean = String(originHint || '').trim().replace(/\/+$/, '');
+  if (clean && /^https?:\/\//i.test(clean)) {
+    try {
+      const host = new URL(clean).hostname.toLowerCase();
+      const isInternalOrPreview =
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.startsWith('ais-dev-') ||
+        host.startsWith('ais-pre-') ||
+        host.endsWith('.run.app');
+      if (!isInternalOrPreview) {
+        return clean;
+      }
+    } catch {
+      // fallback below
+    }
+  }
+  return 'https://doisemepro.vercel.app';
+}
+
+export function buildBrazilianPhoneVariants(phone: string | null | undefined): string[] {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return [];
+  if (digits.startsWith('0') && (digits.length === 11 || digits.length === 12)) {
+    digits = digits.slice(1);
+  }
+  if (!digits.startsWith('55') && (digits.length === 10 || digits.length === 11)) {
+    digits = `55${digits}`;
+  }
+  const variants = new Set<string>([digits]);
+  if (digits.startsWith('55') && digits.length === 13 && digits[4] === '9') {
+    variants.add(`${digits.slice(0, 4)}${digits.slice(5)}`);
+  } else if (digits.startsWith('55') && digits.length === 12) {
+    variants.add(`${digits.slice(0, 4)}9${digits.slice(4)}`);
+  }
+  return Array.from(variants);
+}
+
+export function phonesMatchBr(a: string | null | undefined, b: string | null | undefined): boolean {
+  const varsA = buildBrazilianPhoneVariants(a);
+  if (varsA.length === 0) return false;
+  const setB = new Set(buildBrazilianPhoneVariants(b));
+  return varsA.some((v) => setB.has(v));
+}
 
 export interface SubAffiliateLinkRecord {
   childAffiliateId: string;
@@ -353,6 +404,47 @@ export function parseSlashCreateAffiliateCommand(rawText: string): ProposedSubAf
   };
 }
 
+export type AffiliateSingleNumberCommand =
+  | { type: 'train'; instruction: string }
+  | { type: 'train_help' }
+  | { type: 'train_clear' }
+  | { type: 'report' }
+  | { type: 'help' }
+  | { type: 'create_affiliate'; data: ProposedSubAffiliateData };
+
+export function parseAffiliateSlashCommand(rawText: string): AffiliateSingleNumberCommand | null {
+  const text = String(rawText || '').trim();
+  if (!text.startsWith('/')) return null;
+
+  if (/^\/(?:ajuda|help|comandos)\b/i.test(text)) {
+    return { type: 'help' };
+  }
+
+  if (/^\/(?:limpar[-_]?treinamentos?|treinamento\s+limpar|resetar[-_]?treinamento)\b/i.test(text)) {
+    return { type: 'train_clear' };
+  }
+
+  if (/^\/(?:relat[oó]rios?)\b/i.test(text)) {
+    return { type: 'report' };
+  }
+
+  const trainMatch = text.match(/^\/(?:treinamento|treinar|regra|abordagem)(?:[\s:,-]+([\s\S]+))?$/i);
+  if (trainMatch) {
+    const instruction = String(trainMatch[1] || '').trim().slice(0, 800);
+    if (!instruction) {
+      return { type: 'train_help' };
+    }
+    return { type: 'train', instruction };
+  }
+
+  const aff = parseSlashCreateAffiliateCommand(text);
+  if (aff) {
+    return { type: 'create_affiliate', data: aff };
+  }
+
+  return null;
+}
+
 export function buildMuseLiveReport(snapshot: MuseReportSnapshot): string {
   const fmtBRL = (v: number) =>
     Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -467,13 +559,26 @@ function buildInfluencerRuleFallback(input: LunaInfluencerTurnInput): LunaInflue
     };
   }
 
-  if (/\b(como funciona|comiss|quanto ganha|porcent|valor|link|produto|plataforma)\b/i.test(lower)) {
+  if (/\b(como funciona|comiss|quanto ganha|porcent|valor|link|produto|plataforma|pode falar|pode sim|sim|claro|manda|conta|explica|me fala)\b/i.test(lower) && input.history.length > 0) {
+    if (/\b(link|pagina|página|ver|exemplo|site|manda o link)\b/i.test(lower)) {
+      return {
+        reply: `Claro! Aqui está um exemplo de como fica a página pronta que você recebe com seu link exclusivo: ${input.generalSalesUrl} 💜\n\nEla já vem preparada para profissionais de beleza feminina testarem 7 dias grátis, e você ganha até ${maxComm}% de comissão recorrente todo mês por cada assinante. Gostou do estilo?`,
+        stage: 'pitching',
+        handoffToOwner: false,
+        shouldPauseAutomation: false,
+        summaryForOwner: 'Demonstrou abertura e pediu/viu o link da página de parceria.',
+        discoveredContactName: null,
+        proposedAffiliate: null,
+        fromRuleFallback: true
+      };
+    }
+
     return {
-      reply: `Funciona assim: o DoisemePRO é o sistema de agendamento 24h com WhatsApp automático para profissionais de beleza feminina (lash, nails, salão e estética). Você recebe páginas de vendas prontas com seu link e ganha até ${maxComm}% de comissão recorrente todo mês enquanto cada profissional indicada ficar ativa! Posso te mandar um exemplo da página pronta?`,
+      reply: `Que legal! Funciona assim: estamos selecionando criadoras do nicho de beleza feminina (lash, nails, salão e estética) para indicar uma ferramenta de agenda 24h com WhatsApp automático. Você recebe páginas já prontas e ganha comissão recorrente todo mês (até ${maxComm}%). Quer ver como fica a página pronta?`,
       stage: 'pitching',
       handoffToOwner: false,
       shouldPauseAutomation: false,
-      summaryForOwner: 'Perguntou como funciona a parceria e as comissões.',
+      summaryForOwner: 'Abriu conversa; Luna explicou a proposta sem jogar link de cara.',
       discoveredContactName: null,
       proposedAffiliate: null,
       fromRuleFallback: true
@@ -481,11 +586,11 @@ function buildInfluencerRuleFallback(input: LunaInfluencerTurnInput): LunaInflue
   }
 
   return {
-    reply: `Oi! Sou a Luna, da equipe do ${input.affiliateName} 😊 Acompanhei seu perfil no nicho de beleza feminina e estamos selecionando microinfluenciadoras para uma parceria com até ${maxComm}% de comissão recorrente indicando o DoisemePRO para profissionais da área (lash, nails, estética e salão). Faz sentido eu te explicar em 2 linhas como funciona?`,
+    reply: `Oi! Tudo bem? Vi seu trabalho na área da beleza e achei incrível o capricho nos detalhes ✨ Posso te fazer uma pergunta rápida?`,
     stage: 'qualifying',
     handoffToOwner: false,
     shouldPauseAutomation: false,
-    summaryForOwner: 'Início de conversa de prospecção de microinfluenciadora em beleza feminina.',
+    summaryForOwner: 'Primeira abordagem leve com elogio buscando abertura (sem link e sem falar de comissão).',
     discoveredContactName: null,
     proposedAffiliate: null,
     fromRuleFallback: true
@@ -505,8 +610,8 @@ export async function generateLunaInfluencerTurn(
 
   const trainingSection =
     input.trainingNotes && input.trainingNotes.length > 0
-      ? `\nTREINAMENTOS RECENTES DO SEU GESTOR (${input.affiliateName}) — SIGA ESTAS ORIENTAÇÕES COM PRIORIDADE MÁXIMA:\n${input.trainingNotes
-          .slice(-15)
+      ? `\nTREINAMENTOS E CORREÇÕES DO SEU GESTOR (${input.affiliateName}) — SIGA COM PRIORIDADE MÁXIMA ABSOLUTA (ACIMA DO ROTEIRO PADRÃO):\n${input.trainingNotes
+          .slice(-20)
           .map((t, idx) => `${idx + 1}. ${t.instruction}`)
           .join('\n')}`
       : '';
@@ -515,23 +620,29 @@ export async function generateLunaInfluencerTurn(
     ? `\nINSTRUÇÕES ADICIONAIS DO PAINEL:\n${input.customInstructions.trim()}`
     : '';
 
-  const systemInstruction = `Você é a Luna, executiva de parcerias da equipe do ${input.affiliateName} no DoisemePRO.
-Seu objetivo nesta conversa de WhatsApp é PROSPECTAR MICROINFLUENCIADORAS DO NICHO DE BELEZA FEMININA (lash designers, manicures/nails, cabeleireiras, esteticistas, designers de sobrancelhas e criadoras de conteúdo de beleza) para entrarem como AFILIADAS/PARCEIRAS do DoisemePRO.
+  const systemInstruction = `Você é a Luna, da equipe do ${input.affiliateName} no DoisemePRO.
+Seu objetivo nesta conversa de WhatsApp é construir relacionamento primeiro e, depois da abertura natural, convidar MICROINFLUENCIADORAS DO NICHO DE BELEZA FEMININA (lash designers, manicures/nails, cabeleireiras, esteticistas, designers de sobrancelhas e criadoras de conteúdo de beleza) para serem PARCEIRAS/AFILIADAS.
 
-CONTEXTO DA OFERTA PARA A MICROINFLUENCIADORA:
+REGRAS OBRIGATÓRIAS DA PRIMEIRA ABORDAGEM (QUEBRA-GELO):
+1. NUNCA envie links (http, https, /r/, /lash/) na primeira mensagem nem antes da pessoa demonstrar abertura/interesse.
+2. NUNCA fale logo de cara sobre porcentagem de comissão (ex: 40%, 30%), dinheiro, planos ou venda na primeira mensagem. Isso espanta e parece spam!
+3. Na primeira mensagem / início de conversa, apenas cumprimente de forma simpática e humana, faça um elogio genuíno ao trabalho/conteúdo dela na área da beleza feminina e peça permissão/abertura com UMA pergunta leve e curta (2 a 3 linhas no máximo).
+4. Só explique a parceria (e as comissões) DEPOIS que ela responder positivamente demonstrando abertura.
+5. Só envie um link de exemplo (lashSalesUrl ou generalSalesUrl) quando ela pedir para ver ou aceitar conhecer a página.
+
+CONTEXTO DA OFERTA (USE SOMENTE QUANDO ELA DER ABERTURA/PERGUNTAR):
 - O DoisemePRO é um sistema de agendamento 24h, lembretes no WhatsApp e alerta de retorno de clientes feito para profissionais de beleza feminina (planos: Individual R$ 79,90/mês, Pro R$ 119,90/mês, Completo R$ 139,90/mês, todos com 7 dias grátis sem cartão).
-- Como afiliada, a microinfluenciadora recebe páginas de vendas já prontas e personalizadas com o link dela (página geral de beleza feminina e página focada em lash designers).
-- A comissão é RECORRENTE (todo mês enquanto cada profissional indicada continuar assinando), podendo chegar até ${maxComm}% (padrão inicial sugerido: ${defComm}%, NUNCA prometa acima de ${maxComm}%).
-- Links de referência para mostrar como exemplo caso ela peça:
+- Como parceira, a microinfluenciadora recebe páginas prontas personalizadas e ganha comissão RECORRENTE todo mês enquanto cada profissional indicada continuar ativa (até ${maxComm}%, padrão sugerido ${defComm}%, NUNCA prometa acima de ${maxComm}%).
+- Links para enviar APENAS quando ela pedir ou aceitar ver:
   * Página Lash: ${input.lashSalesUrl}
   * Página Beleza Feminina: ${input.generalSalesUrl}
 
-REGRAS DE OURO DE ABORDAGEM:
-1. Fale em português natural do Brasil, como WhatsApp humano: mensagens curtas (2 a 4 linhas), simpáticas, diretas e sem parecer robô ou textão.
-2. Nunca invente números falsos nem prometa ganhos milagrosos.
-3. Conduza a conversa para fechar a parceria: quando ela demonstrar interesse real, peça o NOME COMPLETO e o MELHOR E-MAIL dela para criar a conta de afiliada e enviar o acesso + links prontos.
-4. Se ela fornecer nome e e-mail confirmando que quer participar, preencha proposedAffiliate com readyToCreate=true e commissionPercent <= ${maxComm} (padrão ${defComm}).
-5. Se ela pedir para não mandar mais mensagens, seja educada, marque stage='opted_out' e shouldPauseAutomation=true.
+REGRAS DE CONVERSAÇÃO:
+- Português natural do Brasil, mensagens curtas (2 a 4 linhas), zero tom de robô ou textão.
+- Nunca invente números falsos.
+- Quando ela demonstrar interesse real em participar, peça o NOME COMPLETO e o MELHOR E-MAIL dela para liberar o acesso e os links.
+- Se ela fornecer nome e e-mail confirmando que quer entrar, preencha proposedAffiliate com readyToCreate=true e commissionPercent <= ${maxComm} (padrão ${defComm}).
+- Se ela pedir para parar de mandar mensagens, seja educada, marque stage='opted_out' e shouldPauseAutomation=true.
 ${trainingSection}${customSection}`;
 
   const historyText = input.history
@@ -542,7 +653,7 @@ ${trainingSection}${customSection}`;
   const userPrompt = `Contato: ${input.contactName || input.contactPhone} (${input.contactPhone})${input.city ? ` · Cidade: ${input.city}` : ''}${input.notes ? ` · Notas: ${input.notes}` : ''}
 
 Histórico recente:
-${historyText || '(Início da conversa)'}
+${historyText || '(Início da conversa — FAÇA APENAS ABERTURA LEVE COM ELOGIO, SEM LINK E SEM FALAR DE COMISSÃO)'}
 
 Última mensagem recebida da microinfluenciadora:
 "${input.latestUserMessage}"
@@ -668,12 +779,22 @@ function buildCoachingRuleFallback(input: LunaCoachingReplyInput): LunaCoachingR
   }
 
   // 3. Training command or coaching feedback
-  const slashTrain = text.match(/^\/(?:treinar|regra|abordagem)\s+(.+)$/i);
+  const slashTrain = text.match(/^\/(?:treinamento|treinar|regra|abordagem)(?:[\s:,-]+([\s\S]+))?$/i);
   if (
     slashTrain ||
     /\b(trein|abordagem|fale |diga |mude |ajuste |ofere[cç]a|destaque|n[aã]o fale|nao fale|use |seja mais|melhore|quando ela|comiss[aã]o de \d{1,2}%)\b/i.test(lower)
   ) {
-    const rule = (slashTrain ? slashTrain[1] : text).trim().slice(0, 240);
+    const rule = (slashTrain ? slashTrain[1] || '' : text).trim().slice(0, 800);
+    if (!rule) {
+      return {
+        intent: 'general_chat',
+        reply: `Para me treinar, mande */treinamento* seguido do prompt de abordagem que você quer que eu siga! Exemplo:\n\n*/treinamento Na primeira mensagem faça apenas um elogio leve ao trabalho da pessoa na área da beleza e peça abertura com uma pergunta curta, sem mandar link nem falar de comissão.*`,
+        newTrainingRule: null,
+        affiliateToCreate: null,
+        shouldSendReport: false,
+        fromRuleFallback: true
+      };
+    }
     return {
       intent: 'train_approach',
       reply: `Anotado e salvo no meu treinamento! 🧠✨\n\n*Nova regra ativa no WhatsApp 1:* "${rule}"\n\nJá vou aplicar esse ajuste nas próximas conversas com microinfluenciadoras de beleza feminina.`,
@@ -686,7 +807,7 @@ function buildCoachingRuleFallback(input: LunaCoachingReplyInput): LunaCoachingR
 
   return {
     intent: 'general_chat',
-    reply: `Oi ${input.affiliateName}! Estou online na nossa central WhatsApp 2 💜\n\nVocê pode:\n1. Pedir *"relatório"* para ver números ao vivo da prospecção e da sua rede de afiliados\n2. Me treinar mandando qualquer ajuste de abordagem para as microinfluenciadoras\n3. Criar um afiliado na hora com: */criar-afiliado Nome | email@exemplo.com | 30% | 11999998888*`,
+    reply: `Oi ${input.affiliateName}! Estou online na nossa central 💜\n\nVocê pode usar direto pelo WhatsApp:\n1. */treinamento seu prompt de correção* — para ajustar minha abordagem na hora\n2. */relatorio* — para ver números ao vivo da prospecção e da sua rede\n3. */criar-afiliado Nome | email@exemplo.com | 30% | 11999998888* — para criar um afiliado`,
     newTrainingRule: null,
     affiliateToCreate: null,
     shouldSendReport: false,
@@ -712,7 +833,7 @@ export async function generateLunaCoachingReply(
     };
   }
 
-  if (/^\/relat[oó]rio\b/i.test(text)) {
+  if (/^\/relat[oó]rios?\b/i.test(text)) {
     return {
       intent: 'request_report',
       reply: buildMuseLiveReport(input.reportSnapshot),
@@ -723,12 +844,22 @@ export async function generateLunaCoachingReply(
     };
   }
 
-  const slashTrain = text.match(/^\/(?:treinar|regra|abordagem)\s+(.+)$/i);
+  const slashTrain = text.match(/^\/(?:treinamento|treinar|regra|abordagem)(?:[\s:,-]+([\s\S]+))?$/i);
   if (slashTrain) {
-    const rule = slashTrain[1].trim().slice(0, 240);
+    const rule = String(slashTrain[1] || '').trim().slice(0, 800);
+    if (!rule) {
+      return {
+        intent: 'general_chat',
+        reply: `Para me treinar, mande */treinamento* seguido do texto de instrução! Exemplo:\n*/treinamento Aborde primeiro com um elogio ao perfil de beleza e busque abertura sem mandar link de cara.*`,
+        newTrainingRule: null,
+        affiliateToCreate: null,
+        shouldSendReport: false,
+        fromRuleFallback: false
+      };
+    }
     return {
       intent: 'train_approach',
-      reply: `Treinamento salvo com sucesso! 🧠\n\n*Regra aplicada no WhatsApp 1:* "${rule}"\n\nA partir de agora vou seguir essa orientação na prospecção de microinfluenciadoras de beleza feminina.`,
+      reply: `Treinamento salvo com sucesso! 🧠✨\n\n*Regra aplicada no WhatsApp 1:* "${rule}"\n\nA partir de agora vou seguir essa orientação na prospecção de microinfluenciadoras de beleza feminina.`,
       newTrainingRule: rule,
       affiliateToCreate: null,
       shouldSendReport: false,

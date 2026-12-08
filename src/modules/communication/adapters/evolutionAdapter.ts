@@ -13,16 +13,33 @@ import { formatUserFriendlyCommError, normalizePhoneE164 } from '../core/provide
 export interface EvolutionResolvedCredentials {
   apiUrl: string;
   apiKey: string;
-  source: 'channel_encrypted' | 'env';
+  source: 'channel_encrypted' | 'platform_settings' | 'env';
 }
 
 export type EvolutionFetchLike = typeof fetch;
 
 let customFetchImpl: EvolutionFetchLike | null = null;
+let runtimePlatformEvolutionConfig: { apiUrl: string; apiKey: string } | null = null;
 
 /** Test hook to inject deterministic mocked HTTP transport without touching real servers. */
 export function setEvolutionAdapterFetchForTests(fetchImpl: EvolutionFetchLike | null): void {
   customFetchImpl = fetchImpl;
+}
+
+/**
+ * Syncs global Evolution API credentials saved in Supabase platform_settings (Master Panel)
+ * into the Communication Hub adapter so booking bots always stay aligned with the active VPS.
+ */
+export function setRuntimePlatformEvolutionConfig(
+  config: { apiUrl?: string | null; apiKey?: string | null } | null
+): void {
+  const apiUrl = String(config?.apiUrl || '').trim().replace(/\/+$/, '');
+  const apiKey = String(config?.apiKey || '').trim();
+  if (apiUrl && apiKey) {
+    runtimePlatformEvolutionConfig = { apiUrl, apiKey };
+  } else {
+    runtimePlatformEvolutionConfig = null;
+  }
 }
 
 function getFetchImpl(): EvolutionFetchLike {
@@ -199,9 +216,18 @@ export function validateEvolutionBaseUrl(
   };
 }
 
+function isEphemeralPreviewHost(hostname: string): boolean {
+  const host = String(hostname || '').trim().toLowerCase();
+  if (!host) return true;
+  // AI Studio dev/preview Cloud Run URLs sit behind Google's "Cookie check" auth wall,
+  // so external Evolution API webhooks POSTing to them are blocked and never reach Express.
+  return /^ais-(?:dev|pre)-/i.test(host);
+}
+
 /**
  * Resolves public HTTPS webhook callback URL for Evolution API v2.
- * Returns null if only localhost / non-public URL is available (avoids pointing remote VPS to localhost).
+ * Returns null if only localhost / non-public / ephemeral AI Studio preview URL is available
+ * (avoids pointing remote VPS webhooks to localhost or cookie-gated preview URLs).
  */
 export function resolvePublicWebhookBaseUrl(): string | null {
   const candidates = [
@@ -217,12 +243,17 @@ export function resolvePublicWebhookBaseUrl(): string | null {
     if (!trimmed) continue;
     const validated = validateEvolutionBaseUrl(trimmed);
     if (!validated.ok || !validated.normalizedUrl) continue;
-    if (validated.normalizedUrl.startsWith('https://')) {
-      const originOnly = validated.normalizedUrl
-        .replace(/\/api(?:\/.*)?$/i, '')
-        .replace(/\/+$/, '');
-      return originOnly || validated.normalizedUrl;
+    if (!validated.normalizedUrl.startsWith('https://')) continue;
+    try {
+      const parsed = new URL(validated.normalizedUrl);
+      if (isEphemeralPreviewHost(parsed.hostname)) continue;
+    } catch {
+      continue;
     }
+    const originOnly = validated.normalizedUrl
+      .replace(/\/api(?:\/.*)?$/i, '')
+      .replace(/\/+$/, '');
+    return originOnly || validated.normalizedUrl;
   }
   return null;
 }
@@ -230,12 +261,18 @@ export function resolvePublicWebhookBaseUrl(): string | null {
 /**
  * Resolves Evolution API v2 credentials for a channel:
  * 1. Channel-specific AES-256-GCM encrypted credentials (`apiUrl` + `apiKey`), if present.
- * 2. Server-side environment variables (`EVOLUTION_API_URL` + `EVOLUTION_API_KEY`).
+ * 2. Master-panel database credentials (`platform_settings.evolution_api_url` + `evolution_api_key`), when synced.
+ * 3. Server-side environment variables (`EVOLUTION_API_URL` + `EVOLUTION_API_KEY`).
  * Never leaks secrets in error messages.
  */
 export function resolveChannelEvolutionCredentials(
   channel: CommChannelRecord
 ): EvolutionCredentialsResult {
+  const fallbackUrl =
+    runtimePlatformEvolutionConfig?.apiUrl || String(process.env.EVOLUTION_API_URL || '').trim();
+  const fallbackKey =
+    runtimePlatformEvolutionConfig?.apiKey || String(process.env.EVOLUTION_API_KEY || '').trim();
+
   if (channel.credentials_encrypted) {
     let parsed: Record<string, unknown>;
     try {
@@ -261,8 +298,8 @@ export function resolveChannelEvolutionCredentials(
     const customUrl = String(parsed.apiUrl || parsed.api_url || '').trim();
     const customKey = String(parsed.apiKey || parsed.api_key || parsed.token || '').trim();
     if (customUrl || customKey) {
-      const effectiveUrl = customUrl || String(process.env.EVOLUTION_API_URL || '').trim();
-      const effectiveKey = customKey || String(process.env.EVOLUTION_API_KEY || '').trim();
+      const effectiveUrl = customUrl || fallbackUrl;
+      const effectiveKey = customKey || fallbackKey;
       if (!effectiveUrl || !effectiveKey) {
         return {
           ok: false,
@@ -284,6 +321,21 @@ export function resolveChannelEvolutionCredentials(
         }
       };
     }
+  }
+
+  if (runtimePlatformEvolutionConfig) {
+    const urlCheck = validateEvolutionBaseUrl(runtimePlatformEvolutionConfig.apiUrl);
+    if (!urlCheck.ok) {
+      return { ok: false, code: urlCheck.code, userMessage: urlCheck.userMessage };
+    }
+    return {
+      ok: true,
+      credentials: {
+        apiUrl: urlCheck.normalizedUrl,
+        apiKey: runtimePlatformEvolutionConfig.apiKey,
+        source: 'platform_settings'
+      }
+    };
   }
 
   const envUrl = String(process.env.EVOLUTION_API_URL || '').trim();
@@ -881,10 +933,14 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
 
   async getReadiness() {
     const missing: string[] = [];
-    if (!String(process.env.EVOLUTION_API_URL || '').trim()) {
+    const effectiveUrl =
+      runtimePlatformEvolutionConfig?.apiUrl || String(process.env.EVOLUTION_API_URL || '').trim();
+    const effectiveKey =
+      runtimePlatformEvolutionConfig?.apiKey || String(process.env.EVOLUTION_API_KEY || '').trim();
+    if (!effectiveUrl) {
       missing.push('EVOLUTION_API_URL');
     }
-    if (!String(process.env.EVOLUTION_API_KEY || '').trim()) {
+    if (!effectiveKey) {
       missing.push('EVOLUTION_API_KEY');
     }
     return {
@@ -1560,7 +1616,7 @@ export const evolutionV2Adapter: CommunicationProviderAdapter = {
           number: targetNumber,
           text: params.body
         },
-        timeoutMs: 12000
+        timeoutMs: 20000
       }
     );
 
@@ -1603,9 +1659,106 @@ export interface EvolutionWebhookInspectionResult {
   reason?: string;
 }
 
+function extractRemoteWebhookObject(rawData: any): Record<string, any> | null {
+  const candidate = Array.isArray(rawData)
+    ? rawData[0] || null
+    : rawData?.webhook || rawData;
+  if (!candidate || typeof candidate !== 'object') return null;
+  if (!('enabled' in candidate) && !('url' in candidate)) return null;
+  return candidate as Record<string, any>;
+}
+
+function evaluateRemoteEvolutionWebhook(
+  whData: Record<string, any>,
+  publicWebhookBase: string,
+  channelId: string
+): {
+  healthy: boolean;
+  hasDoubleApiBug: boolean;
+  pointsToPreviewHost: boolean;
+  originMismatch: boolean;
+  missingMessagesEvent: boolean;
+  reason: string;
+} {
+  const remoteEnabled = Boolean(whData.enabled);
+  const remoteUrl = typeof whData.url === 'string' ? whData.url.trim() : '';
+  const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channelId)}`;
+  const hasDoubleApiBug = remoteUrl.includes('/api/api/');
+
+  let pointsToPreviewHost = false;
+  let originMismatch = false;
+  let pathMatches = false;
+
+  if (remoteUrl && !hasDoubleApiBug) {
+    try {
+      const remoteParsed = new URL(remoteUrl);
+      const expectedParsed = new URL(`${publicWebhookBase}${expectedPath}`);
+      pointsToPreviewHost = isEphemeralPreviewHost(remoteParsed.hostname);
+      originMismatch = remoteParsed.origin.toLowerCase() !== expectedParsed.origin.toLowerCase();
+      const normalizedRemotePath = remoteParsed.pathname.replace(/\/+$/, '');
+      const normalizedExpectedPath = expectedParsed.pathname.replace(/\/+$/, '');
+      pathMatches =
+        normalizedRemotePath === normalizedExpectedPath ||
+        normalizedRemotePath.startsWith(`${normalizedExpectedPath}/`);
+    } catch {
+      pathMatches = false;
+    }
+  }
+
+  const rawEvents = Array.isArray(whData.events) ? whData.events : null;
+  const missingMessagesEvent = Boolean(
+    rawEvents &&
+      rawEvents.length > 0 &&
+      !rawEvents.some(
+        (evt) =>
+          String(evt || '')
+            .trim()
+            .toLowerCase()
+            .replace(/_/g, '.') === 'messages.upsert'
+      )
+  );
+
+  if (
+    remoteEnabled &&
+    !hasDoubleApiBug &&
+    !pointsToPreviewHost &&
+    !originMismatch &&
+    pathMatches &&
+    !missingMessagesEvent
+  ) {
+    return {
+      healthy: true,
+      hasDoubleApiBug: false,
+      pointsToPreviewHost: false,
+      originMismatch: false,
+      missingMessagesEvent: false,
+      reason: 'EVOLUTION_WEBHOOK_CONFIGURED'
+    };
+  }
+
+  const reason = hasDoubleApiBug
+    ? 'DOUBLE_API_PREFIX'
+    : pointsToPreviewHost
+      ? 'EVOLUTION_WEBHOOK_PREVIEW_HOST'
+      : originMismatch
+        ? 'EVOLUTION_WEBHOOK_ORIGIN_MISMATCH'
+        : missingMessagesEvent
+          ? 'EVOLUTION_WEBHOOK_MISSING_MESSAGES_EVENT'
+          : 'EVOLUTION_WEBHOOK_DESYNCED';
+
+  return {
+    healthy: false,
+    hasDoubleApiBug,
+    pointsToPreviewHost,
+    originMismatch,
+    missingMessagesEvent,
+    reason
+  };
+}
+
 /**
  * Inspects whether an Evolution channel's remote webhook is missing, disabled,
- * pointing to another endpoint, or affected by a duplicate `/api/api/` path.
+ * pointing to another domain/preview host, missing MESSAGES_UPSERT, or affected by `/api/api/`.
  */
 export async function inspectEvolutionWebhook(
   channel: CommChannelRecord
@@ -1658,12 +1811,8 @@ export async function inspectEvolutionWebhook(
     };
   }
 
-  const rawData = whFind.data;
-  const whData = Array.isArray(rawData)
-    ? rawData[0] || null
-    : rawData?.webhook || rawData;
-
-  if (!whData || typeof whData !== 'object' || (!('enabled' in whData) && !('url' in whData))) {
+  const whData = extractRemoteWebhookObject(whFind.data);
+  if (!whData) {
     return {
       checked: false,
       configured: true,
@@ -1671,13 +1820,8 @@ export async function inspectEvolutionWebhook(
     };
   }
 
-  const remoteEnabled = Boolean(whData.enabled);
-  const remoteUrl = typeof whData.url === 'string' ? whData.url.trim() : '';
-  const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
-  const hasDoubleApiBug = remoteUrl.includes('/api/api/');
-  const matchesExpectedPath = remoteUrl.includes(expectedPath) && !hasDoubleApiBug;
-
-  if (remoteEnabled && matchesExpectedPath) {
+  const evaluated = evaluateRemoteEvolutionWebhook(whData, publicWebhookBase, channel.id);
+  if (evaluated.healthy) {
     return {
       checked: true,
       configured: true,
@@ -1689,8 +1833,8 @@ export async function inspectEvolutionWebhook(
     checked: true,
     configured: false,
     needsSync: true,
-    hasDoubleApiBug,
-    reason: hasDoubleApiBug ? 'DOUBLE_API_PREFIX' : 'EVOLUTION_WEBHOOK_DESYNCED'
+    hasDoubleApiBug: evaluated.hasDoubleApiBug,
+    reason: evaluated.reason
   };
 }
 
@@ -1894,14 +2038,12 @@ export async function diagnoseEvolutionChannel(
       `/webhook/find/${encodeURIComponent(instanceName)}`,
       { method: 'GET', timeoutMs: 6000 }
     );
-    const whData = whFind.ok ? (whFind.data?.webhook || whFind.data) : null;
-    const remoteEnabled = Boolean(whData?.enabled);
-    const remoteUrl = typeof whData?.url === 'string' ? whData.url.trim() : '';
-    const expectedPath = `/api/comm/webhooks/evolution/${encodeURIComponent(channel.id)}`;
-    const hasDoubleApiBug = remoteUrl.includes('/api/api/');
-    const matchesExpectedPath = remoteUrl.includes(expectedPath) && !hasDoubleApiBug;
+    const whData = whFind.ok ? extractRemoteWebhookObject(whFind.data) : null;
+    const evaluated = whData
+      ? evaluateRemoteEvolutionWebhook(whData, publicWebhookBase, channel.id)
+      : null;
 
-    if (whFind.ok && remoteEnabled && matchesExpectedPath) {
+    if (whFind.ok && evaluated?.healthy) {
       webhookReady = true;
       checks.push({
         key: 'webhook',
@@ -1912,14 +2054,21 @@ export async function diagnoseEvolutionChannel(
       });
     } else if (whFind.ok) {
       webhookReady = false;
+      const diagMessage = evaluated?.hasDoubleApiBug
+        ? 'Webhook remoto contém caminho duplicado (/api/api/). Ajuste COMM_WEBHOOK_PUBLIC_URL (sem /api no final) e clique em "Verificar estado" ou "Reconectar".'
+        : evaluated?.pointsToPreviewHost
+          ? 'Webhook remoto aponta para uma URL temporária de preview (bloqueada por autenticação). Clique em "Verificar estado" ou "Reconectar" no domínio de produção para restaurar o bot.'
+          : evaluated?.originMismatch
+            ? 'Webhook remoto aponta para outro domínio/deploy diferente do servidor atual. Clique em "Verificar estado" ou "Reconectar" para re-sincronizar automaticamente.'
+            : evaluated?.missingMessagesEvent
+              ? 'Webhook remoto ativo, mas sem o evento MESSAGES_UPSERT habilitado (o bot não recebe mensagens). Clique em "Verificar estado" ou "Reconectar" para corrigir.'
+              : 'Webhook remoto desativado ou apontando para outro destino. Clique em "Verificar estado" ou "Reconectar" para re-sincronizar automaticamente.';
       checks.push({
         key: 'webhook',
         label: 'Webhook HTTPS de eventos e mensagens',
         status: 'warning',
-        code: 'EVOLUTION_WEBHOOK_DESYNCED',
-        message: hasDoubleApiBug
-          ? 'Webhook remoto contém caminho duplicado (/api/api/). Ajuste COMM_WEBHOOK_PUBLIC_URL (sem /api no final) e clique em "Verificar estado" ou "Reconectar".'
-          : 'Webhook remoto desativado ou apontando para outro destino. Clique em "Verificar estado" ou "Reconectar" para re-sincronizar automaticamente.'
+        code: evaluated?.reason || 'EVOLUTION_WEBHOOK_DESYNCED',
+        message: diagMessage
       });
     } else {
       checks.push({

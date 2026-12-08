@@ -166,7 +166,7 @@ async function deleteEvolutionInstance(
       config,
       `/instance/delete/${encodeURIComponent(instanceName)}`,
       { method: 'DELETE' },
-      8000
+      6000
     );
   } catch (err) {
     console.warn('[EVOLUTION_DELETE_WARN]', (err as any)?.message || err);
@@ -176,27 +176,48 @@ async function deleteEvolutionInstance(
 async function fetchPairingOrQrFromConnect(
   config: EvolutionServerConfig,
   instanceName: string,
-  normalizedPhone: string
+  normalizedPhone: string,
+  timeoutMs = 15000
 ): Promise<{
   ok: boolean;
   status: number;
   qrBase64: string | null;
   pairingCode: string | null;
+  timedOut?: boolean;
   errorMessage?: string;
 }> {
   const connectQuery = normalizedPhone ? `?number=${encodeURIComponent(normalizedPhone)}` : '';
   const connectPath = `/instance/connect/${encodeURIComponent(instanceName)}${connectQuery}`;
-  const connectRes = await evolutionFetch(config, connectPath, { method: 'GET' }, 15000);
-  const qrBase64 = connectRes.ok ? extractQrBase64(connectRes.data) : null;
-  const pairingCode = connectRes.ok ? extractPairingCode(connectRes.data) : null;
+  try {
+    const connectRes = await evolutionFetch(config, connectPath, { method: 'GET' }, timeoutMs);
+    const qrBase64 = connectRes.ok ? extractQrBase64(connectRes.data) : null;
+    const pairingCode = connectRes.ok ? extractPairingCode(connectRes.data) : null;
 
-  return {
-    ok: connectRes.ok,
-    status: connectRes.status,
-    qrBase64,
-    pairingCode,
-    errorMessage: connectRes.data?.message || connectRes.data?.error
-  };
+    return {
+      ok: connectRes.ok,
+      status: connectRes.status,
+      qrBase64,
+      pairingCode,
+      errorMessage:
+        connectRes.data?.message ||
+        connectRes.data?.error ||
+        (connectRes.status === 502 || connectRes.status === 504
+          ? `Servidor da Evolution API retornou erro HTTP ${connectRes.status}. Verifique se a VPS está online.`
+          : undefined)
+    };
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''));
+    return {
+      ok: false,
+      status: isAbort ? 504 : 502,
+      qrBase64: null,
+      pairingCode: null,
+      timedOut: isAbort,
+      errorMessage: isAbort
+        ? 'Tempo esgotado ao aguardar o código de conexão da Evolution API.'
+        : err?.message || 'Erro de rede ao conectar na Evolution API.'
+    };
+  }
 }
 
 export async function connectEvolutionInstance(
@@ -215,111 +236,167 @@ export async function connectEvolutionInstance(
 }> {
   const normalizedPhone = pairingPhone ? normalizeWhatsAppNumber(pairingPhone) : '';
 
-  // 1. Check current connection state first (never reset an already connected WhatsApp)
-  const currentState = await getEvolutionConnectionState(config, instanceName);
-  if (currentState.connectionStatus === 'connected') {
-    return {
-      ok: true,
-      connectionStatus: 'connected',
-      qrBase64: null,
-      pairingCode: null,
-      connectedPhone: currentState.connectedPhone,
-      pairedNumber: currentState.connectedPhone
-    };
-  }
-
-  // 2. For pairing code mode (or explicit forceReset), ALWAYS delete any stale disconnected/connecting
-  // instance first! In Evolution API v2, calling /instance/connect on an existing disconnected instance
-  // frequently returns a cached/expired pairingCode that WhatsApp rejects with "Código incorreto".
-  if (normalizedPhone || options?.forceReset) {
-    await deleteEvolutionInstance(config, instanceName);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-  }
-
-  const createPayload: Record<string, any> = {
-    instanceName,
-    integration: 'WHATSAPP-BAILEYS',
-    qrcode: true
-  };
-  if (normalizedPhone) {
-    createPayload.number = normalizedPhone;
-  }
-
-  const createRes = await evolutionFetch(
-    config,
-    '/instance/create',
-    {
-      method: 'POST',
-      body: JSON.stringify(createPayload)
-    },
-    18000
-  );
-
-  let qrBase64: string | null = createRes.ok ? extractQrBase64(createRes.data) : null;
-  let pairingCode: string | null = createRes.ok ? extractPairingCode(createRes.data) : null;
-
-  // 3. Only call /instance/connect if /instance/create did NOT already return the needed code.
-  // Never call /instance/connect after already receiving a pairingCode, as a second call can rotate/invalidate it.
-  if (normalizedPhone && !pairingCode) {
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const firstConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone);
-    if (firstConnect.ok) {
-      qrBase64 = firstConnect.qrBase64 || qrBase64;
-      pairingCode = firstConnect.pairingCode || pairingCode;
+  try {
+    // 1. Check current connection state first (never reset an already connected WhatsApp)
+    const currentState = await getEvolutionConnectionState(config, instanceName);
+    if (currentState.connectionStatus === 'connected') {
+      return {
+        ok: true,
+        connectionStatus: 'connected',
+        qrBase64: null,
+        pairingCode: null,
+        connectedPhone: currentState.connectedPhone,
+        pairedNumber: currentState.connectedPhone
+      };
     }
 
-    if (!pairingCode) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      const secondConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone);
-      if (secondConnect.ok) {
-        qrBase64 = secondConnect.qrBase64 || qrBase64;
-        pairingCode = secondConnect.pairingCode || pairingCode;
+    if (!currentState.reachable) {
+      return {
+        ok: false,
+        connectionStatus: 'disconnected',
+        qrBase64: null,
+        pairingCode: null,
+        connectedPhone: null,
+        pairedNumber: normalizedPhone || null,
+        error:
+          'Servidor da Evolution API inacessível no momento (timeout ou HTTP 502). Verifique se a VPS está ligada e tente novamente.'
+      };
+    }
+
+    // 2. For pairing code mode (or explicit forceReset), ALWAYS delete any stale disconnected/connecting
+    // instance first! In Evolution API v2, calling /instance/connect on an existing disconnected instance
+    // frequently returns a cached/expired pairingCode that WhatsApp rejects with "Código incorreto".
+    if (normalizedPhone || options?.forceReset) {
+      await deleteEvolutionInstance(config, instanceName);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+
+    const createPayload: Record<string, any> = {
+      instanceName,
+      integration: 'WHATSAPP-BAILEYS',
+      qrcode: true
+    };
+    if (normalizedPhone) {
+      createPayload.number = normalizedPhone;
+    }
+
+    let createRes: { ok: boolean; status: number; data: any; rawText: string };
+    try {
+      createRes = await evolutionFetch(
+        config,
+        '/instance/create',
+        {
+          method: 'POST',
+          body: JSON.stringify(createPayload)
+        },
+        22000
+      );
+    } catch (err: any) {
+      const isAbort = err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''));
+      return {
+        ok: false,
+        connectionStatus: 'disconnected',
+        qrBase64: null,
+        pairingCode: null,
+        connectedPhone: null,
+        pairedNumber: normalizedPhone || null,
+        error: isAbort
+          ? 'Tempo esgotado ao criar a instância na Evolution API. A VPS demorou para responder — tente novamente em alguns segundos.'
+          : err?.message || 'Erro de conexão ao criar instância na Evolution API.'
+      };
+    }
+
+    if (!createRes.ok && (createRes.status === 502 || createRes.status === 504)) {
+      return {
+        ok: false,
+        connectionStatus: 'disconnected',
+        qrBase64: null,
+        pairingCode: null,
+        connectedPhone: null,
+        pairedNumber: normalizedPhone || null,
+        error: `Servidor da Evolution API retornou HTTP ${createRes.status} ao iniciar a instância. Verifique se o serviço na VPS está ativo.`
+      };
+    }
+
+    let qrBase64: string | null = createRes.ok ? extractQrBase64(createRes.data) : null;
+    let pairingCode: string | null = createRes.ok ? extractPairingCode(createRes.data) : null;
+
+    // 3. Only call /instance/connect if /instance/create did NOT already return the needed code.
+    // Never call /instance/connect after already receiving a pairingCode, as a second call can rotate/invalidate it.
+    if (normalizedPhone && !pairingCode) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const firstConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone, 15000);
+      if (firstConnect.ok) {
+        qrBase64 = firstConnect.qrBase64 || qrBase64;
+        pairingCode = firstConnect.pairingCode || pairingCode;
+      }
+
+      if (!pairingCode && !firstConnect.timedOut && firstConnect.status !== 502 && firstConnect.status !== 504) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const secondConnect = await fetchPairingOrQrFromConnect(config, instanceName, normalizedPhone, 12000);
+        if (secondConnect.ok) {
+          qrBase64 = secondConnect.qrBase64 || qrBase64;
+          pairingCode = secondConnect.pairingCode || pairingCode;
+        }
+      }
+
+      if (!firstConnect.ok && !qrBase64 && !pairingCode && (!createRes.ok || firstConnect.timedOut || firstConnect.status >= 500)) {
+        return {
+          ok: false,
+          connectionStatus: 'disconnected',
+          qrBase64: null,
+          pairingCode: null,
+          connectedPhone: null,
+          pairedNumber: normalizedPhone,
+          error:
+            firstConnect.errorMessage ||
+            createRes.data?.message ||
+            `Evolution API retornou erro HTTP ${firstConnect.status}`
+        };
+      }
+    } else if (!normalizedPhone && !qrBase64 && !pairingCode) {
+      const qrConnect = await fetchPairingOrQrFromConnect(config, instanceName, '', 15000);
+      if (qrConnect.ok) {
+        qrBase64 = qrConnect.qrBase64 || qrBase64;
+        pairingCode = qrConnect.pairingCode || pairingCode;
+      } else if (!createRes.ok || qrConnect.timedOut || qrConnect.status >= 500) {
+        return {
+          ok: false,
+          connectionStatus: 'disconnected',
+          qrBase64: null,
+          pairingCode: null,
+          connectedPhone: null,
+          pairedNumber: null,
+          error:
+            qrConnect.errorMessage ||
+            createRes.data?.message ||
+            `Evolution API retornou erro HTTP ${qrConnect.status}`
+        };
       }
     }
 
-    if (!firstConnect.ok && !createRes.ok && !qrBase64 && !pairingCode) {
-      return {
-        ok: false,
-        connectionStatus: 'disconnected',
-        qrBase64: null,
-        pairingCode: null,
-        connectedPhone: null,
-        pairedNumber: normalizedPhone,
-        error:
-          firstConnect.errorMessage ||
-          createRes.data?.message ||
-          `Evolution API retornou erro HTTP ${firstConnect.status}`
-      };
-    }
-  } else if (!normalizedPhone && !qrBase64 && !pairingCode) {
-    const qrConnect = await fetchPairingOrQrFromConnect(config, instanceName, '');
-    if (qrConnect.ok) {
-      qrBase64 = qrConnect.qrBase64 || qrBase64;
-      pairingCode = qrConnect.pairingCode || pairingCode;
-    } else if (!createRes.ok) {
-      return {
-        ok: false,
-        connectionStatus: 'disconnected',
-        qrBase64: null,
-        pairingCode: null,
-        connectedPhone: null,
-        pairedNumber: null,
-        error:
-          qrConnect.errorMessage ||
-          createRes.data?.message ||
-          `Evolution API retornou erro HTTP ${qrConnect.status}`
-      };
-    }
+    return {
+      ok: true,
+      connectionStatus: 'connecting',
+      qrBase64,
+      pairingCode,
+      connectedPhone: null,
+      pairedNumber: normalizedPhone || null
+    };
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError' || /aborted/i.test(String(err?.message || ''));
+    return {
+      ok: false,
+      connectionStatus: 'disconnected',
+      qrBase64: null,
+      pairingCode: null,
+      connectedPhone: null,
+      pairedNumber: normalizedPhone || null,
+      error: isAbort
+        ? 'Tempo esgotado ao conectar na Evolution API. Tente novamente em alguns segundos.'
+        : err?.message || 'Erro ao conectar instância na Evolution API.'
+    };
   }
-
-  return {
-    ok: true,
-    connectionStatus: 'connecting',
-    qrBase64,
-    pairingCode,
-    connectedPhone: null,
-    pairedNumber: normalizedPhone || null
-  };
 }
 
 export async function getEvolutionConnectionState(

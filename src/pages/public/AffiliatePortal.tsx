@@ -317,15 +317,21 @@ export default function AffiliatePortal() {
     }
   };
 
-  const referralUrl =
-    typeof window !== 'undefined' && affiliate?.code
-      ? `${window.location.origin}/r/${affiliate.code}`
-      : '';
+  const publicSalesOrigin = (() => {
+    if (typeof window === 'undefined') return 'https://doisemepro.vercel.app';
+    const host = window.location.hostname.toLowerCase();
+    const isInternalOrPreview =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.startsWith('ais-dev-') ||
+      host.startsWith('ais-pre-') ||
+      host.endsWith('.run.app');
+    return isInternalOrPreview ? 'https://doisemepro.vercel.app' : window.location.origin;
+  })();
 
-  const lashSalesUrl =
-    typeof window !== 'undefined' && affiliate?.code
-      ? `${window.location.origin}/lash/${affiliate.code}`
-      : '';
+  const referralUrl = affiliate?.code ? `${publicSalesOrigin}/r/${affiliate.code}` : '';
+
+  const lashSalesUrl = affiliate?.code ? `${publicSalesOrigin}/lash/${affiliate.code}` : '';
 
   const copyText = async (text: string, type: 'link' | 'lash' | 'pitch', successLabel: string) => {
     try {

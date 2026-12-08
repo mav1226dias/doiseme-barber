@@ -219,26 +219,26 @@ export default function AffiliateEvolutionPanel({
 
   const [batchRaw, setBatchRaw] = useState('');
   const [batchTemplate, setBatchTemplate] = useState(
-    `Oi {nome}! Tudo bem? Acompanho seu trabalho no nicho de beleza feminina e estamos selecionando microinfluenciadoras para uma parceria com até 40% de comissão recorrente indicando o DoisemePRO (agenda 24h com WhatsApp automático para lash, nails, salão e estética).\n\nAqui tem um exemplo da página pronta que você recebe com seu link:\n{link}`
+    'Oi {nome}, tudo bem? Acompanhei seu trabalho na área da beleza e achei incrível o capricho no seu conteúdo ✨ Posso te fazer uma pergunta rápida?'
   );
   const [sendingBatch, setSendingBatch] = useState(false);
 
   const templates = useMemo(
     () => [
       {
-        id: 'micro-influenciadora-beleza',
-        label: 'Microinfluenciadora · Beleza Feminina (até 40%)',
-        text: `Oi! Tudo bem? Acompanhei seu conteúdo no nicho de beleza feminina e estamos selecionando microinfluenciadoras para uma parceria recorrente com até 40% de comissão indicando o DoisemePRO para profissionais da área (lash, nails, salão e estética).\n\nVocê recebe páginas prontas com seu link exclusivo e ganha todo mês enquanto cada profissional indicada continuar ativa. Posso te explicar rapidinho como funciona?\n${referralUrl || lashSalesUrl}`
+        id: 'abertura-micro-influenciadora',
+        label: '1ª Abordagem · Microinfluenciadora (elogio + abertura)',
+        text: 'Oi! Tudo bem? Acompanhei seu trabalho na área da beleza feminina e achei incrível o capricho no seu conteúdo ✨ Posso te fazer uma pergunta rápida?'
       },
       {
-        id: 'parceria-lash-creator',
-        label: 'Criadora Lash / Cursos (Página Pronta)',
-        text: `Oi! Tudo bem? Vi que você fala direto com lash designers e profissionais de beleza feminina! Temos uma página pronta focada em lash designers com teste grátis de 7 dias e comissão recorrente de até 40% para parceiras.\n\nOlha como fica a página personalizada:\n${lashSalesUrl}`
+        id: 'abertura-lash-studio',
+        label: '1ª Abordagem · Lash / Estúdio (sem link)',
+        text: 'Oi! Tudo bem? Vi seu trabalho como lash designer e achei lindo demais o acabamento ✨ Posso te fazer uma pergunta rápida sobre parcerias no seu nicho?'
       },
       {
-        id: 'maos-ocupadas',
-        label: 'Prospecção direta · Lash Designer',
-        text: `Oi! Tudo bem? Vi seu trabalho como lash designer e lembrei de uma ferramenta feita para quem atende sozinha com as mãos ocupadas: link de agendamento 24h sem app e sem senha, confirmação e lembrete automático no WhatsApp e alerta quando a cliente passa 20 dias sem retornar.\n\nVocê pode testar 7 dias grátis por aqui:\n${lashSalesUrl}`
+        id: 'etapa2-pos-abertura',
+        label: '2ª Mensagem · Após abertura (explica parceria + link)',
+        text: `Que bom falar com você! Estamos selecionando criadoras de beleza feminina para uma parceria recorrente de até 40% indicando o DoisemePRO (agenda 24h com WhatsApp automático para lash, nails, salão e estética).\n\nOlha um exemplo da página pronta que você recebe com seu link exclusivo:\n${referralUrl || lashSalesUrl}\n\nSe curtir, te explico como liberar o seu acesso!`
       }
     ],
     [lashSalesUrl, referralUrl]
@@ -638,9 +638,9 @@ export default function AffiliateEvolutionPanel({
           apiKey: mode === 'custom' && apiKeyInput.trim() ? apiKeyInput.trim() : undefined
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({} as any));
       if (!res.ok) {
-        toast.error(data.error || 'Não foi possível salvar a configuração.');
+        toast.error(data?.error || 'Não foi possível salvar a configuração.');
         return;
       }
       setApiKeyInput('');
@@ -661,9 +661,9 @@ export default function AffiliateEvolutionPanel({
         headers: authHeaders,
         body: JSON.stringify({ slot: activeSlot })
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        toast.error(data.message || data.error || 'Servidor Evolution API indisponível.');
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data?.ok) {
+        toast.error(data?.message || data?.error || 'Servidor Evolution API indisponível.');
         return;
       }
       toast.success(data.message || 'Servidor Evolution API online!');
@@ -703,9 +703,13 @@ export default function AffiliateEvolutionPanel({
           phoneNumber: connectMode === 'pairing' ? targetPhone : undefined
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({} as any));
       if (!res.ok) {
-        toast.error(data.error || 'Não foi possível gerar a conexão na Evolution API.');
+        const fallbackMsg =
+          res.status === 502 || res.status === 504
+            ? `Servidor da Evolution API indisponível ou demorou para responder (HTTP ${res.status}). Tente novamente em alguns segundos.`
+            : 'Não foi possível gerar a conexão na Evolution API.';
+        toast.error(data?.error || fallbackMsg);
         return;
       }
       if (data.connectionStatus === 'connected') {
@@ -860,9 +864,9 @@ export default function AffiliateEvolutionPanel({
   const lunaAutoReply = Boolean(luna?.autoReplyIncoming);
   const coachingAutoReply = coaching?.autoReplyCoaching !== false;
 
-  // Background auto-sync for WhatsApp #1 (Luna prospecting)
+  // Background auto-sync for WhatsApp #1 (Luna prospecting + single-number /treinamento commands)
   useEffect(() => {
-    if (!prospectingSlotConnected || !lunaEnabled || !lunaAutoReply) return;
+    if (!prospectingSlotConnected) return;
     const runSync = async () => {
       if (autoSyncInFlightRef.current) return;
       autoSyncInFlightRef.current = true;
@@ -874,9 +878,19 @@ export default function AffiliateEvolutionPanel({
           body: JSON.stringify({ origin })
         });
         const data = await res.json().catch(() => ({}));
-        if (res.ok && data.repliedCount > 0) {
-          toast.success(`Luna respondeu ${data.repliedCount} conversa(s) no WhatsApp 1.`);
-          if (Array.isArray(data.replies) && data.replies.some((r: any) => r.createdAffiliateCode)) {
+        if (res.ok) {
+          if (data.luna) setLuna(data.luna);
+          if (data.coaching) setCoaching(data.coaching);
+          if (data.coachingRepliedCount > 0) {
+            toast.success('Comando/treinamento aplicado na Luna via WhatsApp 1!');
+          }
+          if (data.repliedCount > 0) {
+            toast.success(`Luna respondeu ${data.repliedCount} conversa(s) no WhatsApp 1.`);
+          }
+          if (
+            (Array.isArray(data.replies) && data.replies.some((r: any) => r.createdAffiliateCode)) ||
+            (Array.isArray(data.coachingEvents) && data.coachingEvents.some((e: any) => e.createdAffiliateCode))
+          ) {
             onSubAffiliateCreated?.();
           }
         }
@@ -888,7 +902,7 @@ export default function AffiliateEvolutionPanel({
     };
     const interval = setInterval(runSync, 15000);
     return () => clearInterval(interval);
-  }, [prospectingSlotConnected, lunaEnabled, lunaAutoReply, authHeaders, onSubAffiliateCreated]);
+  }, [prospectingSlotConnected, authHeaders, onSubAffiliateCreated]);
 
   // Background auto-sync for WhatsApp #2 (Luna <-> Muse coaching, reports & commands)
   useEffect(() => {
@@ -1418,7 +1432,7 @@ export default function AffiliateEvolutionPanel({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Treinamentos ativos vindos do WhatsApp 2
+                    Treinamentos ativos (/treinamento ou Painel)
                   </label>
                   <button
                     type="button"
@@ -1429,7 +1443,7 @@ export default function AffiliateEvolutionPanel({
                     className="w-full inline-flex items-center justify-between px-3.5 py-2 rounded-xl bg-black/50 border border-[#D4AF37]/30 text-xs text-[#D4AF37] font-semibold hover:bg-[#D4AF37]/10"
                   >
                     <span>{coaching?.trainingNotes?.length || 0} regra(s) aprendida(s)</span>
-                    <span>Gerenciar →</span>
+                    <span>Ver no WPP 2 →</span>
                   </button>
                 </div>
               </div>
@@ -1492,6 +1506,46 @@ export default function AffiliateEvolutionPanel({
               {savingLuna ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
               Salvar Configurações da Luna
             </button>
+
+            <div className="pt-4 border-t border-white/10 space-y-3">
+              <div className="flex items-center gap-2">
+                <Brain className="w-4 h-4 text-[#D4AF37]" />
+                <span className="text-xs font-bold text-white">
+                  Treinar Luna com 1 só número (+55 53 98153-6614)
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Mande <span className="font-mono text-white">/treinamento seu prompt de correção</span> para o número{' '}
+                <span className="font-mono text-[#D4AF37]">+55 53 98153-6614</span> (inclusive em &quot;Mensagens para mim&quot;) que a Luna salva na hora sem precisar do WhatsApp 2. Também aceita{' '}
+                <span className="font-mono text-white">/limpar-treinamento</span>,{' '}
+                <span className="font-mono text-white">/relatorio</span> e <span className="font-mono text-white">/ajuda</span>.
+              </p>
+              {coaching?.trainingNotes && coaching.trainingNotes.length > 0 && (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {[...coaching.trainingNotes].reverse().map((note) => (
+                    <div
+                      key={note.id}
+                      className="p-2.5 rounded-xl bg-black/50 border border-white/10 flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[11px] text-zinc-100 leading-relaxed">{note.instruction}</p>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          {note.source === 'whatsapp' ? 'Via WhatsApp (/treinamento)' : 'Via Painel'} · {formatDateTime(note.createdAt)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTrainingRule(note.id)}
+                        className="p-1 rounded-lg text-zinc-500 hover:text-red-400 hover:bg-red-500/10 shrink-0"
+                        title="Remover regra"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </form>
         </div>
       )}
@@ -1596,10 +1650,10 @@ export default function AffiliateEvolutionPanel({
               <form onSubmit={handleAddTrainingRule} className="flex gap-2">
                 <input
                   type="text"
-                  maxLength={240}
+                  maxLength={800}
                   value={newTrainingInput}
                   onChange={(e) => setNewTrainingInput(e.target.value)}
-                  placeholder="Ex: Seja mais direta, fale em 3 linhas e ofereça 35% para perfis acima de 10k"
+                  placeholder="Ex: Na 1ª mensagem só faça um elogio ao perfil e peça abertura, sem enviar link nem comissão"
                   className="flex-1 bg-black/60 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder:text-zinc-500 focus:border-[#D4AF37] outline-none"
                 />
                 <button
@@ -1615,7 +1669,7 @@ export default function AffiliateEvolutionPanel({
               <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                 {!coaching?.trainingNotes || coaching.trainingNotes.length === 0 ? (
                   <div className="p-4 rounded-xl bg-black/40 border border-white/5 text-xs text-zinc-500 text-center">
-                    Nenhuma regra adicional ainda. Mande um ajuste acima ou converse com a Luna no WhatsApp 2!
+                    Nenhuma regra adicional ainda. Mande <span className="font-mono text-zinc-300">/treinamento ...</span> no WhatsApp +55 53 98153-6614 ou adicione acima!
                   </div>
                 ) : (
                   [...coaching.trainingNotes].reverse().map((note) => (
@@ -1626,7 +1680,7 @@ export default function AffiliateEvolutionPanel({
                       <div className="min-w-0">
                         <p className="text-xs text-zinc-100 leading-relaxed">{note.instruction}</p>
                         <div className="text-[10px] text-zinc-500 mt-1">
-                          Origem: {note.source === 'whatsapp' ? 'WhatsApp 2' : 'Painel'} · {formatDateTime(note.createdAt)}
+                          Origem: {note.source === 'whatsapp' ? 'WhatsApp (/treinamento)' : 'Painel'} · {formatDateTime(note.createdAt)}
                         </div>
                       </div>
                       <button
@@ -1643,9 +1697,10 @@ export default function AffiliateEvolutionPanel({
               </div>
 
               <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 text-[11px] text-zinc-300 space-y-1.5">
-                <div className="font-bold text-[#D4AF37]">Comandos que funcionam direto no WhatsApp 2:</div>
+                <div className="font-bold text-[#D4AF37]">Comandos que funcionam no WhatsApp 1 (+55 53 98153-6614) e no WhatsApp 2:</div>
+                <p>• <span className="font-mono text-white">/treinamento prompt de correção</span> — ajusta a abordagem da Luna na hora (até em &quot;Mensagens para mim&quot;).</p>
+                <p>• <span className="font-mono text-white">/limpar-treinamento</span> — limpa regras antigas e volta ao roteiro base sem link na 1ª mensagem.</p>
                 <p>• <span className="font-mono text-white">/relatorio</span> — Luna envia relatório completo de prospecção e da rede.</p>
-                <p>• <span className="font-mono text-white">/treinar Fale mais curto e destaque comissão recorrente</span> — salva nova regra na hora.</p>
                 <p>• <span className="font-mono text-white">/criar-afiliado Ana Silva | ana@email.com | 35% | 11999998888</span> — cria novo afiliado (até 40%) e devolve senha e links.</p>
               </div>
             </div>

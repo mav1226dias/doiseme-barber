@@ -1777,6 +1777,237 @@ describe('Master B2B Prospecting AI (Luna — Beleza Feminina)', () => {
     assert.equal(updatedLead.status, 'talking');
     assert.equal(updatedLead.discoveredContactName, 'Renata');
   });
+
+  it('14. prevents duplicate message loops on Evolution timeout/502 failures, hard errors, and duplicate phones', async () => {
+    await setupConnectedEvolutionChannel(b2bCommercialAdmin, {
+      instance: 'doiseme-loop-guard',
+      phone: '5553981536614',
+      secret: 'sec-loop-guard'
+    });
+
+    await masterProspectingService.updateConfig({
+      enabled: true,
+      organizationId: b2bCommercialAdmin.organizationId,
+      preferredProvider: 'evolution',
+      businessHoursStart: '00:00',
+      businessHoursEnd: '23:59',
+      randomIntervalMinSeconds: 30,
+      randomIntervalMaxSeconds: 45
+    });
+
+    let nowTs = Date.parse('2026-12-07T16:00:00.000Z');
+    setProspectingClockForTests(() => nowTs);
+    setRandomOutreachIntervalForTests(() => 35_000);
+
+    await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Glow Up Esmalteria',
+          businessType: 'nails',
+          phone: '5551995680111',
+          city: 'Porto Alegre'
+        }
+      ],
+      'manual'
+    );
+
+    let evolutionSendAttempts = 0;
+    let failureMode: 'abort_timeout' | 'http_502' | 'http_400' | 'ok' = 'abort_timeout';
+    setEvolutionAdapterFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/message/sendText/')) {
+        evolutionSendAttempts += 1;
+        if (failureMode === 'abort_timeout') {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'AbortError';
+          throw err;
+        }
+        if (failureMode === 'http_502') {
+          return makeJsonResponse({ error: 'Bad Gateway' }, 502);
+        }
+        if (failureMode === 'http_400') {
+          return makeJsonResponse({ error: 'Invalid number' }, 400);
+        }
+        return makeJsonResponse({ key: { id: `evo-sent-${evolutionSendAttempts}` } }, 200);
+      }
+      return makeJsonResponse({});
+    });
+
+    // 1) Simulate Evolution API timeout (AbortError) — message may have been delivered on WhatsApp
+    const firstAttempt = await masterProspectingService.dispatchNextOutreach({ bypassCadenceCheck: true });
+    assert.equal(firstAttempt.dispatched, false);
+    assert.equal(evolutionSendAttempts, 1);
+
+    let state = await masterProspectingService.getPublicState();
+    const glowLead = state.leads.find((l) => l.businessName === 'Glow Up Esmalteria')!;
+    // Must exit 'queued' and enforce cooldown so 10s/15s workers CANNOT loop
+    assert.equal(glowLead.status, 'contacted');
+    assert.ok(state.scheduler.nextAllowedAt, 'Expected scheduler cooldown nextAllowedAt even after failure');
+
+    // Repeated ticks (immediately and after advancing clock past cooldown) must send 0 extra messages
+    const tick1 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tick1.dispatched, false);
+    nowTs += 120_000;
+    const tick2 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tick2.dispatched, false);
+    assert.equal(evolutionSendAttempts, 1);
+
+    // 2) Simulate HTTP 502 on another lead -> must also exit 'queued' and never loop
+    failureMode = 'http_502';
+    await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Studio Lash 502',
+          businessType: 'lash',
+          phone: '5551988887777',
+          city: 'Porto Alegre'
+        }
+      ],
+      'manual'
+    );
+    const secondAttempt = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(secondAttempt.dispatched, false);
+    assert.equal(evolutionSendAttempts, 2);
+
+    nowTs += 120_000;
+    const tickAfter502 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tickAfter502.dispatched, false);
+    assert.equal(evolutionSendAttempts, 2);
+
+    // 3) Simulate hard 400 failure -> transitions to closed + aiBlocked, never loops
+    failureMode = 'http_400';
+    await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Salão Erro Definitivo',
+          businessType: 'salon',
+          phone: '5551977776666',
+          city: 'Porto Alegre'
+        }
+      ],
+      'manual'
+    );
+    const thirdAttempt = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(thirdAttempt.dispatched, false);
+    assert.equal(evolutionSendAttempts, 3);
+
+    state = await masterProspectingService.getPublicState();
+    const closedLead = state.leads.find((l) => l.businessName === 'Salão Erro Definitivo')!;
+    assert.equal(closedLead.status, 'closed');
+    assert.equal(closedLead.aiBlocked, true);
+
+    nowTs += 120_000;
+    const tickAfter400 = await masterProspectingService.runScheduledOutreachTick();
+    assert.equal(tickAfter400.dispatched, false);
+    assert.equal(evolutionSendAttempts, 3);
+
+    // 4) Duplicate lead with equivalent BR 9th-digit phone variant is blocked at ingest (0 queued, 0 sends)
+    failureMode = 'ok';
+    const dupIngest = await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Glow Up Esmalteria Duplicada',
+          businessType: 'nails',
+          phone: '555195680111',
+          city: 'Porto Alegre'
+        }
+      ],
+      'manual'
+    );
+    assert.equal(dupIngest.addedCount, 0);
+    assert.equal(dupIngest.duplicateCount, 1);
+
+    const dupRes = await masterProspectingService.dispatchNextOutreach({ bypassCadenceCheck: true });
+    assert.equal(dupRes.dispatched, false);
+    assert.equal(dupRes.reasonCode, 'QUEUE_EMPTY');
+    assert.equal(evolutionSendAttempts, 3);
+
+    // 5) Even if a lead is queued cleanly, an already-reserved idempotency key (b2b:first:<leadId>)
+    // blocks dispatch before calling Evolution API and moves lead out of 'queued'.
+    const freshIngest = await masterProspectingService.ingestLeads(
+      [
+        {
+          businessName: 'Studio Idempotente',
+          businessType: 'lash',
+          phone: '5551966665555',
+          city: 'Porto Alegre'
+        }
+      ],
+      'manual'
+    );
+    const freshLead = freshIngest.leads[0]!;
+    assert.ok(freshLead?.id);
+
+    const fakeContact = await commRepository.upsertContact({
+      id: crypto.randomUUID(),
+      organization_id: b2bCommercialAdmin.organizationId,
+      phone_e164: freshLead.phoneE164,
+      name: freshLead.businessName,
+      email: null,
+      client_id: null,
+      source_product: 'manual',
+      opt_in_status: 'unknown',
+      consent_source: null,
+      consent_at: null,
+      opted_out_at: null,
+      opt_out_reason: null,
+      suppressed: false,
+      suppressed_at: null,
+      metadata_json: {},
+      created_at: new Date(nowTs).toISOString(),
+      updated_at: new Date(nowTs).toISOString()
+    });
+    const channels = await commRepository.listChannels(b2bCommercialAdmin.organizationId);
+    const evoCh = channels.find((c) => c.provider === 'evolution')!;
+    const fakeConv = await commRepository.upsertConversation({
+      id: crypto.randomUUID(),
+      organization_id: b2bCommercialAdmin.organizationId,
+      channel_id: evoCh.id,
+      contact_id: fakeContact.id,
+      control_state: 'BOT_ACTIVE',
+      assigned_user_id: null,
+      human_paused_until: null,
+      takeover_reason: null,
+      source_product: 'manual',
+      last_inbound_at: null,
+      last_outbound_at: null,
+      last_message_at: null,
+      unread_count: 0,
+      created_at: new Date(nowTs).toISOString(),
+      updated_at: new Date(nowTs).toISOString()
+    });
+    await commRepository.insertMessageIdempotent({
+      id: crypto.randomUUID(),
+      organization_id: b2bCommercialAdmin.organizationId,
+      conversation_id: fakeConv.id,
+      channel_id: evoCh.id,
+      contact_id: fakeContact.id,
+      provider: 'evolution',
+      external_message_id: null,
+      direction: 'outbound',
+      message_type: 'text',
+      body: 'Abordagem já disparada em outra instância',
+      template_name: null,
+      template_category: null,
+      status: 'sent',
+      error_code: null,
+      error_message: null,
+      actor_type: 'automation',
+      actor_user_id: null,
+      idempotency_key: `b2b:first:${freshLead.id}`,
+      metadata_json: { b2b_prospecting: true, lead_id: freshLead.id },
+      created_at: new Date(nowTs).toISOString(),
+      updated_at: new Date(nowTs).toISOString()
+    });
+
+    const idempRes = await masterProspectingService.dispatchNextOutreach({ bypassCadenceCheck: true });
+    assert.equal(idempRes.dispatched, false);
+    assert.ok(
+      idempRes.reasonCode === 'CONVERSATION_ALREADY_PROSPECTED' ||
+        idempRes.reasonCode === 'IDEMPOTENT_DUPLICATE_PREVENTED'
+    );
+    assert.equal(evolutionSendAttempts, 3);
+  });
 });
 
 

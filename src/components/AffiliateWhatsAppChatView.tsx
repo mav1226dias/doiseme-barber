@@ -501,17 +501,24 @@ export default function AffiliateWhatsAppChatView({
       }
       if (data.luna) onLunaUpdated(data.luna);
       if (data.coaching) onCoachingUpdated?.(data.coaching);
-      if (data.repliedCount > 0) {
-        toast.success(
-          isCoachingSlot
-            ? `Luna processou ${data.repliedCount} comando(s)/treinamento(s) no WhatsApp 2!`
-            : `Luna respondeu ${data.repliedCount} conversa(s) no WhatsApp 1!`
-        );
+      const totalHandled = (Number(data.repliedCount) || 0) + (Number(data.coachingRepliedCount) || 0);
+      if (totalHandled > 0) {
+        if (isCoachingSlot) {
+          toast.success(`Luna processou ${data.repliedCount} comando(s)/treinamento(s) no WhatsApp 2!`);
+        } else {
+          if (data.coachingRepliedCount > 0) {
+            toast.success(`Comando/treinamento via WhatsApp aplicado na Luna (${data.coachingRepliedCount})!`);
+          }
+          if (data.repliedCount > 0) {
+            toast.success(`Luna respondeu ${data.repliedCount} conversa(s) no WhatsApp 1!`);
+          }
+        }
         loadChats(true);
         if (selectedChat?.phone) loadMessages(selectedChat.phone, true);
         if (
-          Array.isArray(data.replies) && data.replies.some((r: any) => r.createdAffiliateCode) ||
-          Array.isArray(data.events) && data.events.some((e: any) => e.createdAffiliateCode)
+          (Array.isArray(data.replies) && data.replies.some((r: any) => r.createdAffiliateCode)) ||
+          (Array.isArray(data.events) && data.events.some((e: any) => e.createdAffiliateCode)) ||
+          (Array.isArray(data.coachingEvents) && data.coachingEvents.some((e: any) => e.createdAffiliateCode))
         ) {
           onSubAffiliateCreated?.();
         }
